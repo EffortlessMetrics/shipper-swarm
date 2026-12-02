@@ -25,6 +25,12 @@ candidate assembled
 
 Green CI, `mergeable: true`, zero unresolved threads, a bot summary, an approval, or the author saying the PR was reviewed cannot bypass `final-challenge` and the provider-native `review-pr` skill.
 
+## Local authoring evidence
+
+Follow [the changelog fragment guide](../../../docs/how-to/manage-changelog-fragments.md#why-this-is-not-ci) for local staged `cargo precommit`.
+Record an unexecuted run as `NOT_EXECUTED` and inspect the diff and any
+applicable changelog fragment. Treat the receipt as advisory authoring evidence.
+
 ## Procedure
 
 1. Reload repository, PR, head, base, merge-base, controlling authority, candidate diff, current checks, review threads, and draft/merge state.

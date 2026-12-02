@@ -15,6 +15,11 @@ If head, base, merge-base, review rules, or relevant configuration moved in a wa
 
 ## Check classification
 
+Follow [the changelog fragment guide](../../../docs/how-to/manage-changelog-fragments.md#why-this-is-not-ci) for staged `cargo precommit`. Classify a missing
+receipt as missing local authoring evidence. Evaluate required Rust, applicable
+policy, substantive review, and conversation requirements on the current
+effective subject. Unexecuted applicable policy remains `not_proven`.
+
 Classify every required signal explicitly:
 
 ```text
@@ -33,7 +38,8 @@ action_required
 
 A rate-limited or unavailable reviewer is not a clean review. A skipped route implementation job can be correct only when the repository’s normalized required result proves the selected route. An earlier-head run cannot satisfy the current effective subject.
 
-Green CI alone is not merge readiness. Require terminal required checks on the reviewed subject, a current substantive review, zero unresolved substantive conversations, non-draft posture where required, and actual mergeability. Do not diagnose `BLOCKED` without identifying the active rule or actor.
+Green CI alone is not merge readiness. Require terminal required checks on the reviewed subject, a current substantive review, zero unresolved substantive conversations, non-draft posture where required, and actual mergeability.
+For each blocker, name the active rule or actor, its source of authority, and the affected claim. A PR-body checklist cannot supersede checked-in policy.
 
 ## Result
 
@@ -49,6 +55,6 @@ NOT_PROVEN
 - `INTEGRATION_READY`: current review remains valid, required checks are terminal-success or explicitly not applicable, substantive threads are resolved with evidence, and the PR is mergeable.
 - `PR_IN_FLIGHT`: valid candidate review exists, but one or more required current-head signals are still legitimately pending.
 - `MERGE_BLOCKED`: a named current failure, conversation, draft state, branch rule, conflict, or actor blocks merge.
-- `NOT_PROVEN`: identities, receipts, review availability, or check semantics cannot establish the posture.
+- `NOT_PROVEN`: the reviewed source identity, substantive review, or evidence required by a named integration rule cannot establish the posture.
 
 Never report `INTEGRATION_READY` as publication authorization.
