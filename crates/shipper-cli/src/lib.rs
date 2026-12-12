@@ -39,6 +39,7 @@ use serde::Serialize;
 use shipper_core::config::{CliOverrides, ShipperConfig};
 use shipper_core::engine::{self, Reporter};
 use shipper_core::plan;
+use shipper_core::registry::{RegistryPolicy, ValidatedRegistry};
 use shipper_core::runtime::execution::pkg_key;
 use shipper_core::types::{
     ErrorClass, EventType, ExecutionResult, ExecutionState, Finishability, PackageProgress,
@@ -228,7 +229,7 @@ struct Cli {
 
     /// Target registries for multi-registry publishing (comma-separated list)
     /// Example: --registries crates-io,my-registry
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "all_registries")]
     registries: Option<String>,
 
     /// Publish to all configured registries
@@ -380,7 +381,77 @@ fn hide_args_from_help(command: Command, hidden_ids: &[&str]) -> Command {
     })
 }
 
+// Rehearsal deliberately keeps the live plan. Its catalog selection is the
+// alternate destination whose isolation the engine checks.
+fn uses_catalog_targets(cli: &Cli) -> bool {
+    matches!(
+        cli.cmd.as_ref(),
+        Some(
+            Commands::Plan
+                | Commands::Preflight { .. }
+                | Commands::Publish
+                | Commands::Resume
+                | Commands::Status { .. }
+                | Commands::Doctor
+        )
+    )
+}
+
+// Clap has already validated option syntax, but a repeated global option on
+// the other side of the command replaces its earlier value in ArgMatches.
+// Reject this ambiguity before interpreting the surviving destination.
+fn validate_destination_occurrences(
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> std::result::Result<(), clap::Error> {
+    let mut seen = BTreeSet::new();
+    for arg in args.take_while(|arg| arg != "--") {
+        let Some(value) = arg.to_str() else { continue };
+        let flag = value.split_once('=').map_or(value, |(flag, _)| flag);
+        if matches!(
+            flag,
+            "--registry" | "--registries" | "--api-base" | "--rehearsal-registry"
+        ) && !seen.insert(flag.to_owned())
+        {
+            return Err(cli_command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("{flag} cannot be used multiple times"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_cli_combinations(cli: &Cli) -> std::result::Result<(), clap::Error> {
+    // Global flags can appear on opposite sides of a subcommand. Check the
+    // combined values as well as clap's per-command conflict rules.
+    if cli.all_registries && (cli.registries.is_some() || cli.registry.is_some()) {
+        return Err(cli_command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--all-registries cannot be used with --registry or --registries",
+        ));
+    }
+    if uses_catalog_targets(cli)
+        && (cli.registries.is_some() || cli.all_registries)
+        && (cli.registry.is_some() || cli.api_base.is_some())
+    {
+        return Err(cli_command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--registries and --all-registries select catalog targets and cannot be used with --registry or --api-base",
+        ));
+    }
+    if let Some(list) = &cli.registries {
+        let mut seen = BTreeSet::new();
+        if list
+            .split(',')
+            .map(str::trim)
+            .any(|name| name.is_empty() || !seen.insert(name))
+        {
+            return Err(cli_command().error(
+                clap::error::ErrorKind::InvalidValue,
+                "--registries requires distinct, nonempty registry names separated by commas",
+            ));
+        }
+    }
     let containment = matches!(
         &cli.cmd,
         Some(Commands::Yank { .. } | Commands::Remediate { .. })
@@ -420,6 +491,83 @@ fn validate_cli_combinations(cli: &Cli) -> std::result::Result<(), clap::Error> 
         ));
     }
     Ok(())
+}
+
+// Preserve the configured index when the caller repeats the same API. A
+// different explicit API must not carry the previous target's sparse URL.
+fn apply_single_registry_config(
+    target: &mut Registry,
+    cli: &Cli,
+    config: &ShipperConfig,
+    opts: &RuntimeOptions,
+) {
+    if let Some(registry) = &config.registry {
+        if cli.registry.is_none() {
+            target.name.clone_from(&registry.name);
+        }
+        if cli.api_base.is_none() {
+            target.api_base.clone_from(&registry.api_base);
+            target.index_base.clone_from(&registry.index_base);
+            return;
+        }
+        if registry.name == target.name && same_configured_api(registry, target, opts) {
+            target.index_base.clone_from(&registry.index_base);
+            return;
+        }
+    }
+
+    // The registry policy owns the implicit crates.io index. Other explicit
+    // API overrides retain the CLI's single-endpoint behavior.
+    if cli.api_base.is_some()
+        && ValidatedRegistry::new(target.clone(), RegistryPolicy::secure()).is_err()
+    {
+        target.index_base = Some(target.api_base.clone());
+    }
+}
+
+fn same_configured_api(
+    configured: &shipper_config::RegistryConfig,
+    target: &Registry,
+    opts: &RuntimeOptions,
+) -> bool {
+    if configured.api_base.trim_end_matches('/') == target.api_base.trim_end_matches('/') {
+        return true;
+    }
+    // Compare parsed endpoints without DNS or requests. Preserve path case
+    // and never normalize the API spelling used in the historical plan hash.
+    let policy = registry_policy(opts, &target.name);
+    let parsed = |api_base: &str| {
+        ValidatedRegistry::new(
+            Registry {
+                name: configured.name.clone(),
+                api_base: api_base.to_owned(),
+                index_base: configured.index_base.clone(),
+            },
+            policy,
+        )
+    };
+    matches!((parsed(&configured.api_base), parsed(&target.api_base)), (Ok(a), Ok(b))
+        if a.api_base().as_str().trim_end_matches('/') == b.api_base().as_str().trim_end_matches('/'))
+}
+
+// Explicit catalog selection cannot use the library's missing-name and
+// empty-catalog defaults. Reject the whole list before planning any target.
+fn selected_catalog_names(cli: &Cli, config: &ShipperConfig) -> Result<Option<Vec<String>>> {
+    let catalog = &config.registries.registries;
+    if cli.all_registries && catalog.is_empty() {
+        bail!("--all-registries requires a nonempty [[registries.registries]] catalog");
+    }
+    let Some(list) = &cli.registries else {
+        return Ok(None);
+    };
+    let mut names = Vec::new();
+    for name in list.split(',').map(str::trim) {
+        if name != "crates-io" && !catalog.iter().any(|entry| entry.name == name) {
+            bail!("--registries target '{name}' is missing from [[registries.registries]]");
+        }
+        names.push(name.to_owned());
+    }
+    Ok(Some(names))
 }
 
 #[derive(Subcommand, Debug)]
@@ -1832,7 +1980,9 @@ pub fn run() -> Result<std::process::ExitCode> {
         return Ok(std::process::ExitCode::SUCCESS);
     }
 
-    if let Err(error) = validate_cli_combinations(&cli) {
+    if let Err(error) = validate_destination_occurrences(std::env::args_os().skip(1))
+        .and_then(|()| validate_cli_combinations(&cli))
+    {
         error.exit();
     }
 
@@ -1861,8 +2011,6 @@ pub fn run() -> Result<std::process::ExitCode> {
         .api_base
         .clone()
         .unwrap_or_else(|| "https://crates.io".to_string());
-    let index_base = cli.api_base.as_ref().map(|_| api_base.clone());
-
     let mut spec = ReleaseSpec {
         manifest_path: cli.manifest_path.clone(),
         registry: Registry {
@@ -1871,7 +2019,7 @@ pub fn run() -> Result<std::process::ExitCode> {
                 .clone()
                 .unwrap_or_else(|| "crates-io".to_string()),
             api_base,
-            index_base,
+            index_base: None,
         },
         selected_packages: if cli.packages.is_empty() {
             None
@@ -1995,19 +2143,8 @@ pub fn run() -> Result<std::process::ExitCode> {
         })?;
     }
 
-    // Resolve the single-target registry before building any plan. CLI fields
-    // retain their existing precedence over the workspace configuration.
-    if let Some(ref cfg) = config
-        && let Some(ref reg_config) = cfg.registry
-    {
-        if cli.registry.is_none() {
-            spec.registry.name = reg_config.name.clone();
-        }
-        if cli.api_base.is_none() {
-            spec.registry.api_base = reg_config.api_base.clone();
-            spec.registry.index_base = reg_config.index_base.clone();
-        }
-    }
+    let config_for_merge = config.unwrap_or_default();
+    let registries = selected_catalog_names(&cli, &config_for_merge)?;
 
     // Build CLI overrides
     let cli_overrides = CliOverrides {
@@ -2074,12 +2211,7 @@ pub fn run() -> Result<std::process::ExitCode> {
         webhook_secret: cli.webhook_secret.clone(),
         encrypt: cli.encrypt,
         encrypt_passphrase: cli.encrypt_passphrase.clone(),
-        registries: cli.registries.as_ref().map(|s| {
-            s.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        }),
+        registries,
         all_registries: cli.all_registries,
         resume_from: cli.resume_from.clone(),
         rehearsal_registry: cli.rehearsal_registry.clone(),
@@ -2088,26 +2220,12 @@ pub fn run() -> Result<std::process::ExitCode> {
     };
 
     // Merge CLI overrides with config (or defaults if no config)
-    let config_for_merge = config.clone().unwrap_or_default();
     let opts: RuntimeOptions = config_for_merge.build_runtime_options(cli_overrides);
+    apply_single_registry_config(&mut spec.registry, &cli, &config_for_merge, &opts);
 
     check_execution_encryption(&cli, opts.encryption.enabled)?;
 
-    // Rehearsal deliberately keeps the live plan: its selected registry is the
-    // alternate destination whose isolation the engine checks. Other secondary
-    // commands retain their single-target planning contract.
-    let uses_selected_registries = matches!(
-        cli.cmd.as_ref(),
-        Some(
-            Commands::Plan
-                | Commands::Preflight { .. }
-                | Commands::Publish
-                | Commands::Resume
-                | Commands::Status { .. }
-                | Commands::Doctor
-        )
-    );
-    let target_registries = if uses_selected_registries && !opts.registries.is_empty() {
+    let target_registries = if uses_catalog_targets(&cli) && !opts.registries.is_empty() {
         opts.registries.clone()
     } else {
         vec![spec.registry.clone()]
@@ -5522,16 +5640,20 @@ struct StatusPackageReport {
     exists: bool,
 }
 
+fn registry_policy(opts: &RuntimeOptions, name: &str) -> RegistryPolicy {
+    let trust = opts.registry_policies.get(name);
+    RegistryPolicy::secure()
+        .with_private(trust.is_some_and(|policy| policy.allow_private))
+        .with_loopback(trust.is_some_and(|policy| policy.allow_loopback))
+}
+
 fn build_status_registry_report(
     ws: &plan::PlannedWorkspace,
     reporter: &mut dyn Reporter,
     opts: &RuntimeOptions,
 ) -> Result<StatusRegistryReport> {
     reporter.info("initializing registry client...");
-    let trust = opts.registry_policies.get(&ws.plan.registry.name);
-    let policy = shipper_core::registry::RegistryPolicy::secure()
-        .with_private(trust.is_some_and(|policy| policy.allow_private))
-        .with_loopback(trust.is_some_and(|policy| policy.allow_loopback));
+    let policy = registry_policy(opts, &ws.plan.registry.name);
     let reg =
         shipper_core::registry::RegistryClient::with_policy(ws.plan.registry.clone(), policy)?;
 
@@ -7330,6 +7452,18 @@ mod tests {
         assert_eq!(cli.verify_mode.as_deref(), Some("package"));
         assert_eq!(cli.policy.as_deref(), Some("safe"));
         assert_eq!(cli.format, "json");
+    }
+
+    #[test]
+    fn destination_occurrences_ignore_attached_values_and_positional_text() {
+        let args = [
+            "--package=--registry",
+            "--registry",
+            "private",
+            "--",
+            "--registry=other",
+        ];
+        assert!(validate_destination_occurrences(args.into_iter().map(Into::into)).is_ok());
     }
 
     #[test]

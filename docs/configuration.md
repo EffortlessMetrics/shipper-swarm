@@ -58,10 +58,24 @@ The effective registry is resolved before Shipper selects publishable packages
 or computes the plan ID. Values in `[registry]` apply unless the corresponding
 `--registry` or `--api-base` option overrides them. Configuration loaded from the
 workspace root also applies when `--manifest-path` points to a member crate.
-Equivalent configuration and CLI registry values produce the same plan.
+Repeating the same API for the same registry keeps its configured sparse
+index. The built-in `crates-io` target uses `https://index.crates.io` even
+when you spell out `--api-base https://crates.io`. A different explicit API
+also becomes the index endpoint for a custom target. For separate endpoints,
+set both in the configuration and check the resulting `shipper plan --format json`.
+Use the original API spelling for recovery. The plan ID still includes that
+exact text, even when equivalent host or trailing-slash spellings resolve to
+the same sparse index.
 
 For a registry catalog, select entries with `--registries NAME` or
-`--all-registries`; declaring entries alone does not select them. `plan` and
+`--all-registries`. Declaring entries alone does not select them. Use
+distinct, nonempty names in a comma-separated list. Every custom name must
+appear in `[[registries.registries]]`. An explicit `crates-io` name uses the
+built-in entry if the catalog omits it. `--all-registries` requires a nonempty
+catalog and cannot be combined with a list. For plan, preflight, status,
+doctor, publish and resume, omit both `--registry` and `--api-base` when
+using a catalog selector. Rehearsal keeps the live plan and uses a catalog
+entry as the alternate target. `plan` and
 `preflight` accept one effective target per invocation. Run them with
 `--registries NAME` for each target before publishing to several registries.
 Each publish/resume target uses its own registry-eligible package graph and

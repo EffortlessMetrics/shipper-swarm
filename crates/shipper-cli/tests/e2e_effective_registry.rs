@@ -246,6 +246,14 @@ impl LocalRegistry {
                     .lock()
                     .expect("requests")
                     .push(path.clone());
+                if path == "/sparse/co/mm/common" {
+                    request
+                        .respond(Response::from_string(
+                            r#"{"name":"common","vers":"0.1.0","yanked":false}"#,
+                        ))
+                        .expect("sparse response");
+                    continue;
+                }
                 let package = path
                     .strip_prefix("/api/v1/crates/")
                     .and_then(|tail| tail.split('/').next());
@@ -447,6 +455,297 @@ fn execution_command_with_format(
         command,
     ]);
     invocation
+}
+
+#[test]
+#[serial_test::serial]
+fn repeating_the_same_api_preserves_the_configured_index_before_upload() {
+    let fixture = Fixture::new();
+    let server = LocalRegistry::new(&fixture, "private-reg");
+    let api = &server.api;
+    write(
+        &fixture.root().join(".shipper.toml"),
+        &format!(
+            "[registry]\nname = \"private-reg\"\napi_base = \"{api}\"\nindex_base = \"{api}/sparse/\"\n"
+        ),
+    );
+    let plan = json(fixture.command().args(["--allow-loopback", "plan"]));
+    let repeated = json(fixture.command().args([
+        "--allow-loopback",
+        "--registry",
+        "private-reg",
+        "--api-base",
+        api,
+        "plan",
+    ]));
+    assert_eq!(plan, repeated);
+    assert_eq!(repeated["registry"]["index_base"], format!("{api}/sparse/"));
+    let slashed = json(fixture.command().args([
+        "--allow-loopback",
+        "--api-base",
+        &format!("{api}/"),
+        "plan",
+    ]));
+    assert_eq!(slashed["registry"]["index_base"], format!("{api}/sparse/"));
+
+    fixture
+        .command()
+        .args([
+            "--allow-loopback",
+            "--api-base",
+            api,
+            "--package",
+            "common",
+            "--readiness-method",
+            "both",
+            "--verify-mode",
+            "none",
+            "--readiness-timeout",
+            "0ms",
+            "--max-attempts",
+            "1",
+            "publish",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        *server.requests.lock().unwrap(),
+        ["/api/v1/crates/common/0.1.0", "/sparse/co/mm/common"],
+    );
+    assert!(!fixture.root().join("cargo.log").exists());
+    assert!(fixture.root().join(".shipper/receipt.json").is_file());
+}
+
+#[test]
+#[serial_test::serial]
+fn explicit_crates_io_api_keeps_its_implicit_index_and_changed_targets_do_not_inherit() {
+    let fixture = Fixture::new();
+    let default = json(fixture.command().arg("plan"));
+    let explicit = json(
+        fixture
+            .command()
+            .args(["--api-base", "https://crates.io", "plan"]),
+    );
+    assert_eq!(default, explicit);
+    for api in ["https://crates.io/", "https://CRATES.IO:443"] {
+        let plan = json(fixture.command().args(["--api-base", api, "plan"]));
+        assert_eq!(
+            plan["registry"]["index_base"],
+            default["registry"]["index_base"]
+        );
+    }
+
+    fixture.config("https://private.example/api");
+    let equivalent =
+        json(
+            fixture
+                .command()
+                .args(["--api-base", "https://PRIVATE.example:443/api/", "plan"]),
+        );
+    assert_eq!(
+        equivalent["registry"]["index_base"],
+        "https://private.example/api"
+    );
+    let changed_path =
+        json(
+            fixture
+                .command()
+                .args(["--api-base", "https://private.example/API", "plan"]),
+        );
+    assert_eq!(
+        changed_path["registry"]["index_base"],
+        "https://private.example/API"
+    );
+    let changed = json(
+        fixture
+            .command()
+            .args(["--api-base", "https://other.example", "plan"]),
+    );
+    assert_eq!(changed["registry"]["index_base"], "https://other.example");
+    fixture.assert_no_execution();
+}
+
+#[test]
+#[serial_test::serial]
+fn equivalent_loopback_api_uses_the_named_configuration_policy() {
+    let fixture = Fixture::new();
+    write(
+        &fixture.root().join(".shipper.toml"),
+        r#"[registry]
+name = "private-reg"
+api_base = "http://localhost:8123"
+index_base = "http://localhost:8123/sparse/"
+
+[rehearsal]
+registry = "private-reg"
+allow_loopback = true
+"#,
+    );
+    let repeated = json(
+        fixture
+            .command()
+            .args(["--api-base", "http://LOCALHOST:8123", "plan"]),
+    );
+    assert_eq!(
+        repeated["registry"]["index_base"],
+        "http://localhost:8123/sparse/"
+    );
+    fixture.assert_no_execution();
+}
+
+#[test]
+#[serial_test::serial]
+fn repeated_global_destinations_are_rejected_across_subcommands() {
+    let fixture = Fixture::new();
+    for (flag, first, second) in [
+        ("--registries", "private-reg", "crates-io"),
+        ("--registry", "private-reg", "crates-io"),
+        ("--api-base", "https://one.example", "https://two.example"),
+        ("--rehearsal-registry", "staging", "other"),
+    ] {
+        for command in ["plan", "publish", "resume"] {
+            for (a, b) in [(first, second), (second, first)] {
+                fixture
+                    .command()
+                    .args([
+                        "--manifest-path",
+                        "missing/Cargo.toml",
+                        flag,
+                        a,
+                        command,
+                        flag,
+                        b,
+                    ])
+                    .assert()
+                    .code(2)
+                    .stderr(predicates::str::contains(flag));
+                fixture
+                    .command()
+                    .args(["--manifest-path", "missing/Cargo.toml"])
+                    .arg(format!("{flag}={a}"))
+                    .arg(command)
+                    .arg(format!("{flag}={b}"))
+                    .assert()
+                    .code(2)
+                    .stderr(predicates::str::contains(flag));
+            }
+        }
+    }
+    let plan = json(fixture.command().args([
+        "--registry=private-reg",
+        "plan",
+        "--api-base=https://private.example",
+    ]));
+    assert_eq!(plan["registry"]["name"], "private-reg");
+    fixture.assert_no_execution();
+}
+
+#[test]
+#[serial_test::serial]
+fn malformed_registry_lists_never_fall_back_to_the_default_target() {
+    let fixture = Fixture::new();
+    let server = LocalRegistry::new(&fixture, "private-reg");
+    fixture.config(&server.api);
+    for value in [
+        "",
+        "  ",
+        ", ,",
+        "private-reg,",
+        ",private-reg",
+        "private-reg, private-reg",
+    ] {
+        for command in ["plan", "publish", "resume"] {
+            fixture
+                .command()
+                .args(["--allow-loopback", "--registries", value, command])
+                .assert()
+                .code(2)
+                .stderr(predicates::str::contains("--registries"));
+        }
+    }
+    // Global flags may appear on either side of the subcommand. Even a
+    // missing manifest must not reach Cargo metadata on a conflicting list.
+    for selector in ["--registry", "--registries"] {
+        for args in [
+            [selector, "private-reg", "--all-registries", "plan"],
+            [selector, "private-reg", "publish", "--all-registries"],
+            ["--all-registries", "publish", selector, "private-reg"],
+            ["resume", "--all-registries", selector, "private-reg"],
+        ] {
+            fixture
+                .command()
+                .args(["--manifest-path", "missing/Cargo.toml"])
+                .args(args)
+                .assert()
+                .code(2)
+                .stderr(predicates::str::contains("--all-registries"));
+        }
+    }
+    for command in ["plan", "preflight", "status", "doctor", "publish", "resume"] {
+        for selector in [
+            ["--registry", "private-reg"],
+            ["--api-base", server.api.as_str()],
+        ] {
+            fixture
+                .command()
+                .args(selector)
+                .args([command, "--registries", "crates-io"])
+                .assert()
+                .code(2)
+                .stderr(predicates::str::contains("--registries"));
+        }
+    }
+    fixture
+        .command()
+        .args(["--all-registries", "publish", "--api-base", &server.api])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--all-registries"));
+    fixture.assert_no_execution();
+    server.assert_no_requests();
+}
+
+#[test]
+#[serial_test::serial]
+fn catalog_selection_requires_configured_targets_except_for_the_builtin() {
+    let fixture = Fixture::new();
+    let server = LocalRegistry::new(&fixture, "private-reg");
+    fixture.config(&server.api);
+    fixture
+        .command()
+        .args(["--allow-loopback", "--all-registries", "plan"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--all-registries"));
+    fixture.catalog(&server.api, &server.api);
+    fixture
+        .command()
+        .args([
+            "--allow-loopback",
+            "--registries",
+            "private-reg,missing_reg",
+            "publish",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("missing_reg"));
+    let trimmed =
+        json(
+            fixture
+                .command()
+                .args(["--allow-loopback", "--registries", " private-reg ", "plan"]),
+        );
+    assert_eq!(trimmed["registry"]["name"], "private-reg");
+    let builtin = json(fixture.command().args([
+        "--config",
+        "empty.toml",
+        "--registries",
+        "crates-io",
+        "plan",
+    ]));
+    assert_eq!(builtin["registry"]["api_base"], "https://crates.io");
+    fixture.assert_no_execution();
+    server.assert_no_requests();
 }
 
 #[test]
