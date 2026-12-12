@@ -47,7 +47,9 @@ The operating policy is documented in
    git clone https://github.com/YOUR_USERNAME/shipper-swarm.git
    cd shipper-swarm
    ```
-3. Install Changie v1.25.1 and the repository-owned local pre-commit hook:
+3. Set up the [development environment](#development-environment), including
+   [Changie v1.25.1](https://github.com/miniscruff/changie/releases/tag/v1.25.1),
+   then install the repository-owned local pre-commit hook.
    ```bash
    changie --version
    cargo precommit install
@@ -69,7 +71,16 @@ The operating policy is documented in
 - **Changie**: v1.25.1 for local change-fragment authoring and pre-commit validation
 - **cargo-nextest** (optional): For better test output
 
+Start with the [Windows prerequisites](#native-windows-setup-x64-msvc)
+or the [Linux environment recipe](#codex-cloud-linux) if you need them.
+If your tools are already installed, [build the workspace](#building)
+or [run a focused test](#running-tests).
+
 ### Native Windows setup (x64 MSVC)
+
+Install Git for Windows and make sure `git` is available in PowerShell. For
+the local hook, put the Windows x64 `changie.exe` from the release above on
+PATH. Verify its version before running `cargo precommit install`.
 
 Install the Visual Studio **Desktop development with C++** workload with the x64/x86
 MSVC tools and a Windows SDK. These provide the native linker and import libraries.
@@ -78,7 +89,7 @@ See the [MSVC prerequisites](https://rust-lang.github.io/rustup/installation/win
 If `rustup --version` is unavailable, download the x64 `rustup-init.exe` from
 [Install Rust](https://rust-lang.org/tools/install/). In its download directory,
 run `.\rustup-init.exe -y --default-toolchain none`, then open a new PowerShell.
-Provision the moving stable channel for general work:
+Provision the moving stable channel for general work.
 
 ```powershell
 rustup toolchain install stable --profile minimal --no-self-update
@@ -93,7 +104,7 @@ Use any versions required by the checkout or CI for project qualification.
 Open a new PowerShell after installation so it picks up PATH changes.
 
 From the checkout root, in a shell without a toolchain override, install the
-compiler and components selected by `rust-toolchain.toml`:
+compiler and components selected by `rust-toolchain.toml`.
 
 ```powershell
 rustup toolchain install --no-self-update
@@ -102,7 +113,7 @@ rustup toolchain install --no-self-update
 The workspace's `rust-version` in `Cargo.toml` declares the minimum supported
 Rust version (MSRV). Use the repository's MSRV build and test checks to verify
 compatibility. To inspect a rebuilt environment, open a fresh PowerShell at
-the checkout root and compare the active toolchain and compiler to the pin:
+the checkout root, compare the active compiler to the pin and check the workspace.
 
 ```powershell
 $env:RUSTUP_AUTO_INSTALL = '0'
@@ -113,6 +124,8 @@ uv --version
 rustup show active-toolchain
 rustc -Vv
 cargo -V
+changie --version
+cargo check --workspace --locked
 ```
 
 ### Codex Cloud (Linux)
@@ -124,6 +137,12 @@ root on a GNU/Linux development image with Python 3.11+ and the build tools
 checked below. The image also needs the `libatomic` runtime (`libatomic1` on
 Debian/Ubuntu) to execute official Linux Node.js binaries starting with v25.
 See [Node.js binary requirements](https://github.com/nodejs/node/blob/v26.x/BUILDING.md#official-binary-platforms-and-toolchains).
+
+Install CMake if a native dependency selects its CMake build, for example
+an AWS-LC build with assembly disabled. A standard x64 Linux build can use
+the C compiler directly. For tests in a container, use an init that reaps
+orphan processes or run the suite under `tini -s --` as described in the
+[testing guide](docs/testing.md).
 
 Rustup manages both the moving `stable` channel for general tools and the
 checkout's pinned toolchain for Shipper. For 0.5, `rust-toolchain.toml` pins
@@ -137,6 +156,9 @@ crates.io (`index.crates.io`, `static.crates.io`), Node (`nodejs.org`),
 Astral (`astral.sh` and its release redirects), and GitHub release assets
 (`github.com`, `release-assets.githubusercontent.com`). The locked fetch
 prepares the Cargo cache for an offline agent task.
+
+<details>
+<summary>Linux install script and offline workspace check</summary>
 
 ```bash
 set -euo pipefail
@@ -153,9 +175,10 @@ case "$(uname -s)-$(uname -m)" in
     jactionlint_sha=ad7e33b6264cea16b7e83ad2bb004824d5b1c15aedb35ba0dc84917f791c5525 ;;
   *) echo 'Use an x86_64 or aarch64 GNU/Linux development image.' >&2; exit 1 ;;
 esac
-for tool in git python3 curl tar xz sha256sum cc c++ make cmake; do
+for tool in git python3 curl tar xz sha256sum awk cc c++ make; do
   command -v "$tool" >/dev/null || { echo "Missing image prerequisite: $tool" >&2; exit 1; }
 done
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else "Python 3.11 or newer is required")'
 pin=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"]["channel"])')
 mkdir -p "$tools_dir/bin"
 scratch_dir=$(mktemp -d "$tools_dir/.setup.XXXXXXXX")
@@ -207,8 +230,8 @@ install_release jdx/jactionlint 2.5.0 "$jactionlint_sha"
 ```
 
 After rebuilding, start a new task at the repository root. Paste this block in
-its shell to activate the prepared tools and check the locked graph offline.
-If an installed-tool probe or metadata resolution fails, refresh the setup
+its shell to activate the prepared tools and check the locked workspace offline.
+If a tool or dependency is missing, refresh the setup
 for that checkout. Keep agent internet access off.
 
 ```bash
@@ -240,6 +263,7 @@ export PATH="$HOME/.local/share/shipper-codex/node/bin:$HOME/.local/share/shippe
   [[ "$changie_version" == 'changie version v1.25.1' ]]
   [[ "${jactionlint_version%%$'\n'*}" == '2.5.0' ]]
   rustup run "$pin" cargo metadata --format-version 1 --locked --offline >/dev/null
+  rustup run "$pin" cargo check --workspace --locked --offline
 )
 ```
 
@@ -247,6 +271,8 @@ For later project commands in a shell with a Rust toolchain override, use
 `cargo +1.95.0` on the 0.5 checkout (use the checkout pin on other branches).
 For workflow edits, run the prepared linter offline from the repository root
 with `jactionlint --profile correctness --no-online --shellcheck=""`.
+
+</details>
 
 ### Building
 
