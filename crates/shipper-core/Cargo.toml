@@ -20,9 +20,7 @@ shipper-registry.workspace = true
 shipper-webhook.workspace = true
 shipper-types.workspace = true
 shipper-config.workspace = true
-shipper-duration.workspace = true
 shipper-cargo-failure.workspace = true
-shipper-sparse-index.workspace = true
 shipper-output-sanitizer.workspace = true
 
 anyhow = "1.0.102"
@@ -30,29 +28,23 @@ thiserror = "2.0.18"
 cargo_metadata = "0.23.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json.workspace = true
-serde_with = "3.20.0"
-reqwest = { version = "0.13.5", features = ["blocking", "json", "rustls"] }
 rand = { version = "0.10.1", features = ["std"] }
 chrono = { version = "0.4.44", features = ["serde"] }
 humantime = "2.3.0"
 which = "8.0"
 toml = "1.1.2"
-dirs = "6.0"
+dirs = "7"
 hex = "0.4.3"
 gethostname = "1.1.0"
 tokio = { version = "1.53.4", features = ["rt", "time", "sync", "macros"] }
-aes-gcm = "0.10"
-pbkdf2 = { version = "0.12", features = ["simple"] }
-
-# HMAC for webhook signatures
-hmac = "0.13"
 sha2 = "0.11"
+
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Safe nonblocking pipes and process-group supervision; already locked transitively.
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-interprocess = "=2.4.4"
+interprocess = "=2.4.11"
 processkit = { version = "=3.3.4", default-features = false, features = ["process-control", "stats"] }
 windows-spawn = "=0.1.0"
 
