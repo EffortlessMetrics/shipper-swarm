@@ -641,7 +641,7 @@ quiescent. Never start another publication or create a tag to retry finalization
 
 Use a clean Linux checkout of the approved public commit, Python 3.11 or
 newer, GitHub CLI with Actions read access and visibility into drafts, curl,
-jq and Rust. Keep the [seven source values and binary approval](#approve-the-retained-archives)
+jq and Rust. Keep the [approved source, policy and binary values](#approve-the-retained-archives)
 from the independent handoff. Use the **annotated tag object ID** recorded
 at tag push as `RELEASE_TAG_OID`. It differs from the commit ID. Keep the
 recorded `WORKFLOW_REF` and `WORKFLOW_SHA` from the binary and resume
@@ -683,9 +683,11 @@ or expired evidence, conflicting assets, or unavailable services. Exit 2
 with a report identifies a missing operation. Exit 0 requires a published
 release and a fresh public download of every reviewed file.
 
-The verifier rechecks the producer, checkpoint digests, identity and auth,
-journal prefix and cumulative attempts. It runs the approved preflight
-validator and `shipper status --durable` against the retained files. It
+The verifier rechecks the producer, checkpoint digests, identity, token
+minting and fallback use, journal prefix and cumulative attempts. It runs
+the approved preflight validator and `shipper status --durable` against the
+retained files. It derives the ordered packages and dependency edges again
+from the approved checkout and compares them with the retained plan. It
 checks all 13 unyanked sparse-index entries, resolves their exact versions
 together, compares the checksums and installs the locked facade into a fresh
 root. It records the version and hashes of the binary and six help outputs.

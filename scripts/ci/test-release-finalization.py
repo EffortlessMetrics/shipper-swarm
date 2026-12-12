@@ -63,7 +63,9 @@ class Finalization(unittest.TestCase):
         self.prep = dict(ref="refs/tags/" + PREP, object=dict(type="commit", sha=SHA))
         self.rerun = None
         self.public = dict(self.assets)
-        self.plan = dict(plan_id="d" * 64, packages=[dict(name=name, version=VERSION) for name in NAMES])
+        self.plan = dict(schema_version="shipper.plan.v1", plan_id="d" * 64, publishable_count=13,
+                         registry=dict(name="crates-io", api_base="https://crates.io"),
+                         packages=[dict(name=name, version=VERSION, order=i, dependencies=[]) for i, name in enumerate(NAMES, 1)])
         self.outcome = dict(plan_id=self.plan["plan_id"], status="terminal", execution_result="success",
                             publication_performed=False)
         self.tag_sha = SHA
@@ -107,7 +109,12 @@ class Finalization(unittest.TestCase):
             dict(id=300 + index, name=job, steps=steps, run_id=run_id, run_attempt=1, status="completed", head_sha=SHA)])
         auth = dict(schema_version="shipper.release_auth_evidence.v1", workflow="Release", environment="release",
                     job="release-resume" if index else "publish-crates-io", commit=SHA, tree=TREE, run_id=str(run_id),
-                    run_attempt="1", workflow_event_commit=SHA, selected_token_source="trusted_publishing")
+                    run_attempt="1", workflow_event_commit=SHA, selected_token_source=self.identity["auth_posture"],
+                    auth_action=dict(name="rust-lang/crates-io-auth-action@v1", outcome="success", token_minted=True),
+                    fallback=dict(configured=True, used=False))
+        if self.identity["auth_posture"] == "fallback_secret":
+            auth["auth_action"].update(outcome="failure", token_minted=False)
+            auth["fallback"]["used"] = True
         self.files = {"release-identity.json": f.encoded(dict(self.identity, tag=TAG_NAME)), "auth-evidence.json": f.encoded(auth),
                       "plan.txt": f.encoded(self.plan), "preflight.json": f.encoded({"plan_id": self.plan["plan_id"]}),
                       "preflight_workspace_verify.txt": b"workspace dry-run: exit_code=0\n",
@@ -176,6 +183,10 @@ class Finalization(unittest.TestCase):
             self.assertIn("--locked", args)
         elif args[1:] == ["verify-release-preflight"]:
             self.assertTrue((cwd / ".shipper/preflight.json").is_file())
+        elif args[1] == "plan" and "--help" not in args:
+            self.assertEqual(args[1:], ["plan", "--registry", "crates-io", "--format", "json"])
+            self.assertIsNone(cwd)
+            return f.encoded(self.plan)
         elif args[1] == "status" and "--help" not in args:
             self.assertIn("--durable", args)
             self.assertEqual(args[-2:], ["--registry", "crates-io"])
@@ -203,7 +214,11 @@ class Finalization(unittest.TestCase):
             return b"shipper 0.5.0"
         else:
             self.assertEqual(args[2:], ["--help"])
-            return f"Usage: shipper {args[1]}".encode()
+            if "root help" in self.errors:
+                return b"Usage: shipper [OPTIONS] <COMMAND>\nCommands: doctor plan preflight publish resume status\n"
+            if "other help" in self.errors:
+                return b"Usage: shipper plan [OPTIONS]\nSee also doctor plan preflight publish resume status\n"
+            return f"Usage: shipper {args[1]} [OPTIONS]\n".encode()
         return b""
 
     def check(self, expected="complete"):
@@ -424,6 +439,58 @@ class Finalization(unittest.TestCase):
         self.assertNotIn("public download", self.calls)
         self.api_data["runs/51/attempts/1/jobs?per_page=100"]["jobs"][0]["steps"][0]["conclusion"] = "failure"
         self.refuse("invocation")
+
+    def test_auth_must_match_mint_and_fallback_for_each_posture(self):
+        for posture in ("trusted_publishing", "fallback_secret"):
+            os.environ["APPROVED_AUTH_POSTURE"] = posture
+            self.identity["auth_posture"] = posture
+            self.approve()
+            self.rows.clear()
+            self.checkpoints.clear()
+            self.add_checkpoint()
+            self.add_checkpoint()
+            self.check()
+            original = self.files["auth-evidence.json"]
+            for key, change in (("auth_action", None), ("fallback", None), ("auth_action", dict(name="unknown")),
+                                ("auth_action", dict(outcome="skipped")), ("auth_action", dict(token_minted=1)),
+                                ("auth_action", dict(token_minted=posture == "fallback_secret")),
+                                ("fallback", dict(used=posture == "trusted_publishing")),
+                                ("fallback", dict(configured="false")),
+                                (("fallback", dict(configured=False)) if posture == "fallback_secret"
+                                 else ("auth_action", dict(outcome="failure")))):
+                auth = f.decode(original)
+                if change is None:
+                    del auth[key]
+                else:
+                    auth[key].update(change)
+                self.files["auth-evidence.json"] = f.encoded(auth)
+                self.pack()
+                self.refuse("authentication")
+
+    def test_root_or_other_help_is_not_a_subcommand_smoke(self):
+        for error in ("root help", "other help"):
+            self.errors = {error}
+            self.refuse("unexpected help")
+
+    def test_recompute_ordered_plan_and_edges_without_binding_checkout_paths(self):
+        def update(plan):
+            self.files["plan.txt"] = f.encoded(plan)
+            self.files["preflight.json"] = f.encoded(dict(plan_id=plan["plan_id"], packages=plan["packages"]))
+            self.pack()
+        plan = f.decode(self.files["plan.txt"])
+        plan["workspace_root"] = "/other/checkout"
+        plan["packages"][0]["manifest_path"] = "/other/checkout/crates/shipper/Cargo.toml"
+        update(plan)
+        self.check()
+        first, last = plan["packages"][0], plan["packages"][-1]
+        plan["packages"][0], plan["packages"][-1] = last, first
+        first["order"], last["order"] = last["order"], first["order"]
+        update(plan)
+        self.refuse("approved plan")
+        plan = f.decode(f.encoded(self.plan))
+        plan["packages"][-1]["dependencies"] = ["shipper@0.5.0"]
+        update(plan)
+        self.refuse("approved plan")
 
     def test_missing_yanked_and_resolution_errors_stop_before_install(self):
         for error in ("missing", "yanked", "resolution"):

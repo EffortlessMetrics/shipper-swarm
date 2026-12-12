@@ -167,18 +167,31 @@ def checkpoint_files(item, workflow, tag, first, last):
     return files
 
 
+def check_auth(auth, identity, run_id, first):
+    posture = identity["auth_posture"]
+    sha = identity["approved_sha"]
+    fields = dict(schema_version="shipper.release_auth_evidence.v1", workflow="Release", environment="release",
+                  job="publish-crates-io" if first else "release-resume", commit=sha, tree=identity["approved_tree"],
+                  run_id=str(run_id), run_attempt="1", workflow_event_commit=sha, selected_token_source=posture)
+    action, fallback = auth.get("auth_action"), auth.get("fallback")
+    trusted = posture == "trusted_publishing"
+    # A configured fallback can be unused. The workflow selects it only
+    # when the action produced no token, including a successful empty output.
+    require(all(auth.get(k) == v for k, v in fields.items())
+            and isinstance(action, dict) and isinstance(fallback, dict)
+            and action.get("name") == "rust-lang/crates-io-auth-action@v1"
+            and action.get("outcome") in ("success", "failure") and (not trusted or action["outcome"] == "success")
+            and action.get("token_minted") is trusted and fallback.get("used") is (not trusted)
+            and type(fallback.get("configured")) is bool and (trusted or fallback["configured"]),
+            "checkpoint authentication mismatch")
+
+
 def history(chain, identity, tag, workflow):
     previous = None
-    sha = identity["approved_sha"]
     for index, item in enumerate(chain):
         files = checkpoint_files(item, workflow, tag, index == 0, index == len(chain) - 1)
         require(decode(files["release-identity.json"]) == dict(identity, tag=tag), "wrong retained approval")
-        auth = decode(files["auth-evidence.json"])
-        fields = dict(schema_version="shipper.release_auth_evidence.v1", workflow="Release", environment="release",
-                      job="release-resume" if index else "publish-crates-io", commit=sha, tree=identity["approved_tree"],
-                      run_id=str(item["workflow_run"]["id"]), run_attempt="1", workflow_event_commit=sha,
-                      selected_token_source=identity["auth_posture"])
-        require(all(auth[k] == v for k, v in fields.items()), "checkpoint authentication mismatch")
+        check_auth(decode(files["auth-evidence.json"]), identity, item["workflow_run"]["id"], index == 0)
         if previous:
             require(all(files[k] == previous[k] for k in FIXED)
                     and files["events.jsonl"].startswith(previous["events.jsonl"]),
@@ -197,6 +210,12 @@ def clean_env():
     return {k: os.environ[k] for k in ("PATH", "HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN") if k in os.environ}
 
 
+def plan_identity(plan):
+    # Locations and display text vary between the runner and operator checkout.
+    return (plan["schema_version"], plan["plan_id"], plan["registry"], plan["publishable_count"],
+            [(p["order"], p["name"], p["version"], p["dependencies"]) for p in plan["packages"]])
+
+
 def verify_completion(files, temp):
     # Use the real plan validator and durable status, including trusted resume
     # skips, receipt correlation and the full-plan completion check. Never replay.
@@ -213,6 +232,9 @@ def verify_completion(files, temp):
     tools = build / "debug"
     run("retained release preflight", [tools / "xtask", "verify-release-preflight"], cwd=temp, env=env)
     plan = decode(files["plan.txt"])
+    current = decode(run("approved checkout plan", [tools / "shipper", "plan", "--registry", "crates-io",
+                                                  "--format", "json"], env=env))
+    require(plan_identity(current) == plan_identity(plan), "retained plan differs from the approved plan")
     status = decode(run("durable status", [tools / "shipper", "status", "--durable", "--format", "json",
                                           "--state-dir", state, "--registry", "crates-io"], env=env))
     outcome = status["outcome"]
@@ -271,7 +293,8 @@ def verify_public(plan, version, temp):
     help_checks = {}
     for cmd in ("doctor", "plan", "preflight", "publish", "resume", "status"):
         output = invoke("installed " + cmd + " help", exe, cmd, "--help")
-        require(b"Usage:" in output and cmd.encode() in output, "unexpected help for " + cmd)
+        require([line for line in output.splitlines() if line.startswith(b"Usage:")] ==
+                [f"Usage: shipper {cmd} [OPTIONS]".encode()], "unexpected help for " + cmd)
         help_checks[cmd] = digest(output)
     return dict(crates=checksums, resolved_lock_sha256=digest(lock), installed=installed,
                 help_sha256=help_checks, binary_sha256=binary["proof"]["sha256_file"](exe))
