@@ -46,8 +46,8 @@ def checked(args, *, cwd, env):
     return subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, check=True, timeout=45).stdout.strip()
 
 
-def workflow_step(name):
-    text = WORKFLOW.read_text(encoding="utf-8")
+def workflow_step(name, workflow=None):
+    text = (workflow or WORKFLOW).read_text(encoding="utf-8")
     match = re.search(r"^      - name: " + re.escape(name) + r"\n(?P<body>.*?)(?=^      - |^  [a-z]|\Z)", text, re.M | re.S)
     if match is None:
         raise AssertionError(f"missing workflow step: {name}")
@@ -237,6 +237,120 @@ class BinaryProof(unittest.TestCase):
         script = workflow_step(name).replace("${{ matrix.target }}", self.native_target).replace("${{ matrix.archive }}", TARGETS[self.native_target][0])
         return subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.repo, env=self.env,
                               capture_output=True, text=True, timeout=60)
+
+    def candidate_step(self, name, *, prefix="", **values):
+        script = workflow_step(name, ROOT / ".github/workflows/native-candidate.yml")
+        env = dict(self.env, SOURCE_SHA=self.sha, SOURCE_TREE=self.tree, VERSION=VERSION,
+                   GITHUB_SHA=self.sha, GITHUB_WORKFLOW_SHA=self.sha, TARGET=self.native_target,
+                   ARCHIVE=self.archive_path(self.native_target).name)
+        env.update(values)
+        return subprocess.run(["bash", "-c", prefix + script], cwd=self.repo, env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_candidate_is_manual_read_only_and_limited_to_swarm_main(self):
+        workflow = (ROOT / ".github/workflows/native-candidate.yml").read_text(encoding="utf-8")
+        trigger = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"^  ([^ ]+):", trigger, re.M), ["workflow_dispatch"])
+        self.assertIn("\npermissions:\n  contents: read\n", workflow)
+        for forbidden in ("secrets.", "environment:", ": write", "cargo publish", "shipper publish",
+                          "gh release", "id-token:"):
+            self.assertNotIn(forbidden, workflow)
+        guard = ("github.repository == 'EffortlessMetrics/shipper-swarm' && "
+                 "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'")
+        self.assertEqual(workflow.count("    if: " + guard), 2)
+        self.assertIn(guard + " && needs.native.result == 'success'", workflow)
+        self.assertEqual(workflow.count("persist-credentials: false"), 2)
+        self.assertIn("digest-mismatch: error", workflow)
+        self.assertLess(workflow.index("verify_binary.py source"), workflow.index("cargo fetch"))
+
+    def test_candidate_matches_dispatch_and_runs_actual_smoke_step(self):
+        check = "Match dispatched workflow and source"
+        self.assert_pass(self.candidate_step(check))
+        for field in ("GITHUB_SHA", "GITHUB_WORKFLOW_SHA", "SOURCE_SHA", "SOURCE_TREE"):
+            with self.subTest(field=field):
+                self.assertNotEqual(self.candidate_step(check, **{field: "f" * 40}).returncode, 0)
+        lock = self.repo / "Cargo.lock"
+        before = lock.read_bytes()
+        try:
+            lock.write_bytes(before + b"# changed before build\n")
+            self.assertNotEqual(self.candidate_step(check).returncode, 0)
+        finally:
+            lock.write_bytes(before)
+        archive = self.archive_path(self.native_target)
+        make_archive(archive, self.native_target, self.native_data)
+        smoke = "Run the archived executable"
+        output = archive.with_name(archive.name + ".smoke.json")
+        self.assertNotEqual(self.candidate_step(smoke, VERSION="0.4.0").returncode, 0)
+        self.assertFalse(output.exists())
+        self.assert_pass(self.candidate_step(smoke))
+        self.assertEqual(json.loads(output.read_text())["archive_sha256"], sha256(archive.read_bytes()))
+
+    def test_candidate_aggregate_requires_all_same_run_archives(self):
+        output = self.repo / "target/native-candidate.json"
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                output.unlink(missing_ok=True)
+                shutil.rmtree(self.artifacts, ignore_errors=True)
+                for target, (archive, _) in self.aggregate_fixtures().items():
+                    if missing and target == "x86_64-pc-windows-msvc":
+                        archive.unlink()
+                    archive.parent.rename(self.artifacts / ("candidate-" + archive.parent.name))
+                if not missing:
+                    for key in ("GITHUB_SHA", "GITHUB_WORKFLOW_SHA"):
+                        changed = self.candidate_step("Verify all four native receipts and archives",
+                                                      **{key: "f" * 40})
+                        self.assertNotEqual(changed.returncode, 0)
+                        self.assertFalse(output.exists())
+                        self.assertEqual(len(list(self.artifacts.glob("candidate-shipper-*"))), 4)
+                result = self.candidate_step("Verify all four native receipts and archives")
+                if missing:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assert_pass(result)
+                    self.assertEqual(len(json.loads(output.read_text())["targets"]), 4)
+
+    def test_candidate_rejects_empty_partial_filtered_or_failed_native_tests(self):
+        (self.repo / "target").mkdir(exist_ok=True)
+        cases = ["sequential_publish_captures_noisy_cargo_without_false_timeout",
+                 "parallel_publish_captures_noisy_cargo_without_false_timeout",
+                 "windows_timeout_with_inherited_pipes_preserves_ambiguous_event_authority",
+                 "windows_open_pipe_records_a_hold_without_a_duplicate_upload"]
+        stub = 'cargo() { printf "%s" "$TEST_LINES"; return "$STATUS"; }\n'
+        for count, status in [(0, 0), (1, 0), (2, 0), (3, 0), (4, 1), (4, 0)]:
+            lines = "".join(f"test {case} ... ok\r\n" for case in cases[:count])
+            for target in ["x86_64-pc-windows-msvc", "x86_64-apple-darwin"]:
+                needed = 4 if "windows" in target else 2
+                with self.subTest(target=target, count=count, status=status):
+                    result = self.candidate_step("Exercise native Cargo pipe cleanup", prefix=stub,
+                                                 TARGET=target, TEST_LINES=lines, STATUS=str(status))
+                    self.assertEqual(result.returncode == 0, count >= needed and not status, result.stderr)
+
+    def test_candidate_requires_native_supervision_and_both_windows_schedulers(self):
+        (self.repo / "target").mkdir(exist_ok=True)
+        step = "Check process supervision and interruption"
+        windows = "test ops::process::timeout::windows_tests::bounded_windows_supervision_has_an_external_watchdog ... ok"
+        stub = r'''
+cargo() { printf '%s\n' "$TEST_LINES"; }
+python() {
+    if [[ "$2" == scripts/ci/check-windows-publish-interruption.py ]]; then
+        [[ "$4" == "target/$TARGET/release/shipper.exe" ]] || exit 91
+        printf '{"stage":"%s","parallel":false,"upload_attempts":1}\n' "$3"
+        if [[ "$3" != "timeout" || "$MODE" != "missing" ]]; then
+            printf '{"stage":"%s","parallel":true,"upload_attempts":%s}\n' "$3" "$ATTEMPTS"
+        fi
+        if [[ "$3" == "timeout" && "$MODE" == "failed" ]]; then return 1; fi
+    else
+        command python "$@"
+    fi
+}
+'''
+        for mode in ("filtered", "missing", "duplicate", "failed", "complete"):
+            (self.repo / "target/native-tests.txt").unlink(missing_ok=True)
+            result = self.candidate_step(step, prefix=stub, TARGET="x86_64-pc-windows-msvc",
+                                         TEST_LINES="" if mode == "filtered" else windows, MODE=mode,
+                                         ATTEMPTS="2" if mode == "duplicate" else "1")
+            self.assertEqual(result.returncode == 0, mode == "complete", (mode, result.stderr))
 
     def test_native_archive_executes_version_help_and_offline_plan(self):
         self.assert_pass(self.smoke())

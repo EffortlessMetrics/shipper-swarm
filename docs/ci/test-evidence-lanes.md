@@ -32,6 +32,7 @@ this inventory aligned when workflows are added, removed, or retargeted.
 | `fuzz.yml` | path-scoped `push` + `pull_request`; nightly `schedule` + `workflow_dispatch` | Compile all fuzz binaries; execute selected campaigns only nightly/manually | Advisory |
 | `live-runner-interruption-rehearsal.yml` | `workflow_dispatch` + path-scoped same-repository `pull_request` | Safe two-job artifact interruption/resume proof; automatic GitHub-hosted route in swarm | Both selected jobs required when triggered |
 | `cross-run-recovery-rehearsal.yml` | Explicit swarm-only `workflow_dispatch` | Three separate seed/retry/finish runs with immediate-predecessor artifact provenance | Manual candidate evidence; not automatic PR proof |
+| `native-candidate.yml` | Manual dispatch on swarm `main` | Locked archive execution on four matching hosts and Cargo pipe tests | Development evidence for #417 and #460 |
 | `mutation.yml` | `schedule` + `workflow_dispatch` + `pull_request` (label-gated) | Weekly + label-gated PR | Advisory |
 | `release.yml` | `push` (tags `v*.*.*`) + `workflow_dispatch` | Tag-triggered | Required (when triggered) |
 | `ripr.yml` | `pull_request` + `workflow_dispatch` | Advisory (`continue-on-error: true`) | Advisory |
@@ -231,6 +232,35 @@ result behavior until a maintainer has reviewed the code.
 
 When manual full-CI proof is used as merge evidence, record the workflow run ID
 in the PR so future queue stewards can audit what was proven.
+
+## Native archive and cleanup checks
+
+After the candidate merges, fetch the current swarm main commit and tree.
+Run this once for the selected source. Use the intended version from the
+release plan.
+
+```bash
+git fetch origin main
+gh workflow run native-candidate.yml --repo EffortlessMetrics/shipper-swarm \
+  --ref main -f source_sha="$(git rev-parse FETCH_HEAD)" \
+  -f source_tree="$(git rev-parse 'FETCH_HEAD^{tree}')" -f version=0.5.0
+```
+
+Require four passing native jobs and a successful aggregate on that SHA.
+Each job builds with the locked toolchain, runs the extracted executable's
+version, help and offline plan, then exercises both schedulers with fixture
+Cargo. Require the native process supervision tests on each host. The
+Linux job sends termination signals to the optimized facade. Windows checks
+inherited pipes and exercises Ctrl+Break after a nonzero exit, during timeout,
+backoff and final visibility checks. Each Windows fixture must record exactly
+one fake upload across interruption and resume for each scheduler. A skipped
+job or an empty test filter cannot qualify the source.
+
+Record the run and attempt. Download the four `candidate-shipper-*` bundles
+within seven days. The `native-candidate-receipts` bundle retains the per-host
+smoke reports, test output and aggregate for 90 days. These qualify development
+builds only. Release authority independently builds and verifies its own
+approved source and archives before publication.
 
 ## Policy Gates (xtask-Enforced, Inside `ci.yml`'s `policy` Job)
 
