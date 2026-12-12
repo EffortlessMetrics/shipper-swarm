@@ -1,0 +1,6 @@
+kind: fixed
+body: Keep publishes, dry runs and rehearsal installs on the selected Cargo registry, including crates-io, even when Cargo has a different default. Refuse blank names and block crates-io as a rehearsal target even with a local API.
+time: 2026-12-12T02:52:41Z
+custom:
+  Audience: Mixed
+  Importance: Headline

@@ -9117,18 +9117,31 @@ mod tests {
             ws.plan.registry.index_base = Some("https://index.registry.example".to_string());
             let state_dir = td.path().join("evidence");
             let mut opts = default_opts(state_dir.clone());
-            opts.rehearsal_registry = Some("public-alias".to_string());
-            opts.registries = vec![Registry {
-                name: "public-alias".to_string(),
-                api_base: "https://rehearsal.crates.io:444/api".to_string(),
-                index_base: Some("https://index.rehearsal.crates.io:444/index".to_string()),
-            }];
+            for (name, api, index) in [
+                (
+                    "public-alias",
+                    "https://rehearsal.crates.io:444/api",
+                    "https://index.rehearsal.crates.io:444/index",
+                ),
+                (
+                    "crates-io",
+                    "http://127.0.0.1:18081/api",
+                    "http://127.0.0.1:18081/index",
+                ),
+            ] {
+                opts.rehearsal_registry = Some(name.to_string());
+                opts.registries = vec![Registry {
+                    name: name.to_string(),
+                    api_base: api.to_string(),
+                    index_base: Some(index.to_string()),
+                }];
 
-            let mut reporter = CollectingReporter::default();
-            let error = run_rehearsal(&ws, &opts, &mut reporter)
-                .expect_err("crates.io family alias must fail");
-            assert!(error.to_string().contains("crates.io family"));
-            assert!(!state_dir.exists());
+                let mut reporter = CollectingReporter::default();
+                let error = run_rehearsal(&ws, &opts, &mut reporter)
+                    .expect_err("crates.io family alias must fail");
+                assert!(error.to_string().contains("crates.io family"), "{error:#}");
+                assert!(!state_dir.exists());
+            }
         });
     }
 

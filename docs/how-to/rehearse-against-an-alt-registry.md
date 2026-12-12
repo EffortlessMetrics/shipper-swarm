@@ -87,7 +87,10 @@ What this does:
 
 1. Validates that the rehearsal registry is configured, has a different name,
    and has no normalized API/index authority overlap with the live target.
-   Every `crates.io` or `.crates.io` host is rejected as a rehearsal target.
+   Shipper rejects Cargo's built-in `crates-io` name even with a loopback
+   API, and rejects every `crates.io` or `.crates.io` host under any name.
+   Check that Cargo's own configuration maps the selected name to the same
+   isolated service. Shipper's API URL cannot change Cargo's upload target.
    This configured-identity guard does not prove DNS/CNAME, resolved-IP, or
    administrative isolation; independently verify the non-live service.
 2. For each crate in the plan (topological order):

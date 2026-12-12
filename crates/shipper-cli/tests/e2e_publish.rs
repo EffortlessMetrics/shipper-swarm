@@ -566,6 +566,7 @@ fn single_crate_publish_creates_state_and_receipt() {
 
     let state_dir = td.path().join(".shipper");
 
+    let publish_log = td.path().join("cargo.log");
     let output = loopback_shipper_cmd()
         .timeout(Duration::from_secs(20))
         .arg("--manifest-path")
@@ -585,6 +586,8 @@ fn single_crate_publish_creates_state_and_receipt() {
         .env("PATH", &new_path)
         .env("REAL_CARGO", &real_cargo)
         .env("SHIPPER_CARGO_BIN", &fake_cargo)
+        .env("SHIPPER_FAKE_PUBLISH_LOG", &publish_log)
+        .env("CARGO_REGISTRY_DEFAULT", "other-registry")
         .env("SHIPPER_FAKE_PUBLISH_EXIT", "0")
         .assert()
         .success()
@@ -642,6 +645,27 @@ fn single_crate_publish_creates_state_and_receipt() {
     assert!(
         receipt.get("finished_at").is_some(),
         "receipt should have finished_at"
+    );
+
+    // A different Cargo default must never retarget the recorded attempt.
+    let invocations = read_publish_log(&publish_log);
+    assert_eq!(invocations.len(), 1);
+    let command = format!("cargo {}", invocations[0].trim());
+    assert_eq!(
+        command,
+        "cargo publish -p demo --registry crates-io --allow-dirty"
+    );
+    assert_eq!(receipt["registry"]["name"], "crates-io");
+    let events = fs::read_to_string(state_dir.join("events.jsonl")).expect("read events");
+    let attempts = events
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event"))
+        .filter(|event| event["event_type"]["type"] == "package_attempted")
+        .collect::<Vec<_>>();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0]["event_type"]["command"],
+        "cargo publish -p demo --registry crates-io"
     );
 
     registry.join();
