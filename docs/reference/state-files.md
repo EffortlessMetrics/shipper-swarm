@@ -195,7 +195,8 @@ consumers must handle that compatibility surface.
 The stop marker must remain the last authoritative event. Ordinary
 preflight takes the writer guard and puts its diagnostics in a separate
 `preflight-only-<session>.events.jsonl` file when publication evidence
-exists. This applies to the CLI and the default library entry points.
+exists, including a rehearsal cleanup hold recorded only in the journal.
+This applies to the CLI and the default library entry points.
 Explicit `preflight --preflight-only` always uses a separate audit.
 Rehearsal refuses to replace the lock record of a stopped or unfinished
 execution. It also refuses if state, reconciliation or a receipt remains

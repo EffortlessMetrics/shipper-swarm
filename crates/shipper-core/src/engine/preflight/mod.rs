@@ -17,7 +17,7 @@ use crate::lock::LockReservation;
 use crate::ops::auth;
 use crate::plan::PlannedWorkspace;
 use crate::runtime::execution::resolve_state_dir;
-use crate::state::{events, execution_state, run_observation};
+use crate::state::{events, execution_state};
 use crate::types::{
     AuthType, EventType, Finishability, PreflightReport, PublishEvent, RuntimeOptions,
 };
@@ -226,7 +226,7 @@ fn resolve_events_path(
                 "cannot inspect the event journal; preserve it and use --preflight-only"
             )
         })?;
-        if !run_observation::has_execution_history(&log) {
+        if !super::publish::admission::has_execution_evidence(&log) {
             return Ok(path);
         }
     }

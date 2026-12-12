@@ -317,8 +317,10 @@ fn ensure_upload_checkpoint_is_safe(
     Ok(())
 }
 
-fn ensure_no_retained_execution(state_dir: &Path, log: &events::EventLog) -> Result<()> {
-    let has_execution = log.all_events().iter().any(|event| {
+/// Isolate diagnostics even without a run boundary. In particular, a
+/// rehearsal can leave a process-cleanup hold as journal-only evidence.
+pub(in crate::engine) fn has_execution_evidence(log: &events::EventLog) -> bool {
+    log.all_events().iter().any(|event| {
         !matches!(
             event.event_type,
             EventType::PlanCreated { .. }
@@ -338,11 +340,14 @@ fn ensure_no_retained_execution(state_dir: &Path, log: &events::EventLog) -> Res
                 | EventType::RehearsalSmokeCheckSucceeded { .. }
                 | EventType::RehearsalSmokeCheckFailed { .. }
         )
-    });
+    })
+}
+
+fn ensure_no_retained_execution(state_dir: &Path, log: &events::EventLog) -> Result<()> {
     ensure!(
-        !has_execution
-            && !state::receipt_path(state_dir).exists()
-            && !state::reconciliation_path(state_dir).exists(),
+        !has_execution_evidence(log)
+            && !state::receipt_path(state_dir).try_exists()?
+            && !state::reconciliation_path(state_dir).try_exists()?,
         "publish state is missing while retained execution evidence exists in {}; preserve that evidence and restore the required state before retrying",
         state_dir.display()
     );
@@ -415,6 +420,7 @@ pub(in crate::engine) fn reserve_rehearsal(
         if !run_observation::has_execution_history(&log) {
             ensure!(
                 retained.is_none()
+                    && !has_execution_evidence(&log)
                     && !state::reconciliation_path(state_dir).try_exists()?
                     && !state::receipt_path(state_dir).try_exists()?,
                 "cannot rehearse over publication records without execution history; preserve the records and use a separate state directory"
