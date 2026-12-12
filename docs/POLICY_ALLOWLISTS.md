@@ -38,7 +38,7 @@ name = "clippy::dbg_macro"
 level = "deny"
 class = "hygiene"
 reason = "Debug macros are not a reviewable diagnostics path"
-since = "0.0.0"
+since = "1.95"
 
 # Example proposal only
 [[planned]]

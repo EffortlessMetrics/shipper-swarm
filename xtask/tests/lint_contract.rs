@@ -130,8 +130,9 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
     (
         "clippy::type_complexity",
-        "pub fn nesting(_: Vec<Option<(u8, Vec<Option<(u8, u8)>>)>>) {}",
-        "pub type Rows = Vec<Option<(u8, u8)>>; pub fn nesting(_: Vec<Option<(u8, Rows)>>) {}",
+        // The reference adds one point to the score of 300.
+        "pub fn nesting(_: (Vec<Option<u8>>, Vec<Option<u8>>, Vec<Option<u8>>, &u8)) {}",
+        "pub fn nesting(_: (Vec<Option<u8>>, Vec<Option<u8>>, Vec<Option<u8>>, u8)) {}",
     ),
     (
         "clippy::ignore_without_reason",
@@ -266,7 +267,8 @@ fn workspace_rules_fire_at_the_configured_level_and_accept_clean_controls() -> R
             .current_dir(dir)
             .env("CLIPPY_CONF_DIR", dir)
             .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            // An unset variable falls back to target and build rustflags.
+            .env("CARGO_ENCODED_RUSTFLAGS", "")
             .args([
                 "clippy",
                 "--tests",
