@@ -385,6 +385,107 @@ fn retained_registry_drift_is_refused_before_any_execution_effects() -> Result<(
 
 #[test]
 #[serial]
+fn pending_count_without_a_package_event_refuses_before_effects() -> Result<()> {
+    for parallel in [false, true] {
+        let mut fixture = Fixture::new(parallel, false);
+        fixture.opts.max_attempts = 2;
+        let mut supplied = init_state(&fixture.ws, &fixture.state_dir)?;
+        let path = events::events_path(&fixture.state_dir);
+        let mut log = events::EventLog::new();
+        for event_type in [
+            EventType::ExecutionStarted,
+            EventType::PlanCreated {
+                plan_id: supplied.plan_id.clone(),
+                package_count: 1,
+            },
+        ] {
+            log.record(PublishEvent {
+                timestamp: Utc::now(),
+                event_type,
+                package: String::new(),
+            });
+        }
+        log.write_to_file(&path)?;
+        crate::state::consistency::verify_unfinished_consistency(&path, &supplied, None)?;
+        supplied
+            .packages
+            .get_mut("demo@0.1.0")
+            .context("demo")?
+            .attempts = 1;
+        state::save_state(&fixture.state_dir, &supplied)?;
+        let original = fixture.snapshot()?;
+        for entry in [Entry::Publish, Entry::Resume, Entry::DirectParallel] {
+            let result = invoke(&fixture, entry, &fixture.opts, &mut supplied);
+            ensure!(
+                fixture.cargo_calls() == 0 && fixture.registry.hits() == 0,
+                "{entry:?} spent an unproved attempt"
+            );
+            let error = result.expect_err("a pending count requires a package event");
+            ensure!(
+                format!("{error:#}").contains("attempt count drift"),
+                "{error:#}"
+            );
+            ensure!(fixture.snapshot()? == original);
+        }
+        ensure!(
+            crate::state::consistency::verify_unfinished_consistency(&path, &supplied, None)
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn historical_uploaded_count_survives_visibility_only_timeout() -> Result<()> {
+    for parallel in [false, true] {
+        let mut fixture = Fixture::new(parallel, false);
+        fixture.opts.readiness.enabled = true;
+        fixture.opts.readiness.method = crate::types::ReadinessMethod::Api;
+        let mut state = init_state(&fixture.ws, &fixture.state_dir)?;
+        let package = state.packages.get_mut("demo@0.1.0").context("demo")?;
+        package.attempts = 1;
+        package.state = PackageState::Uploaded;
+        state::save_state(&fixture.state_dir, &state)?;
+        let resume = || {
+            fixture.with_cargo("71", || {
+                run_resume(
+                    &fixture.ws,
+                    &fixture.opts,
+                    &mut CollectingReporter::default(),
+                )
+            })
+        };
+        let failed = resume().expect_err("the retained upload is not yet visible");
+        ensure!(
+            format!("{failed:#}").contains("not yet visible"),
+            "{failed:#}"
+        );
+        let retained = fixture.retained()?;
+        ensure!(retained.packages["demo@0.1.0"].state == PackageState::Uploaded);
+        let path = events::events_path(&fixture.state_dir);
+        let log = events::EventLog::read_from_file(&path)?;
+        ensure!(
+            log.all_events()
+                .iter()
+                .any(|e| matches!(e.event_type, EventType::ReadinessTimeout { .. }))
+        );
+        let hits = fixture.registry.hits();
+        ensure!(hits > 0 && fixture.cargo_calls() == 0);
+        fixture.registry.respond_with(&[200]);
+        let receipt = resume()?;
+        ensure!(fixture.registry.hits() == hits + 1 && fixture.cargo_calls() == 0);
+        let saved = fixture.retained()?;
+        ensure!(saved.packages["demo@0.1.0"].state == PackageState::Published);
+        ensure!(saved.packages["demo@0.1.0"].attempts == 1 && saved.attempt_history.is_empty());
+        ensure!(receipt.packages[0].attempts == 1);
+        crate::state::consistency::verify_finalization_consistency(&path, &saved, &receipt, None)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn completed_attempt_count_drift_refuses_every_entry_before_effects() -> Result<()> {
     for parallel in [false, true] {
         let fixture = Fixture::new(parallel, false);

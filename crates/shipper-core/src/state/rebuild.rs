@@ -70,7 +70,14 @@ pub(super) fn rebuild_state_from_log(
     log: &events::EventLog,
     options: StateRebuildOptions,
 ) -> Result<ExecutionState> {
-    let events = log.all_events();
+    rebuild_state_from_prefix(events_path, log.all_events(), options)
+}
+
+pub(super) fn rebuild_state_from_prefix(
+    events_path: &Path,
+    events: &[PublishEvent],
+    options: StateRebuildOptions,
+) -> Result<ExecutionState> {
     let now = Utc::now();
     let created_at = events.first().map(|event| event.timestamp).unwrap_or(now);
     let updated_at = events.last().map(|event| event.timestamp).unwrap_or(now);
@@ -235,8 +242,12 @@ fn apply_event(
             // v0.4 had no PackageUploaded marker. Its first readiness check
             // followed the successful Cargo attempt and the Uploaded save.
             // A modern readiness start can be only a visibility probe.
-            if let (UploadWitness::Attempted { .. }, UploadWitness::LegacyUploaded(attempt)) =
-                upload_transition
+            if let (
+                UploadWitness::Attempted { .. },
+                UploadWitness::LegacyUploaded {
+                    number: attempt, ..
+                },
+            ) = upload_transition
                 && let Some(active) = active_attempt_for_key_mut(active_attempts, &event.package)
                 && active.attempt == attempt
             {
@@ -246,6 +257,17 @@ fn apply_event(
                     progress.state = PackageState::Uploaded;
                     progress.last_updated_at = event.timestamp;
                 }
+            } else if let (
+                UploadWitness::LegacyUploaded { number: prior, .. },
+                UploadWitness::LegacyUploaded { number, .. },
+            ) = upload_transition
+                && number > prior
+                && let Some(progress) = packages.get_mut(&event.package)
+                && progress.state == PackageState::Uploaded
+            {
+                // Preserve the old counter without inventing Cargo history.
+                progress.attempts = progress.attempts.max(number);
+                progress.last_updated_at = event.timestamp;
             }
         }
         EventType::PackageUploaded => {
@@ -300,9 +322,17 @@ fn apply_event(
         }
         EventType::PackageSkipped { reason } => {
             if let Some(progress) = ensure_event_package(packages, event, event.timestamp) {
-                progress.state = PackageState::Skipped {
-                    reason: reason.clone(),
-                };
+                // A terminal resume skip reports an omission. It cannot
+                // replace the earlier publication or its original skip reason.
+                if progress.state == PackageState::Pending
+                    && reason == "resume: state already published"
+                {
+                    progress.state = PackageState::Published;
+                } else if !super::consistency::trusted_resume_skip(&progress.state, reason) {
+                    progress.state = PackageState::Skipped {
+                        reason: reason.clone(),
+                    };
+                }
                 progress.last_updated_at = event.timestamp;
             }
         }
@@ -1658,6 +1688,90 @@ mod tests {
         let progress = state.packages.get("demo@0.1.0").expect("package");
         assert_eq!(progress.state, PackageState::Uploaded);
         assert_eq!(progress.last_updated_at, ts(3));
+    }
+
+    #[test]
+    fn rebuild_counts_only_complete_legacy_visibility_retries() -> Result<()> {
+        let key = "demo@0.1.0";
+        let started = EventType::ReadinessStarted {
+            method: ReadinessMethod::Api,
+        };
+        let mut history = vec![
+            EventType::PackageAttempted {
+                attempt: 1,
+                max_attempts: 0,
+                command: "cargo publish".into(),
+            },
+            EventType::PackageOutput {
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+            },
+            started.clone(),
+            EventType::ReadinessTimeout { max_wait_ms: 0 },
+            EventType::RetryScheduled {
+                attempt: 1,
+                max_attempts: 3,
+                reason: ErrorClass::Ambiguous,
+                message: "visibility".into(),
+                delay_ms: 1,
+                next_attempt_at: ts(7),
+            },
+            EventType::PublishWaiting {
+                reason: "retry backoff".into(),
+                delay_ms: 1,
+                until: ts(7),
+            },
+            EventType::RetryBackoffStarted {
+                attempt: 1,
+                max_attempts: 3,
+                reason: ErrorClass::Ambiguous,
+                message: "visibility".into(),
+                delay_ms: 1,
+                next_attempt_at: ts(7),
+            },
+            started,
+        ];
+        let replay = |history: &[EventType]| -> Result<u32> {
+            let events = history
+                .iter()
+                .cloned()
+                .map(|kind| event(0, key, kind))
+                .collect::<Vec<_>>();
+            let state = rebuild_state_from_prefix(
+                Path::new("events.jsonl"),
+                &events,
+                options().with_fallback_plan_id("plan"),
+            )?;
+            assert_eq!(state.attempt_history.len(), 1, "only one Cargo attempt");
+            Ok(state.packages[key].attempts)
+        };
+        assert_eq!(replay(&history)?, 2);
+        for missing in 1..history.len() {
+            let mut interrupted = history.clone();
+            interrupted.remove(missing);
+            assert_eq!(replay(&interrupted)?, 1, "missing event {missing}");
+        }
+        let original = history.clone();
+        if let EventType::RetryBackoffStarted { attempt, .. } = &mut history[6] {
+            *attempt = 2;
+        }
+        assert_eq!(replay(&history)?, 1);
+        history.clone_from(&original);
+        if let EventType::RetryScheduled { reason, .. } = &mut history[4] {
+            *reason = ErrorClass::Retryable;
+        }
+        assert_eq!(replay(&history)?, 1);
+        history.clone_from(&original);
+        if let EventType::PackageAttempted { max_attempts, .. } = &mut history[0] {
+            *max_attempts = 3;
+        }
+        history.insert(2, EventType::PackageUploaded);
+        assert_eq!(
+            replay(&history)?,
+            1,
+            "modern visibility polls never spend retries"
+        );
+        Ok(())
     }
 
     #[test]

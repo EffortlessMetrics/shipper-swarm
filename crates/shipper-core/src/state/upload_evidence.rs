@@ -16,9 +16,69 @@ pub(crate) enum UploadWitness {
     Unconfirmed(Option<u32>),
     NotLaunched(u32),
     Uploaded,
-    LegacyUploaded(u32),
+    LegacyUploaded {
+        number: u32,
+        retry: LegacyRetry,
+    },
     LegacyVisibilityFailed(u32),
     Terminal,
+}
+
+// In v0.4.0 another pass through the loop after a readiness timeout
+// advanced the saved counter but never ran Cargo. Recognize only that
+// writer's per-package sequence. A modern probe or a new invocation
+// cannot advance the legacy counter.
+#[derive(Clone, Copy)]
+pub(crate) enum LegacyRetry {
+    Idle,
+    Timeout,
+    Scheduled(u32),
+    Waiting(u32),
+    Backoff,
+    Closed,
+}
+
+impl LegacyRetry {
+    fn observe(self, number: u32, event: &EventType) -> (u32, Self) {
+        let next = match (self, event) {
+            (Self::Closed, _)
+            | (_, EventType::PackageStarted { .. } | EventType::PackageAttempted { .. }) => {
+                Self::Closed
+            }
+            (_, EventType::ReadinessTimeout { .. }) => Self::Timeout,
+            (
+                Self::Timeout,
+                EventType::RetryScheduled {
+                    attempt,
+                    max_attempts,
+                    reason: ErrorClass::Ambiguous,
+                    ..
+                },
+            ) if *attempt == number && *attempt > 0 && attempt < max_attempts => {
+                Self::Scheduled(*max_attempts)
+            }
+            (Self::Scheduled(limit), EventType::PublishWaiting { reason, .. })
+                if reason == "retry backoff" =>
+            {
+                Self::Waiting(limit)
+            }
+            (
+                Self::Waiting(limit),
+                EventType::RetryBackoffStarted {
+                    attempt,
+                    max_attempts,
+                    reason: ErrorClass::Ambiguous,
+                    ..
+                },
+            ) if *attempt == number && *max_attempts == limit => Self::Backoff,
+            (Self::Backoff, EventType::ReadinessStarted { .. }) => {
+                // The matching schedule proved number < max_attempts.
+                return (number + 1, Self::Idle);
+            }
+            _ => Self::Idle,
+        };
+        (number, next)
+    }
 }
 
 impl UploadWitness {
@@ -35,13 +95,17 @@ impl UploadWitness {
             (Self::Terminal, _) => self,
             (_, EventType::PackageUploaded) => Self::Uploaded,
             (
-                Self::LegacyUploaded(attempt),
+                Self::LegacyUploaded { number, .. },
                 EventType::PackageFailed {
                     class: ErrorClass::Ambiguous,
                     ..
                 },
-            ) => Self::LegacyVisibilityFailed(attempt),
-            (Self::Uploaded | Self::LegacyUploaded(_) | Self::LegacyVisibilityFailed(_), _) => self,
+            ) => Self::LegacyVisibilityFailed(number),
+            (Self::LegacyUploaded { number, retry }, event) => {
+                let (number, retry) = retry.observe(number, event);
+                Self::LegacyUploaded { number, retry }
+            }
+            (Self::Uploaded | Self::LegacyVisibilityFailed(_), _) => self,
             (
                 _,
                 EventType::PackageAttempted {
@@ -79,7 +143,10 @@ impl UploadWitness {
                     output_recorded: true,
                 },
                 EventType::ReadinessStarted { .. },
-            ) => Self::LegacyUploaded(number),
+            ) => Self::LegacyUploaded {
+                number,
+                retry: LegacyRetry::Idle,
+            },
             (
                 _,
                 EventType::PackageUploadUnconfirmed { .. }
@@ -170,8 +237,8 @@ impl UploadWitness {
                     })
             }
             Self::Uploaded => progress.state == PackageState::Uploaded,
-            Self::LegacyUploaded(attempt) => {
-                attempt == progress.attempts && progress.state == PackageState::Uploaded
+            Self::LegacyUploaded { number, .. } => {
+                number == progress.attempts && progress.state == PackageState::Uploaded
             }
             Self::LegacyVisibilityFailed(_) => self.requires_legacy_visibility_check(progress),
             // An authentic v0.4 snapshot could commit immediately before

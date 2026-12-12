@@ -40,11 +40,35 @@ A precheck that finds a version already visible can skip it at zero attempts.
 A retry that succeeds on attempt two has a cumulative count of two even if
 the current receipt's `evidence.attempts` lists just one call. Readiness and
 reconciliation poll counts measure registry observations separately.
+A Pending package with no matching journal row has zero attempts. A positive
+count in that position blocks admission even with a higher retry limit.
+
+Shipper 0.4.0 also counted another pass through its visibility loop after
+a successful upload. Replay recognizes the old Cargo output and readiness
+events followed by a timeout, matching retry schedule, wait, backoff and
+new readiness check. The old count survives without creating extra Cargo
+history. Shipper 0.4.0 omitted the receipt result, so Shipper reconstructs
+partial failure from its nonterminal receipt rows and checks that result
+against the journal. It preserves the original receipt bytes.
 
 A historical upload can predate the journal. A trusted terminal resume skip
 or recovery that only checks visibility cannot reconstruct that earlier
-count. The state and receipt must still agree. A later skip never resets
-a recorded attempt number. If `shipper status --durable` reports
+count. After a timeout or an interruption, an already accepted upload can
+check visibility again without spending another attempt. This exception
+preserves its historical count and cannot prove that Cargo accepted an upload.
+A resume skip must say exactly `resume: state already published` or
+`resume: state already skipped` for the corresponding terminal state.
+The state and current receipt must agree. A later skip never resets a
+recorded attempt number.
+
+Before moving a prior receipt into history, Shipper checks its counts
+against the whole journal through the corresponding completion. A later
+execution start cannot excuse drift. If several executions share the same
+plan, start time and result, their histories must agree on the counts.
+When an old count predates the available journal, the retained state can
+confirm it only if no later numbered attempt could have changed it.
+
+If `shipper status --durable` reports
 `evidence_disagreement`, preserve the files and inspect the journal before
 retrying. Do not edit the counters or raise the retry limit to hide drift.
 
