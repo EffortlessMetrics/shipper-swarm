@@ -1042,28 +1042,31 @@ jobs:
           for c in "${CRATES[@]}"; do
             echo "::group::crates.io exact version $c@$version"
             api_url="https://crates.io/api/v1/crates/$c/$version"
-            if api_json="$(curl --fail --location --silent --show-error --retry 3 "$api_url")" \
-              && jq -e --arg c "$c" --arg version "$version" \
-                '.version.name == $c and .version.num == $version and .version.yanked == false' \
-                <<<"$api_json" >/dev/null; then
+            # Only a failed request permits fallback. A contradictory or
+            # unreadable success response must stop release creation.
+            if api_json="$(curl --fail --location --silent --show-error --retry 3 \
+              --user-agent "shipper-release (https://github.com/EffortlessMetrics/shipper)" "$api_url")"; then
+              jq -se --arg c "$c" --arg version "$version" '
+                length == 1 and (.[0].version |
+                  .crate == $c and .num == $version and .yanked == false)
+              ' <<<"$api_json" >/dev/null || {
+                echo "::error::crates.io API did not confirm the exact unyanked version: $c@$version"
+                exit 1
+              }
               echo "verified through crates.io API: $c@$version"
             else
-              lower="${c,,}"
-              case "${#lower}" in
-                1) index_path="1/$lower" ;;
-                2) index_path="2/$lower" ;;
-                3) index_path="3/${lower:0:1}/$lower" ;;
-                *) index_path="${lower:0:2}/${lower:2:2}/$lower" ;;
-              esac
+              # All approved packages are lowercase and at least four characters.
+              index_path="${c:0:2}/${c:2:2}/$c"
               index_jsonl="$(curl --fail --location --silent --show-error --retry 3 \
                 "https://index.crates.io/$index_path")" || {
                 echo "::error::crates.io API and sparse-index lookup failed: $c@$version"
                 exit 1
               }
-              jq -s -e --arg version "$version" \
-                'any(.[]; .vers == $version and .yanked == false)' \
-                <<<"$index_jsonl" >/dev/null || {
-                echo "::error::exact crates.io version missing or yanked: $c@$version"
+              jq -se --arg c "$c" --arg version "$version" '
+                all(.[]; .name == $c and (.vers | type == "string") and (.yanked | type == "boolean"))
+                and ([.[] | select(.vers == $version)] | length == 1 and .[0].yanked == false)
+              ' <<<"$index_jsonl" >/dev/null || {
+                echo "::error::sparse index did not confirm one exact unyanked version: $c@$version"
                 exit 1
               }
               echo "verified through sparse index: $c@$version"

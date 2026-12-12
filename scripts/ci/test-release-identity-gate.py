@@ -632,6 +632,84 @@ def test_installed_facade(workflow):
     print("Passed installed binary selection, approved version and process outcome checks.")
 
 
+def test_public_versions(workflow):
+    """Run the post-publish step with real jq and no network or Cargo on PATH."""
+    job = workflow.split("  publish-crates-io:\n", 1)[1].split("\n  create-release:", 1)[0]
+    step = job.split("      - name: Verify crates on crates.io\n", 1)[1].split("\n      - ", 1)[0]
+    before, body = step.split("        run: |\n", 1)
+    assert before.strip() == "if: steps.publish.outcome == 'success'"
+    version = "0.5.0"
+    expression = "${{ needs.release-identity-gate.outputs.approved_version }}"
+    assert expression in body
+    script = body.replace(expression, version)
+    assert "${{" not in script
+    shims = r'''
+curl() {
+    url="${!#}"
+    printf '%s\n' "$url" >> requests
+    case "$url" in
+        https://crates.io/api/v1/crates/*) [[ -n "$API" ]] || return 22
+            name="${url%/*}"; name="${name##*/}"; reply="$API" ;;
+        https://index.crates.io/sh/ip/*) [[ -n "$INDEX" ]] || return 22
+            name="${url##*/}"; reply="$INDEX" ;;
+        *) return 22 ;;
+    esac
+    printf '%s\n' "${reply//CRATE/$name}"
+}
+cargo() {
+    [[ "$*" == "install shipper --version =0.5.0 --registry crates-io --locked --root $RUNNER_TEMP/shipper-public-install" ]] || exit 81
+    printf 'install\n' >> requests
+}
+'''
+    api = '{"version":{"crate":"CRATE","num":"0.5.0","yanked":false}}'
+    row = '{"name":"CRATE","vers":"0.5.0","yanked":false}'
+    other = row.replace("0.5.0", "0.4.0")
+    cases = [
+        ("api", api, "", True),
+        ("fallback", "", other + "\n" + row, True),
+        ("unavailable", "", "", False),
+        ("malformed-api", "{", row, False),
+        ("multiple-api", api + "\n" + api, row, False),
+        ("wrong-api-crate", api.replace("CRATE", "peer"), row, False),
+        ("wrong-api-version", api.replace("0.5.0", "0.4.0"), row, False),
+        ("yanked-api", api.replace("false", "true"), row, False),
+        ("missing-yanked-api", api.replace(',"yanked":false', ''), row, False),
+        ("wrong-api-field", api.replace('"crate"', '"name"'), row, False),
+        ("wrong-index-crate", "", row.replace("CRATE", "peer"), False),
+        ("mixed-index", "", other.replace("CRATE", "peer") + "\n" + row, False),
+        ("wrong-index-version", "", other, False),
+        ("yanked-index", "", row.replace("false", "true"), False),
+        ("untyped-index", "", row.replace("false", "0"), False),
+        ("missing-yanked-index", "", row.replace(',"yanked":false', ''), False),
+        ("duplicate-index", "", row + "\n" + row, False),
+        ("conflicting-index", "", row + "\n" + row.replace("false", "true"), False),
+        ("malformed-index", "", row + "\n{", False),
+    ]
+    with tempfile.TemporaryDirectory(prefix="shipper-public-versions-") as temp:
+        root = Path(temp)
+        (root / "jq").symlink_to(shutil.which("jq"))
+        binary = root / "shipper-public-install/bin/shipper"
+        binary.parent.mkdir(parents=True)
+        write_executable(binary, '#!/bin/sh\n[ "$*" != "--version" ] || echo shipper 0.5.0\n')
+        requests = root / "requests"
+        for case, response, fallback, success in cases:
+            requests.write_text("")
+            result = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-c", shims + script],
+                                    env=dict(PATH=temp, RUNNER_TEMP=temp, API=response, INDEX=fallback),
+                                    cwd=root, text=True, capture_output=True, timeout=10)
+            calls = requests.read_text().splitlines()
+            assert (result.returncode == 0) == success, (case, calls, result)
+            if success:
+                expected = [f"https://crates.io/api/v1/crates/{c}/{version}" for c in PACKAGES]
+                if not response:
+                    expected += [f"https://index.crates.io/sh/ip/{c}" for c in PACKAGES]
+                assert calls[-1] == "install" and sorted(calls[:-1]) == sorted(expected), (case, calls)
+            else:
+                assert "install" not in calls and "::error::" in result.stdout, (case, result)
+                assert len(calls) == (1 if response else 2), (case, calls)
+    print(f"Passed {len(cases)} post-publish version and install gate checks.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -644,6 +722,7 @@ def main():
     if args.xtask is not None:
         test_installed_facade(workflow)
         test_execution_config_drift(workflow)
+        test_public_versions(workflow)
         test_release_preflight(workflow, args.xtask.resolve(strict=True))
         test(workflow, args.xtask.resolve(strict=True))
 

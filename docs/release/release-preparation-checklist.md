@@ -427,7 +427,14 @@ git push origin "v$VERSION"
 - [ ] The tag push occurs only in `EffortlessMetrics/shipper`.
 - [ ] Tag-time publication is gated by the approved identity, reversible proof, all four fresh native checks and successful staging of the separately approved dispatch archives. Rebuilds cannot replace the approved files.
 - [ ] The GitHub Release is bound to `RELEASE_NOTES_v<version>.md`; generated notes are not its authority.
-- [ ] Each exact `name@<version>` is verified before publication; the public install smoke is recorded in Section I after publication.
+- [ ] After the crate uploads and before GitHub Release creation, verify each
+  exact `name@<version>` is available and unyanked. The workflow checks the
+  crates.io API fields `version.crate`, `version.num` and `version.yanked`.
+  If the request fails, the sparse index must identify the requested crate
+  and contain exactly one record for that version with `yanked: false`.
+  Stop on a conflicting or malformed API response. Retain the checkpoint
+  and investigate before retrying any release step. Record the public
+  install smoke in Section I.
 - [ ] Publish workflow run ID is recorded above.
 
 ## H. Publication train monitoring
