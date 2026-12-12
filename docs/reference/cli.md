@@ -297,12 +297,14 @@ needs evidence that its publisher has stopped before status can recommend
 resume. Corrupt or unreadable evidence is a command error (exit `1`, empty
 stdout, diagnostic on stderr) before a durable envelope can be classified.
 
-Durable status checks the full reconciliation history against the event log.
+Durable status checks each crate version’s ordered reconciliation outcomes
+against the event log.
 The last appended outcome for each `name@version` determines whether that
 version still has an unresolved `still_unknown` result. A later `published`
 or `not_published` for the same version resolves that uncertainty. Preserve
 the earlier records. An unresolved outcome for another crate or version
-still requires reconciliation.
+still requires reconciliation. A mismatched package identity or an operator
+action that contradicts its recorded outcome yields `evidence_disagreement`.
 
 ### Parallel
 

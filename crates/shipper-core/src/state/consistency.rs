@@ -1068,6 +1068,12 @@ fn verify_reconciliation_evidence(
         .collect();
     let mut report_outcomes: BTreeMap<String, Vec<_>> = BTreeMap::new();
     for record in &report.records {
+        if record.operator_action != super::reconciliation::operator_action_for(&record.outcome) {
+            findings.push(format!(
+                "{} reconciliation drift: operator action disagrees with the recorded outcome",
+                record.package
+            ));
+        }
         report_outcomes
             .entry(record.package.clone())
             .or_default()
@@ -1321,6 +1327,7 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("missing reconciliation record"))?;
         let mut unknown_record = published_record.clone();
         unknown_record.outcome = unknown;
+        unknown_record.operator_action = ReconciliationOperatorAction::OperatorActionRequired;
         let mut final_record = published_record;
         final_record.outcome = ReconciliationOutcome::Published {
             attempts: 2,
@@ -1333,6 +1340,7 @@ mod tests {
             .records
             .get_mut(0)
             .ok_or_else(|| anyhow::anyhow!("missing reconciliation record"))?;
+        record.operator_action = ReconciliationOperatorAction::MarkPublishedContinue;
         record.outcome = ReconciliationOutcome::Published {
             attempts: 2,
             elapsed_ms: 20,

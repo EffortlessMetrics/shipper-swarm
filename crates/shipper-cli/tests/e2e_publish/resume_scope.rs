@@ -782,9 +782,12 @@ fn durable_status_recognizes_recovery_after_an_unknown_upload() -> Result<()> {
             .as_array_mut()
             .context("records")?
             .remove(0);
-        let mut mismatched = history;
+        let mut mismatched = history.clone();
         mismatched["records"][1]["version"] = serde_json::json!("0.2.0");
-        for corrupt in [truncated, mismatched] {
+        let mut contradictory = history;
+        contradictory["records"][1]["operator_action"] =
+            serde_json::json!("operator_action_required");
+        for corrupt in [truncated, mismatched, contradictory] {
             fs::write(
                 fixture.state_dir.join("reconciliation.json"),
                 serde_json::to_vec(&corrupt)?,
