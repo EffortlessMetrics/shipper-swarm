@@ -14,12 +14,13 @@ Use the `shipper` facade binary for the user-facing workflow:
 shipper doctor
 shipper plan
 shipper status
-shipper preflight
+shipper preflight --preflight-only
 ```
 
 `doctor` catches local setup blockers, `plan` shows what would publish,
 `status` compares local versions to the registry, and `preflight` gives the
-release-readiness verdict.
+release-readiness verdict. Check that verdict for the matching plan. In 0.5,
+`failed` and `not_proven` assessments can also exit `0`.
 
 `status` is read-only. Its help shows only controls that affect inspection;
 publish and resume controls remain accepted for command-line compatibility but
@@ -44,7 +45,7 @@ base changes the plan ID under the existing API-and-ordered-packages hash contra
 `plan` and `preflight` inspect one target at a time and each emit one JSON
 document. To inspect an entry from `[[registries.registries]]`, select it with
 `shipper plan --registries private-reg` or
-`shipper preflight --registries private-reg`. Repeat for each target before a
+`shipper preflight --preflight-only --registries private-reg`. Repeat for each target before a
 multi-registry publish. These two commands reject selectors resolving to more
 than one registry before Shipper's execution probes, verification, or state/event
 writes. Workspace discovery still runs Cargo metadata first; dependency resolution
@@ -81,11 +82,16 @@ When `--from-receipt` is omitted, `plan-yank` and `fix-forward` read
 
 ### Containment evidence failures
 
-Direct yanks, yank-plan execution and remediation execution require exclusive
-ownership of the state directory. They hold it through the Cargo calls and
-evidence updates. A competing owner or retained lock record blocks execution
-before any yank. Check the holder and preserve its evidence. Read-only planning
-and dry runs do not require this ownership.
+Direct yanks, yank-plan execution and remediation execution take the same
+lock as publishing for the selected workspace and state directory. They
+hold it through the Cargo calls and evidence updates. A competing owner
+or retained lock record for that key blocks execution before any yank.
+Check the holder and preserve the evidence. Read-only plans and dry runs
+do not require this ownership.
+
+Use a separate state directory for each workspace. Different workspace
+roots can acquire separate locks even when they share an absolute
+`--state-dir` path.
 
 Before starting a yank, Shipper prepares the event-log destination. A requested
 `--mark-compromised` amendment also requires a readable receipt for the selected
@@ -117,7 +123,8 @@ execution does not define another JSON result envelope.
 | Command | What it does | Writes state? |
 |---|---|---|
 | `shipper plan` | Compute and print the deterministic publish order | No |
-| `shipper preflight` | Run safety checks without publishing | No (emits events) |
+| `shipper preflight` | Run safety checks without publishing | Appends events to the journal |
+| `shipper preflight --preflight-only` | Run a standalone assessment | Writes a separate session event log |
 | `shipper publish` | Publish missing workspace versions; skip already-published `name@version` pairs | Yes |
 | `shipper resume` | Continue from the last persisted state | Yes |
 | `shipper rehearse` | Publish the plan to an alternate registry and verify it there | Yes (`rehearsal.json`, events) |
@@ -176,6 +183,10 @@ DNS, resolved-address, account, namespace, or administrative isolation.
 
 ### Preflight
 
+- `--preflight-only` — record the assessment in a separate
+  `preflight-only-<session>.events.jsonl` file. Use this for a standalone
+  check before a fresh run. The generated GitHub Actions publish step
+  stops if it finds an existing `events.jsonl`.
 - `--allow-dirty` — permit a dirty git working tree
 - `--skip-ownership-check` — skip the owners preflight
 - `--strict-ownership` — fail preflight on any ownership ambiguity
@@ -256,7 +267,7 @@ verify the intended checkout before recovery.
 
 The three status modes have independent contracts:
 
-| Mode | Reads | Schema | Registry access |
+| Mode | Reads | Schema | Live publication-status probes |
 |---|---|---|---|
 | `shipper status` | workspace plan and registry observations | `shipper.status.v1` | yes |
 | `shipper status --watch` | local state and events | `shipper.status.watch.v1` | no |
@@ -264,7 +275,9 @@ The three status modes have independent contracts:
 
 `--watch` and `--durable` conflict. Durable mode also rejects the multi-registry
 selectors because it must not guess which segregated state directory represents
-the run; singular `--registry` remains available to select the matching plan.
+the run. Use the [matching single-registry configuration and state directory](../how-to/run-in-github-actions.md#exit-codes).
+The singular `--registry` flag changes the name without looking up endpoints
+in the multi-registry list. All three modes run Cargo metadata during discovery.
 Durable status reports one of `no_evidence`, `terminal`, `interrupted`,
 `ambiguous`, `identity_mismatch`, `live`, `unknown`, or
 `evidence_disagreement`. All but a coherent `interrupted` result are commandless
@@ -328,6 +341,7 @@ workspace publishing and recovery.
 
 | Command | Scenario | Exit |
 |---|---|---:|
+| `shipper` | No subcommand, first-run guidance only | `2` |
 | `shipper publish` | All package versions already exist | `0` |
 | `shipper publish` | Mixed skipped-existing and successful publishes | `0` |
 | `shipper publish` | Finalized permanent failure | `2` |
@@ -373,7 +387,8 @@ Read the exit code together with the current invocation's output.
 A finalized plan with any unfinished package reports `partial_failure`,
 even if every package failed. The current finalizer never emits
 `complete_failure`. Clap can return `2` for invalid arguments without
-running the engine. Files from an earlier invocation can still exist.
+running the engine. Bare `shipper` also returns `2` after printing first-run
+guidance. Files from an earlier invocation can still exist.
 
 In `shipper.publish.v1`, the `outcome` field reflects full-plan progress and
 receipt membership. Terminal success is `none_complete`,

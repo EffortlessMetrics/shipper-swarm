@@ -26,6 +26,12 @@ approving the job. Confirm the registry name, API URL and index URL match
 the intended destination for that credential. A registry name alone does
 not pin the API host.
 
+Commit `/.shipper/` in the root `.gitignore` before dispatch. Check it with
+`git check-ignore -v .shipper/plan.txt`. The workflow creates plan and
+preflight files before Shipper checks the working tree. Untracked files
+can stop the run. Keep the configuration and ignore rules under review
+and [retain the evidence separately](../reference/state-files.md#before-the-first-run).
+
 The final two steps are the output of `shipper ci github-actions`, inserted under
 `jobs.publish.steps`. The job installs the tool and performs proof first. Its
 preflight uses `--preflight-only`, which writes a session sidecar rather than
@@ -93,12 +99,20 @@ jobs:
             > "$SHIPPER_STATE_DIR/preflight.json"
           jq -e -s --slurpfile plan "$SHIPPER_STATE_DIR/plan.txt" '
             length == 1 and ($plan | length == 1) and
+            ($plan[0] | .schema_version == "shipper.plan.v1" and
+             .outcome.status == "planned" and .outcome.publication_performed == false and
+             (.plan_id | type == "string" and length > 0) and
+             (.packages | type == "array" and length > 0) and
+             all(.packages[]; (.name | type == "string" and length > 0) and
+                 (.version | type == "string" and length > 0)) and
+             ([.packages[].name] | unique | length) == .publishable_count and
+             .publishable_count == (.packages | length)) and
             (.[0] | .schema_version == "shipper.preflight.v1" and
              .plan_id == $plan[0].plan_id and .finishability == "proven" and
              .outcome.status == "proven" and .outcome.publication_performed == false and
              .failed_checks == [] and .gaps == [] and .token_detected == true and
              (.dry_run_output | startswith("workspace dry-run: exit_code=0;")) and
-             (.packages | length > 0) and
+             (.packages | type == "array" and length > 0) and
              ([.packages[] | [.name, .version]] == [$plan[0].packages[] | [.name, .version]]) and
              all(.packages[]; .dry_run_passed == true and .ownership_verified == true and
                  .is_new_crate == false and .already_published == false))
@@ -210,11 +224,18 @@ configured until the Trusted Publishing path is proven end to end.
 > can indicate missing registration. Check the retained auth evidence and
 > per-crate configuration before choosing a recovery action.
 
-**Workflow**:
+**Token selection fragment**
+
+This excerpt shows how to select a token in a protected publish job. Keep
+the checkout review, pinned installation, plan and preflight checks, fresh
+state guard and artifact retention from the [complete workflow](#minimal-workflow).
+Use the selected credential for the ownership check. This example has a
+single protected job. In a workflow with multiple jobs, grant
+`id-token: write` only on the job that needs it.
 
 ```yaml
 permissions:
-  contents: write
+  contents: read
   id-token: write           # required to mint the OIDC token
 
 jobs:
@@ -222,10 +243,6 @@ jobs:
     runs-on: ubuntu-latest
     environment: release    # must match the crates.io trusted-publisher config
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install shipper --locked
-
       # Exchange the workflow's OIDC token for a short-lived
       # crates.io publish token. Output: steps.auth.outputs.token.
       - id: auth
@@ -261,8 +278,8 @@ output wins over the fallback; successful minting also works without a fallback
 secret. If the selected token is empty or whitespace-only, the shell exits before
 `shipper publish`. A nonempty but unusable minted token does not trigger an
 automatic fallback after publication fails. The fixed source labels reveal no
-token values. If you add Doctor or preflight steps to this fragment, give each
-the same selected-token expression rather than a different credential source.
+token values. Use the same selected-token expression for Doctor and preflight
+when integrating the fragment into your release job.
 
 `shipper doctor` validates the local workflow prerequisites it can see:
 `id-token: write`, `environment: release`,
@@ -333,57 +350,71 @@ stops the check before publication; it does not establish fresh state.
 
 ### Exit codes
 
-`shipper publish` and `shipper resume` use a structured exit-code vocabulary so CI can distinguish outcomes:
+Interpret the exit code from `shipper publish` or `shipper resume` with the
+current invocation's output for each registry.
 
 | Code | Meaning | CI action |
 |-----:|---------|-----------|
-| 0 | All packages published/skipped | Proceed |
-| 1 | General failure (config error, preflight failure, complete publish failure) | Alert / investigate |
-| 2 | Finalized partial publish result — some packages published, some failed | Inspect the outcome and retained evidence before deciding whether resume is safe |
+| 0 | All targeted packages were published or skipped | Confirm the intended plan and registries ran |
+| 1 | Operational error or controlled stop | Preserve earlier results and inspect each registry before choosing a recovery action |
+| 2 | Finalized partial result or Clap usage error | Check the current output to distinguish the two |
 
-Clap/usage errors also exit 2, but print usage and create no `.shipper/`
-execution evidence. They are not partial publish results. Do not branch on the
-number alone; for a finalized JSON result inspect `execution_result`,
-`safe_to_rerun` plus its reason, `next_action`, and evidence references.
+A plan with any unfinished package reports `partial_failure` even if every
+package failed. Argument errors can leave older state files in place. Never
+treat exit `2` as permission to retry. For completed JSON results read
+`execution_result` and `outcome.next_action`. Check
+`outcome.safe_to_rerun.value` for publish and `outcome.safe_to_resume.value`
+for resume. Preflight has a different contract. Require a proven assessment
+for the matching plan even when it exits `0`.
 
-Capture the code without hiding it from the job, then upload evidence for an
-operator-controlled follow-up:
+To retain machine-readable output, replace **only the final publish
+command** in the approved workflow's guarded shell block with the lines
+below. Keep its state-directory check, selected credential, working
+directory and always-run evidence upload. Plan and preflight must already
+have created the directory. Do not add a second publish step.
 
-```yaml
-- name: Publish
-  id: publish
-  shell: bash
-  run: |
-    set +e
-    shipper publish --format json \
-      > .shipper/publish.json \
-      2> .shipper/publish.stderr
-    code=$?
-    echo "shipper_exit=$code" >> "$GITHUB_OUTPUT"
-    exit "$code"
-
-- name: Upload retained evidence
-  if: always()
-  uses: actions/upload-artifact@v7
-  with:
-    name: shipper-state-final
-    path: .shipper/
-    include-hidden-files: true
+```bash
+set +e
+shipper publish --quiet --state-dir "$SHIPPER_STATE_DIR" --format json \
+  > "$SHIPPER_STATE_DIR/publish.json" \
+  2> "$SHIPPER_STATE_DIR/publish.stderr"
+code=$?
+echo "shipper_exit=$code" >> "$GITHUB_OUTPUT"
+exit "$code"
 ```
 
-For a wrapped plan-build or publish-engine failure before a receipt exists,
-inspect `.shipper/publish.stderr` for the redacted
-`shipper.publish.error.v1` envelope; stdout is intentionally empty in that
-case. Parser/usage and config/option-validation errors outside that typed
-boundary may instead be prose or usage output. The separate stderr file keeps
-either form available; retain both files with the rest of `.shipper/`.
+For wrapped plan-build and publish-engine failures, inspect the redacted
+`shipper.publish.error.v1` envelope in `$SHIPPER_STATE_DIR/publish.stderr`. Check
+the top-level guidance for that error. A target that fails before
+finalization has no completed result of its own. With multiple registries,
+an earlier target can already have emitted a result and saved a receipt.
+Parser, configuration and option errors can instead produce plain text.
+Retain both output files with the rest of the evidence.
 
-The completed-result JSON envelope carries `execution_result` (`"success"`,
-`"partial_failure"`, `"complete_failure"`) for programmatic gating. A later
-approved job may restore the exact artifact as `.shipper/` inside the exact
-source checkout and run `shipper status --durable` with the matching candidate
-binary. It should invoke `shipper resume` only when the evidence-backed rerun
-posture allows it.
+The current finalizer emits `success` or `partial_failure`. The schema's
+legacy `complete_failure` value is not a current finalizer result.
+An approved recovery job can restore the exact artifact to the original
+state directory in the matching checkout. Use the same binary, registry
+name, API and index settings. A multi-registry publish nests the evidence
+under the registry name. Inspect each target separately. The singular
+`--registry` flag sets a name. It does not load the corresponding API,
+index or policy from the multi-registry list.
+
+For a multi-registry run with the default state root and a registry named
+`internal`, use a reviewed configuration whose single `[registry]` entry
+matches that target's name, API, index and policy. Keep the other settings
+and Cargo registry mapping consistent with the release. Here
+`$RECOVERY_CONFIG` points to that file outside the clean checkout.
+
+```bash
+shipper status --durable --config "$RECOVERY_CONFIG" \
+  --registry internal --state-dir .shipper/internal
+```
+
+For a single target, keep its original state directory without adding the
+registry name. Require a positive resume decision and the `resume` action.
+Keep the same configuration, single registry and state path when invoking
+`shipper resume`.
 
 ## Generate and place the step snippet
 
@@ -404,6 +435,7 @@ For a custom directory, including spaces:
 shipper --state-dir 'release evidence' ci github-actions > shipper-release-steps.yml
 ```
 
+For this example, commit `/release evidence/` in the root `.gitignore`.
 Set the wrapper's job-level `SHIPPER_STATE_DIR` to `./release evidence` too, so
 plan and preflight use the same directory. The generated publish step passes that
 path to Shipper and the upload step names the same directory. Paths must be
