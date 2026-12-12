@@ -1,5 +1,5 @@
 kind: fixed
-body: Honor --quiet for successful config validation while keeping validation errors visible on stderr.
+body: Honor --quiet for config init and validate, keep errors visible on stderr, and show how to check a custom config path.
 time: 2026-11-20T10:53:38Z
 custom:
   Audience: Operators

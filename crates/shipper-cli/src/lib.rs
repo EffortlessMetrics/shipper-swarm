@@ -6841,16 +6841,27 @@ fn run_config_with_loopback(cmd: ConfigCommands, allow_loopback: bool, quiet: bo
                         output.display()
                     )
                 })?;
-            println!("Created configuration file: {}", output.display());
-            println!();
-            println!("Edit the file to customize shipper settings for your workspace.");
-            println!("Run `shipper config validate` to check the configuration.");
+            if !quiet {
+                println!("Created configuration file: {}", output.display());
+                println!();
+                println!("Edit the file to customize shipper settings for your workspace.");
+                if output == Path::new(".shipper.toml") {
+                    println!("Run `shipper config validate` to check the configuration.");
+                } else {
+                    println!(
+                        "Run `shipper config validate --path <file>` with the path shown above."
+                    );
+                }
+            }
         }
         ConfigCommands::Validate { path } => {
-            if !path.exists() {
+            if !path
+                .try_exists()
+                .with_context(|| format!("Failed to access config file: {}", path.display()))?
+            {
                 bail!(
                     "Config file not found: {}\n  \
-                     * run `shipper config init` to write a documented default there\n  \
+                     * run `shipper config init --output <file>` with that path to create a default\n  \
                      * or point at an existing file with `shipper config validate --path <file>`\n  \
                      Shipper runs fine without a config file — every setting has a default \
                      and CLI flags override both.",

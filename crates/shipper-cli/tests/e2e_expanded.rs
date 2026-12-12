@@ -1393,6 +1393,7 @@ fn config_validate_valid_snapshot() {
 }
 
 #[test]
+#[serial_test::serial]
 fn config_validate_quiet_suppresses_success_output() {
     let td = tempdir().expect("tempdir");
     let config_path = td.path().join(".shipper.toml");
@@ -1412,6 +1413,7 @@ fn config_validate_quiet_suppresses_success_output() {
 }
 
 #[test]
+#[serial_test::serial]
 fn config_validate_quiet_reports_invalid_config() {
     let td = tempdir().expect("tempdir");
     let config_path = td.path().join(".shipper.toml");
@@ -1689,22 +1691,16 @@ fn completion_elvish_generates_output() {
 #[test]
 fn config_init_output_message_snapshot() {
     let td = tempdir().expect("tempdir");
-    let config_path = td.path().join(".shipper.toml");
 
     let output = loopback_shipper_cmd()
-        .args(["config", "init", "-o", config_path.to_str().unwrap()])
+        .current_dir(td.path())
+        .args(["config", "init"])
         .output()
         .expect("failed to run");
 
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let normalized = stdout
-        .replace(config_path.to_str().unwrap(), "<CONFIG_PATH>")
-        .replace(
-            &config_path.to_str().unwrap().replace('\\', "/"),
-            "<CONFIG_PATH>",
-        );
-    assert_snapshot!("config_init_output_message", normalized);
+    assert_snapshot!("config_init_output_message", stdout);
 }
 
 // ===========================================================================
