@@ -2946,18 +2946,11 @@ mod tests {
         write_fake_tools(&bin);
         let env_vars = fake_program_env_vars(&bin);
         temp_env::with_vars(env_vars, || {
-            let server = spawn_registry_server(
-                std::collections::BTreeMap::from([(
-                    "/api/v1/crates/demo/0.1.0".to_string(),
-                    vec![(404, "{}".to_string())],
-                )]),
-                1,
-            );
+            let server = spawn_registry_server(BTreeMap::new(), 0);
             let ws = planned_workspace(td.path(), server.base_url.clone());
             let state_dir = td.path().join(".shipper");
 
-            // Seed: existing state says demo@0.1.0 is Published. Resume
-            // should recognize it and skip â€” but crucially, emit the event.
+            // Resume should trust the saved terminal state and record why.
             let mut packages = BTreeMap::new();
             packages.insert(
                 "demo@0.1.0".to_string(),
@@ -2982,21 +2975,33 @@ mod tests {
 
             let opts = default_opts(PathBuf::from(".shipper"));
             let mut reporter = CollectingReporter::default();
-            let _receipt = run_publish(&ws, &opts, &mut reporter).expect("publish resumes");
+            let receipt = run_publish(&ws, &opts, &mut reporter).expect("publish resumes");
+            server.join();
+            let [package] = receipt.packages.as_slice() else {
+                panic!("expected a single resumed package");
+            };
+            assert_eq!(package.name, "demo");
+            assert_eq!(package.version, "0.1.0");
+            assert_eq!(package.attempts, 1);
+            assert!(matches!(package.state, PackageState::Published));
+            assert!(package.evidence.attempts.is_empty());
 
-            // Read events.jsonl and assert a PackageSkipped event exists.
-            let events_path = events::events_path(&state_dir);
-            let raw = std::fs::read_to_string(&events_path).expect("events.jsonl");
-            let skipped_count = raw
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .filter(|l| l.contains(r#""type":"package_skipped""#))
-                .count();
-            assert!(
-                skipped_count >= 1,
-                "expected at least one PackageSkipped event for the already-Published package; \
-                 events.jsonl was:\n{raw}"
-            );
+            let log = events::EventLog::read_from_file(&events::events_path(&state_dir))
+                .expect("read resume journal");
+            let skipped: Vec<_> = log
+                .all_events()
+                .iter()
+                .filter_map(|event| match &event.event_type {
+                    EventType::PackageSkipped { reason } => {
+                        Some((event.package.as_str(), reason.as_str()))
+                    }
+                    EventType::PackageAttempted { .. } => {
+                        panic!("unexpected attempt for {}", event.package)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(skipped, [("demo@0.1.0", "resume: state already published")]);
         });
     }
 

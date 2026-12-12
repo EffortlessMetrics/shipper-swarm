@@ -3828,7 +3828,7 @@ fn test_execution_result_all_skipped_is_success() {
 }
 
 // ---------------------------------------------------------------------------
-// Resume from nonexistent package: all levels should still be processed
+// A missing resume point skips every level.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -3838,15 +3838,7 @@ fn test_resume_from_nonexistent_skips_all_levels() {
     let bin = td.path().join("bin");
     write_fake_tools(&bin);
 
-    // Single package, already published
-    let server = spawn_registry_server(
-        BTreeMap::from([(
-            "/api/v1/crates/demo/0.1.0".to_string(),
-            vec![(200, "{}".to_string())],
-        )]),
-        0, // no requests expected (level is skipped before resume point)
-    );
-
+    let server = spawn_registry_server(BTreeMap::new(), 0);
     let ws = planned_workspace(td.path(), server.base_url.clone());
     let reg = test_registry_client(&ws);
     let state_dir = td.path().join(".shipper");
@@ -3864,17 +3856,19 @@ fn test_resume_from_nonexistent_skips_all_levels() {
                 run_publish_parallel(&ws, &opts, &mut st, &state_dir, &reg, &mut reporter)
                     .expect("parallel publish");
 
-            // The package's level is skipped (before a resume point that's never found)
-            // so it appears as a receipt from the skip path but is never actually published
+            assert!(receipts.is_empty());
+            let progress = &st.packages["demo@0.1.0"];
+            assert!(matches!(progress.state, PackageState::Pending));
+            assert_eq!(progress.attempts, 0);
             assert!(
-                receipts.is_empty() || receipts.iter().all(|r| r.duration_ms == 0),
-                "skipped-level receipts should have zero duration"
+                reporter
+                    .warns
+                    .iter()
+                    .any(|msg| msg.contains("nonexistent-pkg"))
             );
         },
     );
-    // Server receives 0 requests, no join needed for tiny_http server thread
-    // (it would block forever waiting for requests)
-    drop(server);
+    server.join();
 }
 
 // ---------------------------------------------------------------------------
@@ -4995,7 +4989,7 @@ fn test_empty_plan_produces_no_receipts() {
             assert!(receipts.is_empty(), "empty plan should produce no receipts");
         },
     );
-    drop(server);
+    server.join();
 }
 
 // ---------------------------------------------------------------------------

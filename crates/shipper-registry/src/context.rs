@@ -637,6 +637,13 @@ mod tests {
         RegistryClient::with_policy(registry, RegistryPolicy::rehearsal())
     }
 
+    // Parsing, backoff and path construction never need a listening socket.
+    const OFFLINE_BASE: &str = "http://127.0.0.1:0";
+
+    fn offline_client() -> RegistryClient {
+        test_registry_client(test_registry(OFFLINE_BASE.to_owned())).expect("offline client")
+    }
+
     fn closed_loopback_url() -> String {
         let server = Server::http("127.0.0.1:0").expect("server");
         let base_url = format!("http://{}", server.server_addr());
@@ -795,12 +802,7 @@ mod tests {
 
     #[test]
     fn calculate_backoff_delay_is_bounded_with_jitter() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         let base = Duration::from_millis(100);
         let max = Duration::from_millis(500);
         let jitter_factor = 0.5;
@@ -856,12 +858,7 @@ mod tests {
 
     #[test]
     fn calculate_index_path_for_standard_crate() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         // Test standard crate names (4+ chars use first_two/chars_2_4/name)
         assert_eq!(cli.calculate_index_path("serde"), "se/rd/serde");
@@ -872,12 +869,7 @@ mod tests {
 
     #[test]
     fn calculate_index_path_for_short_crate() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         // Test single-character crate name
         assert_eq!(cli.calculate_index_path("a"), "1/a");
@@ -891,12 +883,7 @@ mod tests {
 
     #[test]
     fn calculate_index_path_for_special_chars() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         // Test crate names with special characters (lowercased, using length-based scheme)
         assert_eq!(cli.calculate_index_path("_serde"), "_s/er/_serde");
@@ -907,12 +894,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_finds_version() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         let index_content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n{\"name\":\"demo\",\"vers\":\"1.0.1\"}\n{\"name\":\"demo\",\"vers\":\"2.0.0\"}\n";
 
@@ -923,12 +905,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_returns_false_for_missing_version() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         let index_content =
             "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n{\"name\":\"demo\",\"vers\":\"1.0.1\"}\n";
@@ -940,12 +917,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_handles_invalid_json() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         let invalid_json = "not valid json";
 
@@ -1808,12 +1780,7 @@ mod tests {
 
     #[test]
     fn backoff_delays_increase_exponentially() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         let base = Duration::from_millis(100);
         let max = Duration::from_secs(10);
 
@@ -1840,12 +1807,7 @@ mod tests {
 
     #[test]
     fn backoff_delays_capped_at_max() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         let base = Duration::from_millis(100);
         let max = Duration::from_millis(500);
 
@@ -2054,12 +2016,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_exact_match_only() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         let content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n{\"name\":\"demo\",\"vers\":\"1.0.10\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0-beta.1\"}\n";
 
@@ -2083,12 +2040,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_prerelease_versions() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         let content = "{\"name\":\"demo\",\"vers\":\"1.0.0-alpha.1\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0-beta.2\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0-rc.1\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
@@ -2118,12 +2070,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_empty_content() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         assert!(cli.parse_version_from_index("", "demo", "1.0.0").is_err());
         assert!(
@@ -2703,12 +2650,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_with_large_content() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         let mut lines = Vec::new();
         for i in 0..1000 {
@@ -2945,23 +2887,13 @@ mod tests {
 
     #[test]
     fn calculate_index_path_for_hyphenated_crate() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         assert_eq!(cli.calculate_index_path("my-crate"), "my/-c/my-crate");
     }
 
     #[test]
     fn calculate_index_path_lowercases_mixed_case() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         assert_eq!(cli.calculate_index_path("MyLib"), "my/li/mylib");
         assert_eq!(cli.calculate_index_path("UPPER"), "up/pe/upper");
     }
@@ -3136,12 +3068,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_only_whitespace_lines() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         let content = "   \n  \n\t\n";
         assert!(
             cli.parse_version_from_index(content, "demo", "1.0.0")
@@ -3151,12 +3078,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_mixed_valid_and_garbage_lines() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         let content = "garbage\n{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n<<invalid>>\n{\"name\":\"demo\",\"vers\":\"2.0.0\"}\nnull\n";
 
         assert!(
@@ -3175,12 +3097,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_json_array_instead_of_jsonl() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         // A JSON array is not valid JSONL format for sparse index
         let content = r#"[{"name":"demo","vers":"1.0.0"},{"name":"demo","vers":"2.0.0"}]"#;
         assert!(
@@ -3191,12 +3108,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_extra_fields_ignored() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         let content = r#"{"name":"demo","vers":"1.0.0","cksum":"abc123","deps":[],"features":{},"yanked":false}"#;
         // Even with extra fields, version should still be found
         assert!(
@@ -3209,36 +3121,21 @@ mod tests {
 
     #[test]
     fn calculate_backoff_delay_zero_base() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         let delay = cli.calculate_backoff_delay(Duration::ZERO, Duration::from_secs(10), 5, 0.0);
         assert_eq!(delay, Duration::ZERO);
     }
 
     #[test]
     fn calculate_backoff_delay_zero_max() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         let delay = cli.calculate_backoff_delay(Duration::from_millis(100), Duration::ZERO, 3, 0.0);
         assert_eq!(delay, Duration::ZERO);
     }
 
     #[test]
     fn calculate_backoff_delay_attempt_overflow_is_safe() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         // u32::MAX attempt should not panic due to saturating arithmetic
         let delay = cli.calculate_backoff_delay(
             Duration::from_millis(100),
@@ -3251,12 +3148,7 @@ mod tests {
 
     #[test]
     fn calculate_backoff_delay_full_jitter_stays_in_range() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         // With 100% jitter, delay should be 0..2× base
         for _ in 0..50 {
             let delay = cli.calculate_backoff_delay(
@@ -3434,11 +3326,7 @@ mod tests {
 
     #[test]
     fn registry_accessor_returns_correct_values() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
+        let api_base = OFFLINE_BASE.to_owned();
         let expected_index = format!("{api_base}/index");
         let registry = Registry {
             name: "custom-registry".to_string(),
@@ -3686,12 +3574,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_build_metadata_versions() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         let content = "{\"name\":\"demo\",\"vers\":\"1.0.0+build.1\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0+build.2\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
@@ -3716,12 +3599,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_leading_v_not_matched() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         let content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
         // "v1.0.0" should NOT match "1.0.0" — exact string match
@@ -3733,12 +3611,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_yanked_field_does_not_affect_match() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         let content = "{\"name\":\"demo\",\"vers\":\"1.0.0\",\"yanked\":true}\n{\"name\":\"demo\",\"vers\":\"2.0.0\",\"yanked\":false}\n";
         // Both yanked and unyanked versions should be found
@@ -3754,12 +3627,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_many_prerelease_identifiers() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         let content = "{\"name\":\"demo\",\"vers\":\"1.0.0-alpha.1.beta.2.rc.3\"}\n";
         assert!(
@@ -3774,12 +3642,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_null_vers_field_skipped() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         let content = "{\"name\":\"demo\",\"vers\":null}\n{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
         assert!(
@@ -3794,12 +3657,7 @@ mod tests {
 
     #[test]
     fn parse_version_from_index_numeric_vers_field_skipped() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         // vers as a number instead of string; should not match "100"
         let content = "{\"name\":\"demo\",\"vers\":100}\n{\"name\":\"demo\",\"vers\":\"2.0.0\"}\n";
@@ -4365,12 +4223,7 @@ mod tests {
 
     #[test]
     fn index_path_normalizes_hyphens_and_underscores_independently() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
 
         // Hyphens and underscores produce distinct paths (Cargo treats them differently in index)
         let hyphen_path = cli.calculate_index_path("my-crate-lib");
@@ -4447,12 +4300,7 @@ mod tests {
 
     #[test]
     fn calculate_index_path_for_long_crate_name() {
-        let (api_base, _handle) = with_server(|req| {
-            req.respond(Response::empty(StatusCode(200)))
-                .expect("respond");
-        });
-
-        let cli = test_registry_client(test_registry(api_base)).expect("client");
+        let cli = offline_client();
         let long_name = "abcdefghijklmnopqrstuvwxyz01234567890123456789012345678901234567";
         let path = cli.calculate_index_path(long_name);
 
