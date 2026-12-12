@@ -288,7 +288,8 @@ Any release-authority-only change after promotion must be a separate reviewed PR
 Record an immutable release-workflow ref and its definition SHA in the release
 record. If the GitHub CLI accepts the approved commit as a workflow ref, use
 `RELEASE_SHA`; otherwise use a protected release-preparation tag and record its
-definition SHA before dispatching.
+definition SHA before dispatching. The workflow definition, event and
+approved release must resolve to the same commit.
 
 Run the section 3 commands again in the release-authority checkout, including `cargo changelog-roundtrip`.
 
@@ -309,10 +310,10 @@ SHIPPER_APPROVED_AUTH_POSTURE=trusted_publishing|fallback_secret
 The tag-time identity job rejects missing values, a changed `shipper/main`, a
 tag/version/SHA/tree mismatch, a changed 13-crate package graph, a missing or
 wrong-date `CHANGELOG.md` section, or missing
-`RELEASE_NOTES_v<version>.md`. Dispatch inputs may override the environment
-values for rehearsal, binary-only, and resume proof, but they must still match
-the approved source identity. `target/policy/release-identity.json` is the
-sanitized handoff artifact; it contains no credential material.
+`RELEASE_NOTES_v<version>.md`. Dispatch inputs can only confirm the protected
+values. A missing approval or conflicting input stops the run before checkout.
+The sanitized handoff is `target/policy/release-identity.json`. It contains no
+credential material.
 
 The release-authority workflow definition and its `xtask` validator are trusted
 only when sourced from the recorded immutable `WORKFLOW_REF`/`WORKFLOW_SHA`
@@ -343,8 +344,9 @@ release-identity-gate ──> build-binaries ──> verify-binaries ──┐
                          msrv-gate + policy-gate ──────────────┘
 ```
 
-The reversible proof gate runs the full Rust, package, and policy ladder on the
-approved source. The binary verification gate downloads each retained artifact
+Run the reversible proof gate before tagging with `mode=binaries`. It runs
+the Rust, package and policy checks on the approved source and runs again
+at tag time. The binary verification gate downloads each retained artifact
 and checks its source SHA/tree, target, retention metadata, checksum, and native
 executable smoke receipt before publication. Each matrix job builds with
 `--locked`, extracts its actual archive, verifies the approved embedded version
@@ -374,6 +376,7 @@ esac
 WORKFLOW_REF=<recorded-immutable-release-workflow-ref>
 WORKFLOW_SHA=<recorded-release-workflow-definition-sha>
 test "$(git rev-parse "$WORKFLOW_REF^{commit}")" = "$WORKFLOW_SHA"
+test "$WORKFLOW_SHA" = "$RELEASE_SHA"
 
 gh workflow run release.yml \
   --repo EffortlessMetrics/shipper \
@@ -389,7 +392,17 @@ gh workflow run release.yml \
   -f approved_auth_posture="$APPROVED_AUTH_POSTURE"
 ```
 
-The rehearsal must produce and retain plan, preflight, state, event, receipt, auth, and policy evidence without publishing to crates.io.
+Before authentication, `cargo xtask verify-release-plan` checks all 13 planned
+updates, the crates.io API and the public index. The public release checkout
+must have no `.shipper.toml`, including symlinks. The workflow checks the plan
+and identity digests again after preflight.
+
+Retain `release-identity.json`, `plan.txt`, the authentication evidence,
+`preflight.json`, `preflight_workspace_verify.txt` and the isolated
+`preflight-only-*.events.jsonl` log. Require `cargo xtask verify-release-preflight`
+to confirm a proven verdict and the workspace dry run. A completed report
+can describe a failure. Rehearsal creates no publish state or receipt.
+The separate binaries run retains the reversible policy evidence.
 
 ### Binary matrix
 
@@ -527,6 +540,7 @@ test "$(git rev-parse origin/main)" = "$RELEASE_SHA"
 test "$(git rev-list -n 1 "v$VERSION")" = "$RELEASE_SHA"
 test -n "$RELEASE_TREE"
 test "$(git rev-parse "$WORKFLOW_REF^{commit}")" = "$WORKFLOW_SHA"
+test "$WORKFLOW_SHA" = "$RELEASE_SHA"
 
 gh workflow run release.yml \
   --repo EffortlessMetrics/shipper \

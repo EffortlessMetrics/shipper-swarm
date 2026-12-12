@@ -89,6 +89,10 @@ enum Command {
     #[command(name = "release-identity")]
     ReleaseIdentity(Box<release_identity::ReleaseIdentityArgs>),
 
+    /// Check the approved public registry and package train before authentication.
+    #[command(name = "verify-release-plan")]
+    VerifyReleasePlan,
+
     /// Require a proven preflight for the approved, unpublished release train.
     #[command(name = "verify-release-preflight")]
     VerifyReleasePreflight,
@@ -278,6 +282,9 @@ fn main() -> Result<()> {
         Command::CheckNetworkPolicy(args) => workflow_checks::check_network_policy(args.mode)?,
         Command::PolicyReport => policy_report::policy_report()?,
         Command::ReleaseIdentity(args) => release_identity::validate(*args)?,
+        Command::VerifyReleasePlan => {
+            release_identity::preflight::verify_plan(std::path::Path::new(".shipper"))?
+        }
         Command::VerifyReleasePreflight => {
             release_identity::preflight::verify(std::path::Path::new(".shipper"))?
         }

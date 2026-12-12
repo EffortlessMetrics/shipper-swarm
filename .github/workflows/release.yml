@@ -8,7 +8,7 @@
 # Triggers:
 #   - push of a `v*.*.*` tag  -> full release (build + publish + release)
 #   - workflow_dispatch "rehearse" -> plan + preflight dry-run only
-#   - workflow_dispatch "binaries" -> build release binaries only
+#   - workflow_dispatch "binaries" -> reversible proof + build and verify binaries
 #   - workflow_dispatch "resume"   -> download .shipper/ artifact and resume
 #
 # Repository guard:
@@ -169,6 +169,10 @@ jobs:
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
           test "$(git rev-parse --verify HEAD)" = "$APPROVED_SHA"
           test "$(git rev-parse --verify 'HEAD^{tree}')" = "$APPROVED_TREE"
+          if [[ -e .shipper.toml || -L .shipper.toml ]]; then
+            echo "::error::Unexpected workspace configuration in the public release checkout"
+            exit 1
+          fi
           python -IB scripts/release/verify_binary.py source \
             --approved-sha "$APPROVED_SHA" --approved-tree "$APPROVED_TREE"
 
@@ -532,8 +536,9 @@ jobs:
     name: Reversible release proof
     if: >-
       github.repository == 'EffortlessMetrics/shipper' &&
-      github.event_name == 'push' &&
-      needs.release-identity-gate.result == 'success'
+      needs.release-identity-gate.result == 'success' &&
+      (github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'binaries'))
     runs-on:
       group: em-ci-small
       labels: [self-hosted, linux, x64, em-ci, cx53, rust-large, trusted-pr]
@@ -546,6 +551,16 @@ jobs:
         with:
           ref: ${{ needs.release-identity-gate.outputs.approved_sha }}
           fetch-depth: 0
+          persist-credentials: false
+
+      - *source_python
+      - &verify_worker_checkout
+        name: Bind worker checkout to the approved release
+        shell: bash
+        env:
+          APPROVED_SHA: ${{ needs.release-identity-gate.outputs.approved_sha }}
+          APPROVED_TREE: ${{ needs.release-identity-gate.outputs.approved_tree }}
+        run: *check_release_source
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -663,13 +678,7 @@ jobs:
           persist-credentials: false
 
       - *source_python
-      - &verify_worker_checkout
-        name: Bind worker checkout to the approved release
-        shell: bash
-        env:
-          APPROVED_SHA: ${{ needs.release-identity-gate.outputs.approved_sha }}
-          APPROVED_TREE: ${{ needs.release-identity-gate.outputs.approved_tree }}
-        run: *check_release_source
+      - *verify_worker_checkout
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -729,6 +738,17 @@ jobs:
             --state-dir .shipper \
             --format json \
             | tee .shipper/plan.txt
+
+      - name: Verify approved release plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -e .shipper.toml || -L .shipper.toml ]]; then
+            echo "::error::Unexpected workspace configuration in the public release checkout"
+            exit 1
+          fi
+          cargo xtask verify-release-plan
+          sha256sum .shipper/release-identity.json .shipper/plan.txt > "$RUNNER_TEMP/shipper-plan.sha256"
 
       # --- Step 3: upload plan artifact BEFORE anything destructive --------
       - name: Upload .shipper/ (plan stage)
@@ -860,6 +880,10 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ -e .shipper.toml || -L .shipper.toml ]]; then
+            echo "::error::Unexpected workspace configuration in the public release checkout"
+            exit 1
+          fi
           [[ "$CARGO_REGISTRY_TOKEN" =~ ^[^[:space:]]+$ ]] || {
             echo "::error::The approved registry token is missing or malformed"
             exit 1
@@ -879,6 +903,7 @@ jobs:
             --preflight-only \
             --format json > .shipper/preflight.json
           unset CARGO_REGISTRY_TOKEN
+          sha256sum --check "$RUNNER_TEMP/shipper-plan.sha256"
           cargo xtask verify-release-preflight
 
       - name: Upload .shipper/ (preflight stage)
@@ -906,6 +931,10 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ -e .shipper.toml || -L .shipper.toml ]]; then
+            echo "::error::Unexpected workspace configuration in the public release checkout"
+            exit 1
+          fi
           [[ "$CARGO_REGISTRY_TOKEN" =~ ^[^[:space:]]+$ ]] || {
             echo "::error::The approved registry token is missing or malformed"
             exit 1
@@ -1158,6 +1187,17 @@ jobs:
             --verbose \
             | tee .shipper/plan.txt
 
+      - name: Verify approved release plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -e .shipper.toml || -L .shipper.toml ]]; then
+            echo "::error::Unexpected workspace configuration in the public release checkout"
+            exit 1
+          fi
+          cargo xtask verify-release-plan
+          sha256sum .shipper/release-identity.json .shipper/plan.txt > "$RUNNER_TEMP/shipper-plan.sha256"
+
       # Rehearse the same token selection and approval check as publication.
       - name: Mint crates.io token (Trusted Publishing)
         id: auth
@@ -1255,6 +1295,10 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ -e .shipper.toml || -L .shipper.toml ]]; then
+            echo "::error::Unexpected workspace configuration in the public release checkout"
+            exit 1
+          fi
           [[ "$CARGO_REGISTRY_TOKEN" =~ ^[^[:space:]]+$ ]] || {
             echo "::error::The approved registry token is missing or malformed"
             exit 1
@@ -1274,6 +1318,7 @@ jobs:
             --preflight-only \
             --format json > .shipper/preflight.json
           unset CARGO_REGISTRY_TOKEN
+          sha256sum --check "$RUNNER_TEMP/shipper-plan.sha256"
           cargo xtask verify-release-preflight
 
       - name: Upload rehearsal state
@@ -1292,7 +1337,7 @@ jobs:
   #   mode            = "resume"
   #   artifact_run_id = the prior publish or resume workflow run ID that
   #                     uploaded shipper-state-final (never a preflight artifact)
-  #   ref             = the exact tag/SHA that failed (MUST match the plan ID
+  #   ref             = the exact approved commit SHA (MUST match the plan ID
   #                     in state.json or shipper will refuse to resume)
   #
   # The plan-ID check is intentional: if the workspace has changed between
@@ -1513,6 +1558,10 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ -e .shipper.toml || -L .shipper.toml ]]; then
+            echo "::error::Unexpected workspace configuration in the public release checkout"
+            exit 1
+          fi
           [[ "$CARGO_REGISTRY_TOKEN" =~ ^[^[:space:]]+$ ]] || {
             echo "::error::The approved registry token is missing or malformed"
             exit 1

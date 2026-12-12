@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 
-use super::{EXPECTED_PUBLISHABLE_PACKAGES, IDENTITY_SCHEMA_VERSION, ReleaseIdentity};
+use super::{EXPECTED_PUBLISHABLE_PACKAGES, ReleaseIdentity, validate_identity};
 
 #[derive(Deserialize)]
 struct Outcome {
@@ -36,6 +36,7 @@ struct Plan {
 
 #[derive(Deserialize)]
 struct Planned {
+    order: usize,
     name: String,
     version: String,
 }
@@ -47,6 +48,7 @@ struct Report {
     plan_id: String,
     finishability: String,
     token_detected: bool,
+    dry_run_output: String,
     failed_checks: Vec<IgnoredAny>,
     gaps: Vec<IgnoredAny>,
     packages: Vec<Checked>,
@@ -58,6 +60,7 @@ struct Checked {
     version: String,
     ownership_verified: bool,
     dry_run_passed: bool,
+    dry_run_output: String,
     is_new_crate: bool,
     already_published: bool,
 }
@@ -67,16 +70,15 @@ fn read<T: DeserializeOwned>(directory: &Path, name: &str) -> Result<T> {
     serde_json::from_slice(&bytes).with_context(|| format!("invalid {name}"))
 }
 
-pub(crate) fn verify(directory: &Path) -> Result<()> {
+fn approved_plan(directory: &Path) -> Result<Plan> {
     let identity: ReleaseIdentity = read(directory, "release-identity.json")?;
     let plan: Plan = read(directory, "plan.txt")?;
-    let report: Report = read(directory, "preflight.json")?;
+    validate_identity(&identity)?;
 
     ensure!(
-        identity.schema_version == IDENTITY_SCHEMA_VERSION
-            && identity.registry == "crates-io"
-            && !identity.approved_version.trim().is_empty()
-            && plan.schema_version == "shipper.plan.v1"
+        plan.schema_version == "shipper.plan.v1"
+            && plan.plan_id.len() == 64
+            && plan.plan_id.bytes().all(|byte| byte.is_ascii_hexdigit())
             && plan.registry.name == identity.registry
             && plan.registry.api_base == "https://crates.io"
             && matches!(
@@ -87,11 +89,37 @@ pub(crate) fn verify(directory: &Path) -> Result<()> {
             && !plan.outcome.publication_performed,
         "expected an approved, non-publishing crates.io plan"
     );
+    let mut remaining: BTreeSet<_> = EXPECTED_PUBLISHABLE_PACKAGES.iter().copied().collect();
+    ensure!(
+        plan.publishable_count == remaining.len() && plan.packages.len() == remaining.len(),
+        "release plan package count differs from the approved workspace"
+    );
+    for (index, planned) in plan.packages.iter().enumerate() {
+        ensure!(
+            planned.order == index + 1
+                && remaining.remove(planned.name.as_str())
+                && planned.version == identity.approved_version,
+            "release plan contains an invalid position, name or version"
+        );
+    }
+    Ok(plan)
+}
+
+pub(crate) fn verify_plan(directory: &Path) -> Result<()> {
+    let plan = approved_plan(directory)?;
+    println!(
+        "Verified crates.io plan for {} packages",
+        plan.publishable_count
+    );
+    Ok(())
+}
+
+pub(crate) fn verify(directory: &Path) -> Result<()> {
+    let plan = approved_plan(directory)?;
+    let report: Report = read(directory, "preflight.json")?;
     ensure!(
         report.schema_version == "shipper.preflight.v1"
             && report.plan_id == plan.plan_id
-            && plan.plan_id.len() == 64
-            && plan.plan_id.bytes().all(|byte| byte.is_ascii_hexdigit())
             && report.outcome.status == "proven"
             && !report.outcome.publication_performed
             && report.finishability == "proven"
@@ -101,20 +129,22 @@ pub(crate) fn verify(directory: &Path) -> Result<()> {
         "preflight did not prove the current plan. Inspect preflight.json before proceeding"
     );
 
-    let mut remaining: BTreeSet<_> = EXPECTED_PUBLISHABLE_PACKAGES.iter().copied().collect();
     ensure!(
-        plan.publishable_count == remaining.len()
-            && plan.packages.len() == remaining.len()
-            && report.packages.len() == remaining.len(),
-        "release plan or preflight package count differs from the approved workspace"
+        report.packages.len() == plan.publishable_count
+            && report
+                .dry_run_output
+                .starts_with("workspace dry-run: exit_code=0;"),
+        "expected a complete report and successful workspace dry run"
     );
     for (planned, checked) in plan.packages.iter().zip(&report.packages) {
         ensure!(
-            remaining.remove(planned.name.as_str())
-                && planned.version == identity.approved_version
-                && checked.name == planned.name
-                && checked.version == planned.version,
+            checked.name == planned.name && checked.version == planned.version,
             "preflight package identity or order differs from the approved train"
+        );
+        ensure!(
+            checked.dry_run_output == report.dry_run_output,
+            "inconsistent workspace dry-run evidence for {}",
+            planned.name
         );
         ensure!(
             checked.ownership_verified && checked.dry_run_passed && !checked.is_new_crate,

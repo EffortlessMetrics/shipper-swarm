@@ -21,6 +21,11 @@ available on crates.io whose CLI matches the generator used below. For an
 unreleased candidate, install the approved source through the release runbook;
 an unreleased version cannot be installed from crates.io.
 
+Review the checkout, including Cargo and Shipper configuration, before
+approving the job. Confirm the registry name, API URL and index URL match
+the intended destination for that credential. A registry name alone does
+not pin the API host.
+
 The final two steps are the output of `shipper ci github-actions`, inserted under
 `jobs.publish.steps`. The job installs the tool and performs proof first. Its
 preflight uses `--preflight-only`, which writes a session sidecar rather than
@@ -92,9 +97,11 @@ jobs:
              .plan_id == $plan[0].plan_id and .finishability == "proven" and
              .outcome.status == "proven" and .outcome.publication_performed == false and
              .failed_checks == [] and .gaps == [] and .token_detected == true and
+             (.dry_run_output | startswith("workspace dry-run: exit_code=0;")) and
              (.packages | length > 0) and
              ([.packages[] | [.name, .version]] == [$plan[0].packages[] | [.name, .version]]) and
-             all(.packages[]; .dry_run_passed == true and .ownership_verified == true))
+             all(.packages[]; .dry_run_passed == true and .ownership_verified == true and
+                 .is_new_crate == false and .already_published == false))
           ' "$SHIPPER_STATE_DIR/preflight.json" >/dev/null
 
       - name: Upload preflight artifact
@@ -142,10 +149,11 @@ jobs:
 
 This example assumes existing crates and uses Bash and `jq` on the Ubuntu runner. A zero preflight exit can accompany a
 `failed` or `not_proven` report. Require the structured verdict before allowing
-publication. The release workflow for Shipper also checks its approved package
-set and the fresh workspace dry-run transcript with
-`cargo xtask verify-release-preflight`. Successful ownership reads alone cannot
-establish permission to publish.
+publication. Shipper's own release workflow checks the public destination
+and approved package set with `cargo xtask verify-release-plan` before
+authentication. It checks the fresh workspace dry-run transcript with
+`cargo xtask verify-release-preflight`. Successful ownership reads alone
+cannot establish permission to publish.
 
 Upload the selected state directory after plan, after preflight, and after
 publish or failure. `if: always()` retains available evidence after a command
