@@ -100,7 +100,10 @@ and affirmative liveness evidence. It does not query a registry or publish,
 and `publication_performed` is always false. Matching unfinished evidence
 whose exact local process is proven absent and whose package posture is
 pending or retryable may report `outcome.safe_to_resume.value: true`, but the
-action remains commandless because this envelope does not encode the complete manifest,
+retained upload witness and any required controlled-stop marker must first
+satisfy the engine's shared read-only admission predicates. A later conclusive
+reconciliation does not excuse an incomplete newer attempt. The action remains
+commandless because this envelope does not encode the complete manifest,
 config, registry, and state-directory invocation context needed for a replayable
 command. Missing, corrupt, ambiguous, mismatched, live, or inconclusive
 evidence also omits a resume command. The configured state-directory spelling

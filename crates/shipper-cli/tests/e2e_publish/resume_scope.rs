@@ -2,6 +2,10 @@
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[path = "durable_status_admission.rs"]
+mod durable_status_admission;
+
 struct ScopeFixture {
     workspace: tempfile::TempDir,
     state_dir: std::path::PathBuf,

@@ -1,5 +1,5 @@
 kind: fixed
-body: Use the latest reconciliation for each crate version in `status --durable`. A successful recovery now clears the earlier unknown outcome while retaining its full history.
+body: Use the latest reconciliation for each crate version in `status --durable`, retaining the full history. Recommend resume only when upload evidence and any required controlled-stop marker agree.
 time: 2026-12-12T15:05:20.799244239-05:00
 custom:
     Audience: Operators

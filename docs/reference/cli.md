@@ -294,8 +294,13 @@ Durable status reports one of `no_evidence`, `terminal`, `interrupted`,
 `outcome.next_action.kind` together. A `terminal` result describes a finalized
 invocation. A partial failure can still have pending work. An unfinished run
 needs evidence that its publisher has stopped before status can recommend
-resume. Corrupt or unreadable evidence is a command error (exit `1`, empty
-stdout, diagnostic on stderr) before a durable envelope can be classified.
+resume. The retained upload witness must also permit another attempt, and a
+retry that requires a controlled stop must retain its matching stop marker.
+Agreement between state, replay, and reconciliation alone does not satisfy
+these admission checks. Durable status reads this evidence without acquiring
+writer ownership or changing the retained files. Corrupt or unreadable
+evidence is a command error (exit `1`, empty stdout, diagnostic on stderr)
+before a durable envelope can be classified.
 
 Durable status checks each crate version’s ordered reconciliation outcomes
 against the event log.

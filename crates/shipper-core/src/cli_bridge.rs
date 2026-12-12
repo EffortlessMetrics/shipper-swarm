@@ -6,7 +6,7 @@ use anyhow::Result;
 
 use crate::types::{
     ControlledStopReason, ExecutionResult, ExecutionState, PlannedWorkspace, ReconciliationReport,
-    ReleaseSpec, RuntimeOptions,
+    ReleasePlan, ReleaseSpec, RuntimeOptions,
 };
 
 /// Workspace metadata captured before the CLI resolves workspace configuration.
@@ -123,6 +123,28 @@ pub fn unfinished_evidence_consistent(
         )
         .is_ok(),
     )
+}
+
+/// Check the engine's necessary upload-witness and controlled-stop predicates
+/// before advising a new attempt. This is read-only and does not reserve a
+/// writer, query a registry, or replace plan/history/liveness validation.
+pub fn resume_evidence_permits_advice(
+    plan: &ReleasePlan,
+    state_dir: &Path,
+    state: &ExecutionState,
+    events: &crate::state::events::EventLog,
+    reconciliation: Option<&ReconciliationReport>,
+    observation: &RunObservation,
+) -> bool {
+    crate::engine::verify_resume_advice_evidence(
+        plan,
+        state_dir,
+        state,
+        events,
+        reconciliation,
+        observation,
+    )
+    .is_ok()
 }
 
 /// Check that a controlled-stop marker agrees with state and reconciliation.

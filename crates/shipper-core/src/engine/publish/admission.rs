@@ -17,7 +17,7 @@ use crate::state::upload_evidence::UploadWitness;
 use crate::state::{consistency, events, execution_state as state, run_observation};
 use crate::types::{
     EventType, ExecutionState, PackageProgress, PackageState, PublishEvent, ReconciliationReport,
-    RuntimeOptions,
+    ReleasePlan, RuntimeOptions,
 };
 
 /// This is an early diagnostic only. Its result makes the state requirement
@@ -165,7 +165,7 @@ fn load_retained_state(
         Some(prior) => {
             // During precheck another publisher can still be between writes.
             // Judge its retained attempt only once we own the reservation.
-            ensure_upload_checkpoint_is_safe(ws, &existing, &log)?;
+            ensure_upload_checkpoint_is_safe(&ws.plan, &existing, &log)?;
             run_observation::observe_run_with_prior_lock(state_dir, prior)?
         }
         None => run_observation::observe_run(state_dir, Some(&ws.workspace_root))?,
@@ -187,7 +187,6 @@ fn load_retained_state(
     let candidate =
         consistency::has_not_published_retryable_posture(&existing, reconciliation.as_ref());
     let superseded = candidate && consistency::has_superseding_retry(&log, &existing, &unresolved);
-    let derived_recoverable = candidate && !superseded;
     let changed = prior.is_some() && super::bootstrap::changes_projection_identity(ws, &existing);
     // A changed projection and a newer attempt both depend on the
     // identity and ordered outcomes of the previous reconciliation.
@@ -225,42 +224,16 @@ fn load_retained_state(
             .context("cannot verify retained reconciliation before continuing")?;
         }
     }
-    let marker_present = matches!(&observation, RunObservation::Stopped { .. });
-    let event_candidate = consistency::has_current_not_published_retryable_failure(&events_path)?;
-    if derived_recoverable || marker_present || event_candidate {
-        match observation {
-            RunObservation::Stopped {
-                liveness: None | Some(RunLiveness::NotLive),
-                ..
-            } => {}
-            RunObservation::Stopped {
-                liveness: Some(RunLiveness::Live),
-                ..
-            } => bail!("controlled-stop publisher is still live; publication admission is blocked"),
-            RunObservation::Stopped {
-                liveness: Some(RunLiveness::Unknown(reason)),
-                ..
-            } => bail!(
-                "controlled-stop lock liveness is inconclusive ({reason:?}); publication admission is blocked"
-            ),
-            _ => bail!(
-                "retryable NotPublished posture lacks the current controlled-stop marker; publication admission is blocked"
-            ),
-        }
-        if state::receipt_path(state_dir).exists() {
-            bail!("controlled-stop evidence unexpectedly includes a receipt");
-        }
-        consistency::verify_controlled_stop_consistency(
-            &events_path,
-            &existing,
-            reconciliation.as_ref(),
-        )
-        .context("controlled-stop evidence does not authorize publication")?;
-    }
+    let controlled = verify_controlled_stop_if_required(
+        state_dir,
+        &existing,
+        &log,
+        reconciliation.as_ref(),
+        &observation,
+    )?;
     // Finishing a suffix can strand an earlier retryable absence, even
     // when another worker owns the primary error and there is no marker.
     // Include every such key, including keys omitted by a forced plan.
-    let controlled = derived_recoverable || marker_present || event_candidate;
     if controlled || !unresolved.is_empty() {
         let selected = super::resume::selected_package_keys(
             &ws.plan,
@@ -286,11 +259,73 @@ fn load_retained_state(
     }))
 }
 
+/// Necessary retained-evidence checks for read-only resume advice. The caller
+/// must separately verify plan identity, complete ordered history, and liveness.
+/// This neither reserves ownership nor authorizes publication effects.
+pub(crate) fn verify_resume_advice_evidence(
+    plan: &ReleasePlan,
+    state_dir: &Path,
+    state: &ExecutionState,
+    log: &events::EventLog,
+    reconciliation: Option<&ReconciliationReport>,
+    observation: &RunObservation,
+) -> Result<()> {
+    ensure_upload_checkpoint_is_safe(plan, state, log)?;
+    verify_controlled_stop_if_required(state_dir, state, log, reconciliation, observation)?;
+    Ok(())
+}
+
+/// Keep the marker requirement shared by admission and read-only advice. A
+/// resolved historical ambiguity cannot excuse a newer incomplete retry.
+fn verify_controlled_stop_if_required(
+    state_dir: &Path,
+    state: &ExecutionState,
+    log: &events::EventLog,
+    reconciliation: Option<&ReconciliationReport>,
+    observation: &RunObservation,
+) -> Result<bool> {
+    let events_path = events::events_path(state_dir);
+    let unresolved = consistency::retryable_absence_keys(log);
+    let candidate = consistency::has_not_published_retryable_posture(state, reconciliation);
+    let derived_recoverable =
+        candidate && !consistency::has_superseding_retry(log, state, &unresolved);
+    let marker_present = matches!(observation, RunObservation::Stopped { .. });
+    let event_candidate = consistency::has_current_not_published_retryable_failure(&events_path)?;
+    let controlled = derived_recoverable || marker_present || event_candidate;
+    if controlled {
+        match observation {
+            RunObservation::Stopped {
+                liveness: None | Some(RunLiveness::NotLive),
+                ..
+            } => {}
+            RunObservation::Stopped {
+                liveness: Some(RunLiveness::Live),
+                ..
+            } => bail!("controlled-stop publisher is still live; publication admission is blocked"),
+            RunObservation::Stopped {
+                liveness: Some(RunLiveness::Unknown(reason)),
+                ..
+            } => bail!(
+                "controlled-stop lock liveness is inconclusive ({reason:?}); publication admission is blocked"
+            ),
+            _ => bail!(
+                "retryable NotPublished posture lacks the current controlled-stop marker; publication admission is blocked"
+            ),
+        }
+        if state::receipt_path(state_dir).exists() {
+            bail!("controlled-stop evidence unexpectedly includes a receipt");
+        }
+        consistency::verify_controlled_stop_consistency(&events_path, state, reconciliation)
+            .context("controlled-stop evidence does not authorize publication")?;
+    }
+    Ok(controlled)
+}
+
 /// A split write can leave a readable snapshot behind its latest Cargo
 /// evidence. Accept compatible snapshots and keep positive witnesses through
 /// later diagnostic and retry records, without reconstructing the projection.
 fn ensure_upload_checkpoint_is_safe(
-    ws: &PlannedWorkspace,
+    plan: &ReleasePlan,
     state: &ExecutionState,
     log: &events::EventLog,
 ) -> Result<()> {
@@ -300,7 +335,7 @@ fn ensure_upload_checkpoint_is_safe(
         *witness = witness.observe(&event.event_type);
     }
 
-    for package in &ws.plan.packages {
+    for package in &plan.packages {
         let key = crate::runtime::execution::pkg_key(&package.name, &package.version);
         let witness = witnesses.get(key.as_str()).copied().unwrap_or_default();
         ensure!(

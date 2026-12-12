@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::output::outcome::{ActionKind, OperatorAction};
 use shipper_core::cli_bridge::{
     RunLiveness, RunObservation, controlled_stop_evidence_consistent, has_latest_still_unknown,
-    observe_run, unfinished_evidence_consistent,
+    observe_run, resume_evidence_permits_advice, unfinished_evidence_consistent,
 };
 use shipper_core::state::consistency::{verify_finalization_consistency, verify_plan_completion};
 use shipper_core::state::events::{EVENTS_FILE, EventLog, events_path};
@@ -87,6 +87,7 @@ struct EvidencePacket {
     reconciliation: Option<ReconciliationReport>,
     finalization_consistent: Option<bool>,
     unfinished_consistent: Option<bool>,
+    resume_evidence_permits_advice: Option<bool>,
     controlled_stop_consistent: Option<bool>,
     cleanup_incomplete: bool,
     evidence: Vec<String>,
@@ -101,6 +102,7 @@ pub(crate) fn run(
     format: &str,
 ) -> Result<()> {
     let packet = load_evidence(
+        plan,
         resolved_state_dir,
         workspace_root,
         configured_state_dir,
@@ -117,6 +119,7 @@ pub(crate) fn run(
 }
 
 fn load_evidence(
+    plan: &ReleasePlan,
     resolved_state_dir: &Path,
     workspace_root: &Path,
     configured_state_dir: &Path,
@@ -174,6 +177,18 @@ fn load_evidence(
         )?),
         _ => None,
     };
+    let resume_evidence_permits_advice = match (&state, &receipt) {
+        _ if cleanup_incomplete => None,
+        (Some(state), None) => Some(resume_evidence_permits_advice(
+            plan,
+            resolved_state_dir,
+            state,
+            &retained_events,
+            reconciliation.as_ref(),
+            &observation,
+        )),
+        _ => None,
+    };
     let evidence = [
         (events_path(resolved_state_dir), EVENTS_FILE),
         (resolved_state_dir.join(STATE_FILE), STATE_FILE),
@@ -192,6 +207,7 @@ fn load_evidence(
         reconciliation,
         finalization_consistent,
         unfinished_consistent,
+        resume_evidence_permits_advice,
         controlled_stop_consistent,
         cleanup_incomplete,
         evidence,
@@ -417,6 +433,11 @@ fn classify_unfinished(
                 return disagreement(plan_id, None, packet.evidence);
             };
             let posture = package_posture(state.packages.values().map(|package| &package.state));
+            if matches!(posture, PackagePosture::Resumable)
+                && packet.resume_evidence_permits_advice != Some(true)
+            {
+                return disagreement(plan_id, None, packet.evidence);
+            }
             let (safe_to_resume, next_action) =
                 action_for_posture(posture, configured_state_dir, false);
             outcome(
@@ -909,6 +930,7 @@ mod tests {
             reconciliation: None,
             finalization_consistent: None,
             unfinished_consistent: Some(true),
+            resume_evidence_permits_advice: Some(true),
             controlled_stop_consistent: None,
             cleanup_incomplete: false,
             evidence: vec![".operator-state/events.jsonl".into()],
@@ -1135,6 +1157,7 @@ mod tests {
                     reconciliation: None,
                     finalization_consistent: None,
                     unfinished_consistent: None,
+                    resume_evidence_permits_advice: None,
                     controlled_stop_consistent: None,
                     cleanup_incomplete: false,
                     evidence: vec![".operator-state/state.json".into()],
@@ -1156,6 +1179,7 @@ mod tests {
                     reconciliation: None,
                     finalization_consistent: None,
                     unfinished_consistent: None,
+                    resume_evidence_permits_advice: None,
                     controlled_stop_consistent: None,
                     cleanup_incomplete: false,
                     evidence: vec![".operator-state/state.json".into()],
@@ -1423,6 +1447,7 @@ mod tests {
         log.write_to_file(&events_path(&state_dir))?;
         let before = fs::read(events_path(&state_dir))?;
         let evidence = load_evidence(
+            &plan(),
             &state_dir,
             td.path(),
             Path::new(".operator-state"),
