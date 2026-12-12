@@ -432,6 +432,13 @@ It supplies no new observation of absence. Restore registry access and use
 the original readiness options when resuming. The attempt ceiling must
 still cover the next attempt.
 
+If Shipper observes an interruption during the probe, interruption takes
+priority. If reading, checking or saving the stop evidence also fails,
+preserve the entire state directory. Inspect the event tail, state and
+reconciliation before retrying. Restoring registry access alone cannot
+repair inconsistent evidence. The original probe method remains in the
+diagnostic when that probe was inconclusive.
+
 An abrupt exit during a probe can prevent that marker from being saved.
 A stale lock alone cannot authorize continuation. If admission reports
 missing or inconsistent evidence, preserve the run and investigate before

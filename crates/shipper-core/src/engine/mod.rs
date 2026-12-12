@@ -125,6 +125,12 @@ pub fn inconclusive_precheck_method(
         .map(|check| check.method)
 }
 
+/// Let the CLI distinguish evidence loss from a plain registry refusal.
+#[doc(hidden)]
+pub fn is_stop_evidence_failure(error: &anyhow::Error) -> bool {
+    error.is::<publish::finalize::StopEvidenceFailure>()
+}
+
 #[derive(Debug)]
 struct ResumeRetryBudgetError {
     package: String,

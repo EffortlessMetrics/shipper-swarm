@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 
 use crate::engine::Reporter;
@@ -15,8 +15,61 @@ use crate::types::{
 };
 use crate::webhook::{self, WebhookEvent};
 
-/// Complete the evidence for a typed recoverable stop without claiming a
-/// finished run or writing a receipt. Other failure classes keep their owner.
+#[derive(Debug, thiserror::Error)]
+#[error("could not preserve controlled-stop evidence: {0}")]
+pub(in crate::engine) struct StopEvidenceFailure(&'static str);
+
+fn append_stop(
+    package: String,
+    events_path: &Path,
+    event_log: &mut events::EventLog,
+    state: &ExecutionState,
+    reporter: &mut dyn Reporter,
+) -> Result<()> {
+    event_log.record(PublishEvent {
+        timestamp: Utc::now(),
+        event_type: EventType::ExecutionStopped {
+            reason: crate::types::ControlledStopReason::NotPublishedRetryBudgetExhausted,
+        },
+        package,
+    });
+    event_log.write_to_file(events_path)?;
+    record_consistency_drift(events_path, state, event_log, reporter);
+    Ok(())
+}
+
+/// ExecutionStarted supersedes the previous marker. Carry it forward
+/// only when the joined evidence still proves an exhausted attempt.
+/// Never convert the refused probe into new evidence of absence.
+fn preserve_prior_stop(
+    state_dir: &Path,
+    events_path: &Path,
+    event_log: &mut events::EventLog,
+    state: &ExecutionState,
+    reporter: &mut dyn Reporter,
+) -> std::result::Result<(), StopEvidenceFailure> {
+    use crate::state::consistency;
+    let path = state::reconciliation_path(state_dir);
+    let read = || StopEvidenceFailure("cannot read retained reconciliation");
+    let verify = || StopEvidenceFailure("cannot verify the retained stop");
+    let package = if path.try_exists().map_err(|_| read())? {
+        let bytes = std::fs::read(path).map_err(|_| read())?;
+        let report = serde_json::from_slice(&bytes).map_err(|_| read())?;
+        consistency::unresolved_exhausted_stop(events_path, state, &report).map_err(|_| verify())?
+    } else {
+        None
+    };
+    if let Some(package) = package {
+        append_stop(package, events_path, event_log, state, reporter)
+            .map_err(|_| StopEvidenceFailure("cannot append the stop marker"))?;
+    } else if consistency::has_current_not_published_retryable_failure(events_path)
+        .map_err(|_| verify())?
+    {
+        return Err(verify());
+    }
+    Ok(())
+}
+
 pub(in crate::engine) fn record_recoverable_stop(
     error: anyhow::Error,
     state_dir: &Path,
@@ -25,43 +78,23 @@ pub(in crate::engine) fn record_recoverable_stop(
     state: &ExecutionState,
     reporter: &mut dyn Reporter,
 ) -> Result<anyhow::Error> {
-    let precheck = error.is::<InconclusivePrecheck>();
-    let package =
-        if let Some(stop) = error.downcast_ref::<crate::engine::PublishRecoverableStopError>() {
-            stop.package.clone()
-        } else if precheck {
-            // ExecutionStarted supersedes the previous marker. Only carry the
-            // stop forward if the joined state and unchanged reconciliation
-            // evidence still prove a budget-exhausted package.
-            let path = state::reconciliation_path(state_dir);
-            if !path.try_exists()? {
-                return Ok(error);
-            }
-            let report = serde_json::from_slice(&std::fs::read(path)?)
-                .context("failed to read retained reconciliation after a refused upload")?;
-            let Some(package) =
-                crate::state::consistency::unresolved_exhausted_stop(events_path, state, &report)?
-            else {
-                return Ok(error);
-            };
-            package
-        } else {
-            return Ok(error);
-        };
-    event_log.record(PublishEvent {
-        timestamp: Utc::now(),
-        event_type: EventType::ExecutionStopped {
-            reason: crate::types::ControlledStopReason::NotPublishedRetryBudgetExhausted,
-        },
-        package: package.clone(),
-    });
-    event_log.write_to_file(events_path)?;
-    record_consistency_drift(events_path, state, event_log, reporter);
-    if precheck {
-        // Preserve the actual precheck error. This invocation did not
-        // confirm absence and must not recommend raising the retry limit.
-        return Ok(error);
+    if error.is::<InconclusivePrecheck>()
+        || error.is::<crate::ops::process::interruption::Interrupted>()
+    {
+        return Ok(
+            match preserve_prior_stop(state_dir, events_path, event_log, state, reporter) {
+                Ok(()) => error,
+                // Keep the typed original cause and method even when handling
+                // the stop itself fails. Never include raw retained JSON here.
+                Err(failure) => error.context(failure),
+            },
+        );
     }
+    let Some(stop) = error.downcast_ref::<crate::engine::PublishRecoverableStopError>() else {
+        return Ok(error);
+    };
+    let package = stop.package.clone();
+    append_stop(package.clone(), events_path, event_log, state, reporter)?;
     let evidence_consistent =
         crate::engine::controlled_stop_evidence_consistent(state_dir, events_path, state);
     Ok(crate::engine::PublishRecoverableStopError {

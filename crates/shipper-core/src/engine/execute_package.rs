@@ -45,6 +45,19 @@ pub(in crate::engine) struct InconclusivePrecheck {
     pub(in crate::engine) method: ReadinessMethod,
 }
 
+/// A termination request can arrive during an HTTP poll. Preserve the
+/// refusal in the chain so finalization can still account for a prior stop.
+fn finish_indexed_probe<T>(probe: anyhow::Result<T>, interrupted: bool) -> anyhow::Result<T> {
+    if !interrupted {
+        return probe;
+    }
+    let stop = crate::ops::process::interruption::Interrupted;
+    Err(match probe {
+        Ok(_) => stop.into(),
+        Err(error) => error.context(stop),
+    })
+}
+
 /// Result of publishing a single package (for parallel execution)
 #[derive(Debug)]
 pub(crate) struct PackagePublishResult {
@@ -870,11 +883,13 @@ pub(crate) fn publish_package_with_timeout(
             max_total_wait: Duration::ZERO,
             ..readiness_config.clone()
         };
-        reg.is_version_visible_with_backoff(&p.name, &p.version, &probe)
+        let visibility = reg
+            .is_version_visible_with_backoff(&p.name, &p.version, &probe)
             .with_context(|| InconclusivePrecheck {
                 package: pkg_label.clone(),
                 method: readiness_config.method,
-            })
+            });
+        finish_indexed_probe(visibility, crate::ops::process::interruption::requested())
     };
 
     // Resume-path reconciliation (#99 follow-on): if a prior run left this
@@ -2363,5 +2378,40 @@ pub(crate) fn publish_package_with_timeout(
             compromised_by: None,
             superseded_by: None,
         }),
+    }
+}
+
+#[cfg(test)]
+mod indexed_probe_tests {
+    use super::*;
+    use crate::engine::{
+        PublishStopClassification, classify_publish_stop, inconclusive_precheck_method,
+    };
+
+    #[test]
+    fn interruption_during_a_probe_precedes_both_visibility_and_refusal() {
+        for visible in [true, false] {
+            let error = finish_indexed_probe(Ok(visible), true).unwrap_err();
+            assert_eq!(
+                classify_publish_stop(&error),
+                Some(PublishStopClassification::Interrupted)
+            );
+        }
+        for interrupted in [false, true] {
+            let failure = anyhow::anyhow!("index unavailable").context(InconclusivePrecheck {
+                package: "demo@1.0.0".into(),
+                method: ReadinessMethod::Index,
+            });
+            let error = finish_indexed_probe::<bool>(Err(failure), interrupted).unwrap_err();
+            assert_eq!(
+                classify_publish_stop(&error),
+                interrupted.then_some(PublishStopClassification::Interrupted)
+            );
+            assert_eq!(
+                inconclusive_precheck_method(&error),
+                Some(ReadinessMethod::Index)
+            );
+            assert!(format!("{error:#}").contains("index unavailable"));
+        }
     }
 }

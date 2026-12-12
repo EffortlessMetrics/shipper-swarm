@@ -1369,13 +1369,30 @@ fn mark_recoverable_publish_stop(
     .into()
 }
 
-fn inconclusive_precheck_hint(error: &anyhow::Error) -> Option<String> {
+fn precheck_method(error: &anyhow::Error) -> Option<&'static str> {
     use shipper_core::config::ReadinessMethod;
     let method = match engine::inconclusive_precheck_method(error)? {
         ReadinessMethod::Index => "index",
         ReadinessMethod::Both => "both",
         ReadinessMethod::Api => "api",
     };
+    Some(method)
+}
+
+fn failed_stop_hint(error: &anyhow::Error) -> String {
+    let mut hint = String::from(
+        "Stop and inspect the retained state, events and reconciliation. The stop evidence could not be verified or saved. Do not retry until the evidence is consistent.",
+    );
+    if let Some(method) = precheck_method(error) {
+        hint.push_str(&format!(
+            " Registry visibility was inconclusive before upload with --readiness-method {method}."
+        ));
+    }
+    hint
+}
+
+fn inconclusive_precheck_hint(error: &anyhow::Error) -> Option<String> {
+    let method = precheck_method(error)?;
     Some(format!(
         "inspect retained events and restore registry and index access before retrying. \
          Keep the same registry, state directory and readiness settings including --readiness-method {method} on resume"
@@ -1419,6 +1436,32 @@ fn mark_publish_engine_error(
             next_action: OperatorAction::posture(
                 ActionKind::InspectEvents,
                 "inspect the lock and retained state, events, and reconciliation evidence before retrying; preserve that evidence until the conflict is resolved",
+            ),
+            evidence: still_unknown_evidence(evidence_state_dir, true),
+        }
+        .into();
+    }
+    if engine::is_stop_evidence_failure(&error) {
+        let interrupted = matches!(
+            engine::classify_publish_stop(&error),
+            Some(engine::PublishStopClassification::Interrupted)
+        );
+        return PublishEarlyError {
+            format: format.to_string(),
+            category: if interrupted {
+                "interrupted"
+            } else {
+                "state_conflict"
+            },
+            summary: "publication stopped and recovery evidence could not be preserved",
+            rendered_error: shipper_output_sanitizer::redact_sensitive(&format_error(&error)),
+            safe_to_rerun: PublishEarlySafeRerun {
+                value: Some(false),
+                reason: "recovery evidence is unproven",
+            },
+            next_action: OperatorAction::posture(
+                ActionKind::InspectEvents,
+                failed_stop_hint(&error),
             ),
             evidence: still_unknown_evidence(evidence_state_dir, true),
         }
@@ -1514,6 +1557,10 @@ fn mark_resume_engine_error(
             CleanupCommand::Resume,
             evidence_state_dir,
         );
+    }
+    if engine::is_stop_evidence_failure(&error) {
+        let hint = failed_stop_hint(&error);
+        return error.context(hint);
     }
     if matches!(
         engine::classify_publish_stop(&error),
