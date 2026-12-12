@@ -283,8 +283,10 @@ the executor keeps the API safeguard and checks the selected index.
 It requires the same two-source absence rule, including after backoff.
 An inconclusive precheck preserves any retained retryable failure in the
 event projection. A `PackageStarted` record alone spends no attempt.
-The API-only precheck for this work retains its best-effort warning
-policy. Ambiguous and uploaded packages use their own reconciliation.
+An API-only precheck that gets no HTTP response stops pending work before
+its first available attempt. Unexpected HTTP statuses and retained retryable
+work keep the warning policy. A zero attempt limit still permits a partial
+receipt. Ambiguous and uploaded packages use their own reconciliation.
 
 The polling loop may recover from transient errors. If its final poll is
 unknown, an earlier negative poll cannot authorize `NotPublished`: the engine

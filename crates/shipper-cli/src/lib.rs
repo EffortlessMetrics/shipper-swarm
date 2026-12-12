@@ -1544,8 +1544,13 @@ const FAILED_STOP_RECOVERY: &str = "Stop and inspect the retained state, events 
 
 fn inconclusive_precheck_hint(error: &anyhow::Error) -> Option<String> {
     let method = precheck_method(error)?;
+    let sources = if method == "api" {
+        "registry access"
+    } else {
+        "registry access and any enabled index checks"
+    };
     Some(format!(
-        "inspect retained events and restore registry and index access before retrying. \
+        "inspect retained events and restore {sources} before retrying. \
          Keep the same registry, state directory and readiness settings including --readiness-method {method} on resume"
     ))
 }
