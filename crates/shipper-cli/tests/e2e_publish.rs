@@ -1064,47 +1064,123 @@ fn publish_non_git_workspace_emits_typed_json_error() {
 
 #[test]
 fn publish_unreachable_registry_emits_typed_json_error() {
+    for parallel in [false, true] {
+        assert_first_registry_transport_failure(parallel);
+    }
+}
+
+fn assert_first_registry_transport_failure(parallel: bool) {
     let td = tempdir().expect("tempdir");
     create_single_crate_workspace(td.path());
     let state_dir = td.path().join("state-unreachable");
-    // API-only prechecks warn on transport errors and may still call
-    // Cargo. Never delegate that path to a real registry client.
-    let (path, real, fake) = setup_fake_cargo(td.path());
-    let log = td.path().join("cargo.log");
-    let output = loopback_shipper_cmd()
-        .env("PATH", path)
-        .env("REAL_CARGO", real)
-        .env("SHIPPER_CARGO_BIN", fake)
-        .env("SHIPPER_FAKE_PUBLISH_LOG", &log)
-        .env("SHIPPER_FAKE_PUBLISH_EXIT", "1")
-        .env("SHIPPER_FAKE_PUBLISH_STDERR", "connection refused")
+    let (new_path, real_cargo, fake_cargo) = setup_fake_cargo(td.path());
+    let publish_log = td.path().join("cargo-publish.log");
+    // Accept the exact version request, then close without an HTTP status.
+    // A returned 500 and a transport failure have distinct retry policies.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind registry");
+    listener.set_nonblocking(true).expect("nonblocking accept");
+    let base = format!("http://{}/token", listener.local_addr().expect("address"));
+    let handler = thread::spawn(move || {
+        use std::io::{BufRead, BufReader, ErrorKind};
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept registry request: {error}"),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .expect("blocking request read");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("bounded read");
+        let mut request_line = String::new();
+        BufReader::new(&stream)
+            .read_line(&mut request_line)
+            .expect("read request");
+        assert_eq!(
+            request_line,
+            "GET /token/api/v1/crates/demo/0.1.0 HTTP/1.1\r\n"
+        );
+        stream
+            .shutdown(std::net::Shutdown::Both)
+            .expect("close without responding");
+    });
+    let mut cmd = loopback_shipper_cmd();
+    if parallel {
+        cmd.args(["--parallel", "--max-concurrent", "2"]);
+    }
+    let output = cmd
         .args(["--max-attempts", "1", "--readiness-timeout", "0ms"])
         .timeout(Duration::from_secs(20))
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("--api-base")
-        .arg("http://127.0.0.1:9")
+        .arg(base)
         .arg("--allow-dirty")
         .arg("--skip-ownership-check")
-        .arg("--verify-timeout")
-        .arg("0ms")
+        .args(["--verify-timeout", "0ms"])
         .arg("--state-dir")
         .arg(&state_dir)
         .arg("--quiet")
         .arg("--format")
         .arg("json")
         .arg("publish")
+        .env("PATH", new_path)
+        .env("REAL_CARGO", real_cargo)
+        .env("SHIPPER_CARGO_BIN", fake_cargo)
+        .env("SHIPPER_FAKE_PUBLISH_LOG", &publish_log)
+        .env("SHIPPER_FAKE_PUBLISH_EXIT", "1")
         .env("CARGO_REGISTRY_TOKEN", "EARLY_ERROR_SECRET")
         .assert()
         .get_output()
         .clone();
+    handler.join().expect("registry lookup");
+    assert!(read_publish_log(&publish_log).is_empty());
     let report = assert_publish_early_error_json(&output, "registry_unreachable", &state_dir);
     assert_eq!(
         report["next_action"]["kind"].as_str(),
         Some("stop_and_investigate")
     );
-    assert_eq!(read_publish_log(&log).len(), 1);
+    let guidance = report["next_action"]["reason"]
+        .as_str()
+        .expect("recovery advice");
+    assert!(guidance.contains("--readiness-method api"));
+    assert!(!guidance.contains("index"));
     assert!(!state_dir.join("receipt.json").exists());
+    assert!(!state_dir.join("reconciliation.json").exists());
+    let state = shipper_core::state::execution_state::load_state(&state_dir)
+        .expect("read execution state")
+        .expect("pending state");
+    let progress = &state.packages["demo@0.1.0"];
+    assert_eq!(progress.state, shipper_types::PackageState::Pending);
+    assert_eq!(progress.attempts, 0);
+    assert!(state.attempt_history.is_empty());
+    let journal =
+        shipper_core::state::events::EventLog::read_from_file(&state_dir.join("events.jsonl"))
+            .expect("read events");
+    assert!(journal.all_events().iter().any(|event| matches!(
+        event.event_type,
+        shipper_types::EventType::PackageStarted { .. }
+    )));
+    assert!(
+        journal.all_events().iter().all(|event| matches!(
+            event.event_type,
+            shipper_types::EventType::ExecutionStarted
+                | shipper_types::EventType::PlanCreated { .. }
+                | shipper_types::EventType::RegistryPolicyApplied { .. }
+                | shipper_types::EventType::AuthEvidenceRecorded { .. }
+                | shipper_types::EventType::PackageStarted { .. }
+        )),
+        "unexpected journal entries: {:?}",
+        journal.all_events()
+    );
 }
 
 #[test]
