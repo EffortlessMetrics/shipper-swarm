@@ -151,13 +151,17 @@ fn load_retained_state(
 ) -> Result<Option<Retained>> {
     let (existing, log) = load_cleanup_checked_evidence(state_dir)?;
     let Some(existing) = existing else {
-        if require_existing {
+        if require_existing && prior.is_some() {
+            // A projection observed at precheck has since disappeared.
             bail!(
                 "no existing state found in {}; retained state is required, so preserve and inspect the evidence before retrying",
                 state_dir.display()
             );
         }
         ensure_no_retained_execution(state_dir, &log)?;
+        if require_existing {
+            return Err(crate::engine::NoResumeEvidence(state_dir.to_owned()).into());
+        }
         return Ok(None);
     };
     super::bootstrap::validate_retained_plan(&existing, ws, opts)?;

@@ -97,6 +97,12 @@ pub fn validate_publish_cleanup_safety(state_dir: &Path) -> Result<()> {
 #[error("publish admission was refused")]
 pub(crate) struct PublishAdmissionError;
 
+/// Initial resume precheck found neither state nor retained execution.
+/// State lost after that precheck is a conflict, never a first run.
+#[derive(Debug, thiserror::Error)]
+#[error("no existing state found in {0}; retained state is required to resume")]
+pub(crate) struct NoResumeEvidence(pub(crate) std::path::PathBuf);
+
 /// Refuse operations that currently write plaintext execution evidence when
 /// encryption is required. This does not restrict encrypted state and receipt
 /// I/O through the SDK or durable status inspection.
@@ -251,6 +257,13 @@ pub trait Reporter {
     fn info(&mut self, msg: &str);
     fn warn(&mut self, msg: &str);
     fn error(&mut self, msg: &str);
+
+    /// Reserve stderr for structured output. Detached webhook deliveries
+    /// cannot borrow this reporter, so they capture the choice at dispatch.
+    /// Delivery itself is unaffected.
+    fn suppress_webhook_warnings(&self) -> bool {
+        false
+    }
 
     /// Narrate the remaining retry-backoff wait after the
     /// [`EventType::RetryBackoffStarted`] event has been recorded. Both
@@ -557,7 +570,8 @@ fn run_publish_with_state_requirement(
         run_started,
     } = publish::bootstrap::prepare_publish_run(ws, opts, reporter, require_existing_state)?;
 
-    publish::notify_publish_started(ws, opts);
+    let suppress_webhook_warnings = reporter.suppress_webhook_warnings();
+    publish::notify_publish_started(ws, opts, suppress_webhook_warnings);
 
     // Check for parallel mode
     if opts.parallel.enabled {
@@ -591,6 +605,7 @@ fn run_publish_with_state_requirement(
             git_context,
             environment,
             auth_evidence,
+            suppress_webhook_warnings,
         )?;
         return Ok(PublishRunOutcome { receipt, state: st });
     }
@@ -631,6 +646,7 @@ fn run_publish_with_state_requirement(
         git_context,
         environment,
         auth_evidence,
+        suppress_webhook_warnings,
     )?;
     Ok(PublishRunOutcome { receipt, state: st })
 }
@@ -4908,6 +4924,7 @@ mod tests {
         let mut reporter = CollectingReporter::default();
         let err = run_resume(&ws, &opts, &mut reporter).expect_err("must fail");
         assert!(format!("{err:#}").contains("no existing state found"));
+        assert!(crate::cli_bridge::is_empty_resume(&err));
     }
 
     #[test]

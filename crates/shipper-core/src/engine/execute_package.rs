@@ -33,7 +33,7 @@ use shipper_types::{
 
 use crate::engine::parallel::SendReporter;
 use crate::engine::parallel::policy::policy_effects;
-use crate::engine::parallel::webhook::{WebhookEvent, maybe_send_event};
+use crate::engine::parallel::webhook::WebhookEvent;
 use crate::engine::reconcile::reconcile_ambiguous_upload;
 
 /// No Cargo attempt was started for this inconclusive visibility check.
@@ -91,7 +91,7 @@ pub(crate) fn run_sequential_scheduler(
         event_log,
         events::EventLog::new(),
     )));
-    let send_reporter = Arc::new(crate::engine::parallel::SendReporter::default());
+    let send_reporter = Arc::new(SendReporter::new(reporter.suppress_webhook_warnings()));
     let mut reached_resume_point = opts.resume_from.is_none();
     let run_result = (|| -> Result<Vec<PackageReceipt>> {
         let mut receipts = Vec::new();
@@ -954,7 +954,7 @@ pub(crate) fn publish_package_with_timeout(
                     p.version,
                     reconciliation_report_path.display()
                 ));
-                maybe_send_event(
+                reporter.send_webhook(
                     &opts.webhook,
                     WebhookEvent::PublishSucceeded {
                         plan_id: ws.plan.plan_id.clone(),
@@ -1037,7 +1037,7 @@ pub(crate) fn publish_package_with_timeout(
                     reconciliation_report_path.display(),
                     reason
                 ));
-                maybe_send_event(
+                reporter.send_webhook(
                     &opts.webhook,
                     WebhookEvent::PublishFailed {
                         plan_id: ws.plan.plan_id.clone(),
@@ -1125,7 +1125,7 @@ pub(crate) fn publish_package_with_timeout(
                             ))),
                         };
                     }
-                    maybe_send_event(
+                    reporter.send_webhook(
                         &opts.webhook,
                         WebhookEvent::PublishSucceeded {
                             plan_id: ws.plan.plan_id.clone(),
@@ -1824,7 +1824,7 @@ pub(crate) fn publish_package_with_timeout(
 
                             // Notify operators: reconciliation was inconclusive
                             // and human judgment is required.
-                            maybe_send_event(
+                            reporter.send_webhook(
                                 &opts.webhook,
                                 WebhookEvent::PublishFailed {
                                     plan_id: ws.plan.plan_id.clone(),
@@ -1921,7 +1921,7 @@ pub(crate) fn publish_package_with_timeout(
                         }
 
                         // Send webhook notification: package failed
-                        maybe_send_event(
+                        reporter.send_webhook(
                             &opts.webhook,
                             WebhookEvent::PublishFailed {
                                 plan_id: ws.plan.plan_id.clone(),
@@ -2306,7 +2306,7 @@ pub(crate) fn publish_package_with_timeout(
                     }
 
                     // Send webhook notification: publication did not finish
-                    maybe_send_event(
+                    reporter.send_webhook(
                         &opts.webhook,
                         WebhookEvent::PublishFailed {
                             plan_id: ws.plan.plan_id.clone(),
@@ -2372,7 +2372,7 @@ pub(crate) fn publish_package_with_timeout(
     }
 
     if successful {
-        maybe_send_event(
+        reporter.send_webhook(
             &opts.webhook,
             WebhookEvent::PublishSucceeded {
                 plan_id: ws.plan.plan_id.clone(),

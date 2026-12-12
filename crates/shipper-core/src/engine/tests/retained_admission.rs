@@ -235,6 +235,7 @@ fn final_admission_does_not_initialize_state_that_disappeared_after_precheck() -
             })?;
             ensure!(is_publish_admission_error(&error));
             ensure!(format!("{error:#}").contains("retained state is required"));
+            ensure!(!crate::cli_bridge::is_empty_resume(&error));
             ensure!(fixture.snapshot()? == retained);
             ensure!(fixture.cargo_calls() == 1 && fixture.registry.hits() == hits);
         }

@@ -1133,6 +1133,10 @@ impl CliReporter {
 }
 
 impl Reporter for CliReporter {
+    fn suppress_webhook_warnings(&self) -> bool {
+        self.suppress_errors
+    }
+
     fn info(&mut self, msg: &str) {
         if !self.quiet {
             eprintln!("[info] {msg}");
@@ -1699,7 +1703,26 @@ fn mark_resume_engine_error(
     format: &str,
     configured_state_dir: &Path,
     evidence_state_dir: &Path,
+    multi_target: Option<&str>,
 ) -> anyhow::Error {
+    if shipper_core::cli_bridge::is_empty_resume(&error) {
+        if let Some(registry) = multi_target {
+            return anyhow::anyhow!(
+                "no publish state for registry '{registry}' in {}. Other targets may have published. \
+                 Preserve each directory and run `shipper status --durable` separately with \
+                 each registry's `--state-dir` and a single-registry `--config` matching its \
+                 name, API, index and policy before continuing.",
+                evidence_state_dir.display()
+            );
+        }
+        return anyhow::anyhow!(
+            "nothing to resume: no publish state at {}\n  \
+             * run `shipper plan` to preview the release\n  \
+             * run `shipper publish` to start it — `resume` continues \
+             an interrupted run, it does not begin one",
+            shipper_core::state::execution_state::state_path(evidence_state_dir).display()
+        );
+    }
     if matches!(
         engine::classify_publish_stop(&error),
         Some(engine::PublishStopClassification::CleanupIncomplete)
@@ -2310,9 +2333,10 @@ pub fn run() -> Result<std::process::ExitCode> {
     }
     let planned = &planned_workspaces[0];
 
-    let structured_publish =
-        matches!(cli.cmd.as_ref(), Some(Commands::Publish)) && cli.format == "json";
-    let mut reporter = CliReporter::new(cli.quiet || structured_publish, structured_publish);
+    let structured_execution =
+        matches!(cli.cmd.as_ref(), Some(Commands::Publish | Commands::Resume))
+            && cli.format == "json";
+    let mut reporter = CliReporter::new(cli.quiet || structured_execution, structured_execution);
 
     match cli.cmd.expect("subcommand checked above") {
         Commands::Plan => {
@@ -2347,7 +2371,7 @@ pub fn run() -> Result<std::process::ExitCode> {
             let mut worst_outcome: Option<ExecutionResult> = None;
             for current_planned in planned_workspaces {
                 let reg = &current_planned.plan.registry;
-                if opts.registries.len() > 1 && !structured_publish {
+                if opts.registries.len() > 1 && !structured_execution {
                     println!(
                         "\n🚀 Publishing to registry: {} ({})",
                         reg.name, reg.api_base
@@ -2362,7 +2386,7 @@ pub fn run() -> Result<std::process::ExitCode> {
 
                 let total_packages = current_planned.plan.packages.len();
                 let mut progress =
-                    ProgressReporter::new(total_packages, cli.quiet || structured_publish);
+                    ProgressReporter::new(total_packages, cli.quiet || structured_execution);
                 let package_positions: BTreeMap<String, usize> = current_planned
                     .plan
                     .packages
@@ -2429,16 +2453,11 @@ pub fn run() -> Result<std::process::ExitCode> {
             let mut worst_outcome: Option<ExecutionResult> = None;
             for current_planned in planned_workspaces {
                 let reg = &current_planned.plan.registry;
-                if opts.registries.len() > 1 {
-                    if cli.format == "json" {
-                        eprintln!();
-                        eprintln!("Resuming for registry: {} ({})", reg.name, reg.api_base);
-                    } else {
-                        println!(
-                            "\n🔄 Resuming for registry: {} ({})",
-                            reg.name, reg.api_base
-                        );
-                    }
+                if opts.registries.len() > 1 && !structured_execution {
+                    println!(
+                        "\n🔄 Resuming for registry: {} ({})",
+                        reg.name, reg.api_base
+                    );
                 }
 
                 let mut current_opts = opts.clone();
@@ -2450,34 +2469,10 @@ pub fn run() -> Result<std::process::ExitCode> {
                     &current_planned.workspace_root,
                     &current_opts.state_dir,
                 );
-                let resumable_state =
-                    evidence_state_dir.join(shipper_core::state::execution_state::STATE_FILE);
-                if !resumable_state.exists() {
-                    // A hold may be retained only in events if the projection
-                    // save failed. Missing state must never turn that hold into
-                    // advice to start another publish. Existing state goes
-                    // through the engine's shared admission boundary below.
-                    engine::validate_publish_cleanup_safety(&evidence_state_dir).map_err(
-                        |error| {
-                            mark_resume_engine_error(
-                                error,
-                                &cli.format,
-                                &current_opts.state_dir,
-                                &evidence_state_dir,
-                            )
-                        },
-                    )?;
-                    bail!(
-                        "nothing to resume: no publish state at {}\n  \
-                         * run `shipper plan` to preview the release\n  \
-                         * run `shipper publish` to start it — `resume` continues \
-                         an interrupted run, it does not begin one",
-                        resumable_state.display()
-                    );
-                }
 
                 let total_packages = current_planned.plan.packages.len();
-                let progress = ProgressReporter::new(total_packages, cli.quiet);
+                let progress =
+                    ProgressReporter::new(total_packages, cli.quiet || structured_execution);
                 let package_positions: BTreeMap<String, usize> = current_planned
                     .plan
                     .packages
@@ -2505,6 +2500,7 @@ pub fn run() -> Result<std::process::ExitCode> {
                             &cli.format,
                             &current_opts.state_dir,
                             &evidence_state_dir,
+                            (opts.registries.len() > 1).then_some(reg.name.as_str()),
                         )
                     })?;
 
@@ -5486,7 +5482,7 @@ fn run_inspect_receipt(
         bail!(
             "no receipt at {} — receipts are written at the end of a `shipper publish` \
              or `shipper resume` run\n  \
-             * run `shipper publish` first, or point at another run with `--state-dir <path>`\n  \
+             * preserve the run and check `shipper status --durable` with the same `--state-dir <path>`\n  \
              * `shipper inspect-events` reads the authoritative event log, which exists \
              from the first event onward",
             receipt_path.display()

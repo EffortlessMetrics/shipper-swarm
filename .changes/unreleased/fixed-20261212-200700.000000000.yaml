@@ -1,0 +1,6 @@
+kind: fixed
+body: Keep progress and background webhook warnings out of JSON publish and resume errors. Direct operators to inspect retained evidence when state or receipts are missing.
+time: 2026-12-12T20:07:00Z
+custom:
+  Audience: Operators
+  Importance: Detailed
