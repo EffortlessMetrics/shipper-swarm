@@ -643,7 +643,9 @@ Use a clean Linux checkout of the approved public commit, Python 3.11 or
 newer, GitHub CLI with Actions read access and visibility into drafts, curl,
 jq and Rust. Keep the [seven source values and binary approval](#approve-the-retained-archives)
 from the independent handoff. Use the **annotated tag object ID** recorded
-at tag push as `RELEASE_TAG_OID`. It differs from the commit ID.
+at tag push as `RELEASE_TAG_OID`. It differs from the commit ID. Keep the
+recorded `WORKFLOW_REF` and `WORKFLOW_SHA` from the binary and resume
+dispatches. The preparation tag must still resolve to the approved commit.
 
 Create `$EVIDENCE_DIR/checkpoints.txt` outside the checkout from the reviewed
 publication and resume summaries. Include every accepted `shipper-state-final`
@@ -661,6 +663,7 @@ evidence directory for every pass so a failed check cannot reuse an old report.
 set -euo pipefail
 umask 077
 export APPROVED_BINARY_SET="${SHIPPER_APPROVED_BINARY_SET:?}"
+export WORKFLOW_REF WORKFLOW_SHA
 pass="$(mktemp -d "${EVIDENCE_DIR:?}/finalization.XXXXXXXX")"
 args=()
 while IFS= read -r key || [[ -n "$key" ]]; do
@@ -671,7 +674,8 @@ python3 -IB scripts/release/verify_finalization.py \
   --tag-oid "${RELEASE_TAG_OID:?}" --output "$pass/result" "${args[@]}" || rc=$?
 report="$pass/result/finalization.json"
 [[ "$rc" == 0 || "$rc" == 2 ]] && [[ -s "$report" ]] || exit 1
-jq -e '{operation_id, identity, tag_oid, checkpoints, release}' "$report"
+jq -e '{operation_id, identity, workflow, tag_oid, checkpoints, release}' "$report"
+sha256sum "$report"
 ```
 
 Exit 1 or a missing report means **stop**. Investigate changed refs, missing
@@ -690,9 +694,13 @@ Confirm the owners and registry posture against the approved record separately.
 ### Complete only the missing operation
 
 Inspect the new report and the release listing before acting. Compare the
-notes and source against the approval. Set `REVIEWED_OPERATION` to the
-reported operation only after that review. Run the following Bash block in
-the same shell. It never replaces a conflicting file. After each operation,
+notes and source against the approval. Independently record the exact
+`REVIEWED_REPORT_SHA256` and `REVIEWED_OPERATION` from that review. Confirm
+the protected approval is still current. Run the following Bash block in
+the same shell. The read-only recheck must exit 0 with the same report,
+source, producer attempts, checkpoint bytes, unyanked versions, unexpired
+approved files and live release ID and assets. It never replaces a
+conflicting file. After each operation,
 including a partial upload or a lost response, return to the read-only check
 above. Stop if another actor has changed the release.
 
@@ -701,10 +709,13 @@ set -euo pipefail
 repo=EffortlessMetrics/shipper
 tag="v${APPROVED_VERSION:?}"
 notes="RELEASE_NOTES_${tag}.md"
+report="${pass:?}/result/finalization.json"
 op="$(jq -er '.release.operation' "$report")"
 [[ "$op" == "${REVIEWED_OPERATION:?}" ]]
-[[ "$(jq -er '.tag_oid' "$report")" == "$RELEASE_TAG_OID" ]]
-[[ "$(jq -er '.identity.approved_sha' "$report")" == "${APPROVED_SHA:?}" ]]
+python3 -IB scripts/release/verify_finalization.py \
+  --tag-oid "${RELEASE_TAG_OID:?}" --output "$pass/result" "${args[@]}" \
+  --recheck "${REVIEWED_REPORT_SHA256:?}" --operation "$op"
+[[ "$(sha256sum "$report" | cut -d' ' -f1)" == "$REVIEWED_REPORT_SHA256" ]]
 [[ "$(jq -er '.notes_sha256' "$report")" == "$(sha256sum "$notes" | cut -d' ' -f1)" ]]
 case "$op" in
   create_draft)
@@ -713,16 +724,20 @@ case "$op" in
     ;;
   upload_missing)
     jq -er '.release.missing[]' "$report" > "$pass/missing"
+    files=()
     while IFS= read -r name; do
       [[ "$name" == shipper-* && "$name" != */* ]]
       file="$pass/result/assets/$name"
       sha="$(jq -er --arg name "$name" '.reviewed_assets[$name]' "$report")"
       [[ "$sha" == "$(sha256sum "$file" | cut -d' ' -f1)" ]]
-      gh release upload "$tag" --repo "$repo" "$file"
+      files+=("$file")
     done < "$pass/missing"
+    gh release upload "$tag" --repo "$repo" "${files[@]}"
     ;;
   publish_draft)
-    gh release edit "$tag" --repo "$repo" --draft=false
+    id="$(jq -er '.release.release_id' "$report")"
+    [[ "$id" =~ ^[1-9][0-9]*$ ]]
+    gh api --method PATCH "repos/$repo/releases/$id" -F draft=false
     ;;
   complete)
     printf 'Retain %s for the release record.\n' "$report"

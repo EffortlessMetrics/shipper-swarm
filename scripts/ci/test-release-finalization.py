@@ -21,6 +21,7 @@ module.loader.exec_module(f)
 SHA, TREE, TAG = "a" * 40, "b" * 40, "c" * 40
 VERSION = "0.5.0"
 TAG_NAME = "v" + VERSION
+PREP = "release-preparation-" + VERSION
 FUTURE = "2099-06-01T10:01:00Z"
 PAST = "2026-03-05T10:01:00Z"
 NAMES = sorted(p.parent.name for p in (ROOT / "crates").glob("shipper*/Cargo.toml"))
@@ -38,12 +39,13 @@ class Finalization(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, dict(
             APPROVED_SHA=SHA, APPROVED_TREE=TREE, APPROVED_VERSION=VERSION, APPROVAL_RECORD_REF="review-476",
             APPROVAL_RECORD_SHA="e" * 40, APPROVED_REGISTRY="crates-io", APPROVED_AUTH_POSTURE="trusted_publishing",
+            WORKFLOW_REF=PREP, WORKFLOW_SHA=SHA,
         )))
         self.identity = f.binary["approved_identity"]()
         self.assets = {name: name.encode() for t in f.binary["targets"] for name in f.binary["asset_names"](t)}
         self.manifest = dict(
             schema_version="shipper.reviewed_binaries.v1", identity=self.identity,
-            dispatch=dict(repository=f.REPO, workflow_sha=SHA, workflow_ref=f"{f.REPO}/{f.binary['WORKFLOW']}@refs/heads/main",
+            dispatch=dict(repository=f.REPO, workflow_sha=SHA, workflow_ref=f"{f.REPO}/{f.binary['WORKFLOW']}@refs/tags/{PREP}",
                           event="workflow_dispatch", mode="binaries", run_id=20, run_attempt=1),
             bundles={name: dict(expires_at=FUTURE) for name in (
                 f.binary["IDENTITY"], f.binary["SUMMARY"], *("shipper-" + t for t in f.binary["targets"]))},
@@ -54,7 +56,12 @@ class Finalization(unittest.TestCase):
         self.rows = []
         self.checkpoints = []
         self.files = {}
-        self.api_data = {}
+        repository = {"full_name": f.REPO}
+        self.api_data = {"runs/20": dict(id=20, head_sha=SHA, run_attempt=1, status="completed", conclusion="success",
+                                         repository=repository, head_repository=repository, path=f.binary["WORKFLOW"],
+                                         event="workflow_dispatch", head_branch=PREP)}
+        self.prep = dict(ref="refs/tags/" + PREP, object=dict(type="commit", sha=SHA))
+        self.rerun = None
         self.public = dict(self.assets)
         self.plan = dict(plan_id="d" * 64, packages=[dict(name=name, version=VERSION) for name in NAMES])
         self.outcome = dict(plan_id=self.plan["plan_id"], status="terminal", execution_result="success",
@@ -91,7 +98,7 @@ class Finalization(unittest.TestCase):
         repository = {"full_name": f.REPO}
         self.api_data[f"runs/{run_id}"] = dict(**origin, run_attempt=1, status="completed", repository=repository,
                                               head_repository=repository, path=f.binary["WORKFLOW"],
-                                              event="workflow_dispatch" if index else "push", head_branch="main" if index else TAG_NAME)
+                                              event="workflow_dispatch" if index else "push", head_branch=PREP if index else TAG_NAME)
         job, verb, upload = (("Release resume", "shipper resume", "Upload .shipper/ (post-resume state)") if index else
                              ("Publish to crates.io (via shipper)", "shipper publish", "Upload .shipper/ (final state)"))
         steps = [dict(name=name, conclusion="success", status="completed", started_at=when, completed_at=when)
@@ -137,10 +144,10 @@ class Finalization(unittest.TestCase):
                 return f.encoded(dict(full_name=f.REPO, permissions=dict(push="no drafts" not in self.errors)))
             self.assertTrue(args[6].startswith(f"repos/{f.REPO}/"))
             path = args[6].removeprefix(f"repos/{f.REPO}/")
-            if path in ("releases/500/assets?per_page=100", "releases/500"):
+            if self.release and path in (f"releases/{self.release['id']}/assets?per_page=100", f"releases/{self.release['id']}"):
                 assets = [dict(name=name, id=i, size=len(data), state="uploaded", digest="sha256:" + f.digest(data))
                           for i, (name, data) in enumerate(self.public.items(), 1)]
-                if path == "releases/500":
+                if path == f"releases/{self.release['id']}":
                     return f.encoded(dict(self.release, assets=[] if "changed" in self.errors else assets))
                 return f.encoded(assets)
             if path.startswith("releases/assets/"):
@@ -148,6 +155,8 @@ class Finalization(unittest.TestCase):
             return f.encoded({
                 "git/ref/heads/main": dict(ref="refs/heads/main", object=dict(type="commit", sha=SHA)),
                 "git/ref/tags/" + TAG_NAME: dict(ref="refs/tags/" + TAG_NAME, object=dict(type="tag", sha=TAG)),
+                "git/ref/tags/" + PREP: self.prep,
+                "git/tags/" + "d" * 40: dict(sha="d" * 40, tag=PREP, object=dict(type="commit", sha=SHA)),
                 "git/tags/" + TAG: dict(sha=TAG, tag=TAG_NAME, object=dict(type="commit", sha=self.tag_sha)),
                 "releases?per_page=100": [self.release] if self.release else [],
             }[path])
@@ -182,6 +191,8 @@ class Finalization(unittest.TestCase):
                          'source="registry+https://github.com/rust-lang/crates.io-index"\n')
             (cwd / "Cargo.lock").write_text(lock)
         elif args[0] == "cargo":
+            if self.rerun:
+                self.api_data[self.rerun].update(run_attempt=2, status="in_progress")
             self.assertEqual(args[:-1], ["cargo", "install", "shipper", "--version", "=" + VERSION,
                                          "--registry", "crates-io", "--locked", "--root"])
             exe = Path(args[-1]) / "bin/shipper"
@@ -198,7 +209,13 @@ class Finalization(unittest.TestCase):
     def check(self, expected="complete"):
         output = self.root / str(len(self.calls))
         self.assertEqual(f.verify(self.checkpoints, output, TAG), expected)
-        return f.decode((output / "finalization.json").read_bytes())["release"]
+        self.output = output
+        self.report = output / "finalization.json"
+        self.reviewed = f.digest(self.report.read_bytes())
+        return f.decode(self.report.read_bytes())["release"]
+
+    def recheck(self, operation):
+        return f.verify(self.checkpoints, self.output, TAG, self.reviewed, operation)
 
     def refuse(self, message):
         output = self.root / str(len(self.calls))
@@ -219,15 +236,95 @@ class Finalization(unittest.TestCase):
         release = self.release
         self.release = None
         self.check("create_draft")
+        self.assertEqual(self.recheck("create_draft"), "create_draft")
         self.release = dict(release, draft=True)
         name, data = self.public.popitem()
         self.assertEqual(self.check("upload_missing")["missing"], [name])
+        self.assertEqual(self.recheck("upload_missing"), "upload_missing")
         self.public[name] = data
         self.check("publish_draft")
+        self.assertEqual(self.recheck("publish_draft"), "publish_draft")
         self.release = release
         self.check()
         self.public.pop(name)
         self.assertEqual(self.check("upload_missing")["missing"], [name])
+
+    def test_immutable_dispatch_ref_and_definition(self):
+        self.add_checkpoint()
+        self.check()
+        self.prep["object"] = dict(type="tag", sha="d" * 40)
+        with patch.dict(os.environ, WORKFLOW_REF="refs/tags/" + PREP):
+            self.check()
+        self.prep["object"] = dict(type="commit", sha="d" * 40)
+        self.refuse("workflow")
+        self.prep["object"]["sha"] = SHA
+        for change in (dict(WORKFLOW_REF="main"), dict(WORKFLOW_SHA="d" * 40), dict(WORKFLOW_REF="refs/heads/main")):
+            with patch.dict(os.environ, change):
+                self.refuse("workflow")
+        for run in ("runs/52", "runs/20"):
+            with patch.dict(self.api_data[run], head_branch="main"):
+                self.refuse("producer|workflow")
+        self.manifest["dispatch"]["workflow_ref"] = f"{f.REPO}/{f.binary['WORKFLOW']}@refs/heads/main"
+        self.approve()
+        self.refuse("workflow")
+
+    def test_rerun_while_installing(self):
+        for run in ("runs/51", "runs/20"):
+            self.rerun = run
+            with patch.dict(self.api_data[run]):
+                self.refuse("producer|binary dispatch")
+        self.add_checkpoint()
+        self.rerun = "runs/52"
+        self.refuse("producer")
+
+    def test_direct_sha_dispatch_only_for_that_exact_commit(self):
+        self.add_checkpoint()
+        os.environ["WORKFLOW_REF"] = SHA
+        self.manifest["dispatch"]["workflow_ref"] = f"{f.REPO}/{f.binary['WORKFLOW']}@{SHA}"
+        self.approve()
+        self.api_data["runs/20"]["head_branch"] = SHA
+        self.api_data["runs/52"]["head_branch"] = None
+        self.check()
+        self.api_data["runs/52"]["head_branch"] = "main"
+        self.refuse("producer")
+        self.api_data["runs/52"]["head_branch"] = SHA
+        self.manifest["dispatch"]["workflow_ref"] = f"{f.REPO}/{f.binary['WORKFLOW']}@" + "d" * 40
+        self.approve()
+        self.refuse("workflow")
+
+    def test_recheck_requires_unexpired_authority_and_public_checksums(self):
+        self.public.popitem()
+        self.check("upload_missing")
+        self.errors = {"yanked"}
+        with self.assertRaisesRegex(ValueError, "yanked"):
+            self.recheck("upload_missing")
+        self.errors.clear()
+        self.manifest["bundles"][f.binary["SUMMARY"]]["expires_at"] = PAST
+        self.approve()
+        (self.output / "assets" / f.binary["MANIFEST"]).write_bytes(f.encoded(self.manifest))
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.recheck("upload_missing")
+
+    def test_recheck_binds_live_draft_reviewed_report_and_approved_files(self):
+        self.release["draft"] = True
+        self.check("publish_draft")
+        with self.assertRaisesRegex(ValueError, "operation"):
+            self.recheck("upload_missing")
+        with patch.dict(self.release, id=501), self.assertRaisesRegex(ValueError, "release changed"):
+            self.recheck("publish_draft")
+        with patch.dict(self.api_data["runs/51"], run_attempt=2), self.assertRaisesRegex(ValueError, "producer"):
+            self.recheck("publish_draft")
+        with patch.dict(os.environ, APPROVED_BINARY_SET=""), self.assertRaisesRegex(ValueError, "approval"):
+            self.recheck("publish_draft")
+        path = self.output / "assets" / next(iter(self.assets))
+        path.write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "staged"):
+            self.recheck("publish_draft")
+        path.write_bytes(self.assets[path.name])
+        self.assertEqual(f.digest(self.report.read_bytes()), self.reviewed)
+        self.report.write_bytes(self.report.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "report"):
+            self.recheck("publish_draft")
 
     def test_refuse_conflicts_instead_of_replacing(self):
         with self.assertRaisesRegex(ValueError, "recorded tag object"):
@@ -353,7 +450,7 @@ class Finalization(unittest.TestCase):
 class Runbook(unittest.TestCase):
     def test_reviewed_operation_only(self):
         text = (ROOT / "docs/release-runbook.md").read_text().split("### Complete only the missing operation")[1]
-        block = text.split("```bash\n", 1)[1].split("```", 1)[0]
+        block = 'args=(--checkpoint reviewed)\n' + text.split("```bash\n", 1)[1].split("```", 1)[0]
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             # Only fixture programs and these local text utilities are in PATH.
@@ -366,24 +463,32 @@ class Runbook(unittest.TestCase):
                     (root / tool).symlink_to(shutil.which(tool))
             (root / "gh").write_text(f'#!{bash}\nprintf "%s\\n" "$*" >> "$CALLS"\n')
             (root / "gh").chmod(0o700)
+            (root / "python3").write_text(
+                f'#!{bash}\n'
+                '[[ "$*" == "-IB scripts/release/verify_finalization.py --tag-oid $RELEASE_TAG_OID '
+                '--output $pass/result --checkpoint reviewed --recheck $REVIEWED_REPORT_SHA256 '
+                '--operation $REVIEWED_OPERATION" ]] && [[ "$CURRENT" == yes ]]\n')
+            (root / "python3").chmod(0o700)
             calls = root / "calls"
-            report = root / "report"
+            report = root / "result/finalization.json"
             name = "shipper-test.tar.gz"
             asset = root / "result/assets" / name
             asset.parent.mkdir(parents=True)
             asset.write_bytes(b"fixture")
             notes = (ROOT / f"RELEASE_NOTES_{TAG_NAME}.md").read_bytes()
             for operation, expected in (("create_draft", "release create"), ("upload_missing", "release upload"),
-                                        ("publish_draft", "release edit"), ("complete", ""), ("unexpected", "")):
-                report.write_text(json.dumps(dict(release=dict(operation=operation, missing=[name]), tag_oid=TAG,
+                                        ("publish_draft", "api"), ("complete", ""), ("unexpected", "")):
+                report.write_text(json.dumps(dict(release=dict(operation=operation, missing=[name], release_id=500), tag_oid=TAG,
                                                   identity=dict(approved_sha=SHA), notes_sha256=f.digest(notes),
                                                   reviewed_assets={name: f.digest(b"fixture")})))
                 env = dict(PATH=temp, CALLS=str(calls), APPROVED_VERSION=VERSION, APPROVED_SHA=SHA,
-                           REVIEWED_OPERATION=operation, RELEASE_TAG_OID=TAG, report=str(report))
+                           REVIEWED_OPERATION=operation, RELEASE_TAG_OID=TAG)
                 env["pass"] = temp
-                for conflict in (False, True):
+                for conflict in (None, "operation", "stale", "digest"):
                     calls.write_text("")
-                    env["REVIEWED_OPERATION"] = "wrong" if conflict else operation
+                    env["CURRENT"] = "no" if conflict == "stale" else "yes"
+                    env["REVIEWED_REPORT_SHA256"] = "0" * 64 if conflict == "digest" else f.digest(report.read_bytes())
+                    env["REVIEWED_OPERATION"] = "wrong" if conflict == "operation" else operation
                     result = subprocess.run([bash, "--noprofile", "--norc", "-c", block], cwd=ROOT, env=env, capture_output=True)
                     actual = calls.read_text()
                     if conflict or operation == "unexpected":
@@ -395,14 +500,15 @@ class Runbook(unittest.TestCase):
                         self.assertFalse(actual)
                         continue
                     self.assertEqual(len(actual.splitlines()), 1)
+                    if operation == "publish_draft":
+                        self.assertEqual(actual.strip(), f"api --method PATCH repos/{f.REPO}/releases/500 -F draft=false")
+                        continue
                     self.assertTrue(actual.startswith(f"{expected} {TAG_NAME} --repo {f.REPO} "))
                     self.assertNotIn("--clobber", actual)
                     if operation == "create_draft":
                         self.assertIn("--verify-tag --draft", actual)
                     elif operation == "upload_missing":
                         self.assertTrue(actual.rstrip().endswith(str(asset)))
-                    else:
-                        self.assertIn("--draft=false", actual)
 
 
 if __name__ == "__main__":

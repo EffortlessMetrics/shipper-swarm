@@ -54,18 +54,40 @@ def public(url):
                                    "--max-filesize", str(LIMIT), url], env={"PATH": os.environ["PATH"]})
 
 
-def check_refs(sha, tag):
-    main = github("git/ref/heads/main")
-    ref = github("git/ref/tags/" + tag)
-    require(main["ref"] == "refs/heads/main" and main["object"]["type"] == "commit" and main["object"]["sha"] == sha
-            and ref["ref"] == "refs/tags/" + tag and ref["object"]["type"] == "tag",
-            "expected the approved main and existing annotated release tag")
-    oid = ref["object"]["sha"]
-    require(re.fullmatch("[0-9a-f]{40}", oid), "invalid tag ID")
-    annotated = github("git/tags/" + oid)
-    require(annotated["sha"] == oid and annotated["tag"] == tag and annotated["object"]["type"] == "commit"
-            and annotated["object"]["sha"] == sha, "tag does not point at the approved source")
+def check_tag(name, sha, *, preparation=False):
+    ref = github("git/ref/tags/" + name)
+    obj = ref["object"]
+    oid = obj["sha"]
+    require(ref["ref"] == "refs/tags/" + name and re.fullmatch("[0-9a-f]{40}", oid), "wrong tag ref")
+    if obj["type"] == "tag":
+        annotated = github("git/tags/" + oid)
+        require(annotated["sha"] == oid and annotated["tag"] == name, "wrong annotated tag")
+        obj = annotated["object"]
+    else:
+        require(preparation, "expected an annotated release tag")
+    require(obj["type"] == "commit" and obj["sha"] == sha,
+            ("workflow " if preparation else "") + "tag does not point at the approved source")
     return oid
+
+
+def check_refs(sha, tag, tag_oid):
+    main = github("git/ref/heads/main")
+    require(main["ref"] == "refs/heads/main" and main["object"]["type"] == "commit" and main["object"]["sha"] == sha,
+            "expected the approved main")
+    require(check_tag(tag, sha) == tag_oid, "tag does not match the recorded tag object")
+    ref = os.environ["WORKFLOW_REF"]
+    require(os.environ["WORKFLOW_SHA"] == sha, "wrong workflow definition")
+    if ref == sha:
+        return dict(ref=ref, sha=sha)
+    name = ref.removeprefix("refs/tags/")
+    require(not name.startswith("refs/") and name not in ("main", tag)
+            and re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]*(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)*", name),
+            "expected an immutable workflow ref")
+    return dict(ref=name, sha=sha, tag_oid=check_tag(name, sha, preparation=True))
+
+
+def dispatch_matches(branch, workflow):
+    return branch == workflow["ref"] or (workflow["ref"] == workflow["sha"] and branch is None)
 
 
 def checkpoint_list(sha, approved):
@@ -94,22 +116,28 @@ def checkpoint_list(sha, approved):
     return chain
 
 
-def checkpoint_files(item, sha, tag, first, last):
+def check_producer(item, workflow, tag, first):
     run_id = item["workflow_run"]["id"]
     info = decode(binary["api"](f"runs/{run_id}"))
+    require(info["id"] == run_id and info["run_attempt"] == 1 and info["status"] == "completed"
+            and info["path"] == binary["WORKFLOW"] and info["head_sha"] == workflow["sha"]
+            and info["repository"]["full_name"] == info["head_repository"]["full_name"] == REPO
+            and info["event"] == ("push" if first else "workflow_dispatch")
+            and (info["head_branch"] == tag if first else dispatch_matches(info["head_branch"], workflow)),
+            "wrong checkpoint producer")
+    return run_id
+
+
+def checkpoint_files(item, workflow, tag, first, last):
+    run_id = check_producer(item, workflow, tag, first)
     job_name, command, upload = (
         ("Publish to crates.io (via shipper)", "shipper publish", "Upload .shipper/ (final state)") if first
         else ("Release resume", "shipper resume", "Upload .shipper/ (post-resume state)")
     )
-    require(info["id"] == run_id and info["run_attempt"] == 1 and info["status"] == "completed"
-            and info["path"] == binary["WORKFLOW"] and info["head_sha"] == sha
-            and info["repository"]["full_name"] == info["head_repository"]["full_name"] == REPO
-            and info["event"] == ("push" if first else "workflow_dispatch")
-            and info["head_branch"] == (tag if first else "main"), "wrong checkpoint producer")
     jobs = binary["listing"](f"runs/{run_id}/attempts/1/jobs", "jobs")
     job = binary["unique_named"](jobs, job_name)
     step = binary["unique_named"](job["steps"], upload)
-    require(job["run_id"] == run_id and job["run_attempt"] == 1 and job["head_sha"] == sha
+    require(job["run_id"] == run_id and job["run_attempt"] == 1 and job["head_sha"] == workflow["sha"]
             and job["status"] == step["status"] == "completed" and step["conclusion"] == "success"
             and instant(step["started_at"]) <= instant(item["created_at"]) <= instant(step["completed_at"])
             and binary["unique_named"](job["steps"], "Record recovery checkpoint")["conclusion"] == "success",
@@ -139,11 +167,11 @@ def checkpoint_files(item, sha, tag, first, last):
     return files
 
 
-def history(chain, identity, tag):
+def history(chain, identity, tag, workflow):
     previous = None
     sha = identity["approved_sha"]
     for index, item in enumerate(chain):
-        files = checkpoint_files(item, sha, tag, index == 0, index == len(chain) - 1)
+        files = checkpoint_files(item, workflow, tag, index == 0, index == len(chain) - 1)
         require(decode(files["release-identity.json"]) == dict(identity, tag=tag), "wrong retained approval")
         auth = decode(files["auth-evidence.json"])
         fields = dict(schema_version="shipper.release_auth_evidence.v1", workflow="Release", environment="release",
@@ -195,12 +223,7 @@ def verify_completion(files, temp):
     return plan
 
 
-def verify_public(plan, version, temp):
-    # Resolve all thirteen exact versions together. A later compatible
-    # release must not mask a missing package in this train.
-    public_root = temp / "consumer"
-    public_root.mkdir()
-    dependencies = []
+def public_checksums(plan, version):
     checksums = {}
     for package in plan["packages"]:
         name = package["name"]
@@ -211,8 +234,17 @@ def verify_public(plan, version, temp):
         require(len(matches) == 1 and matches[0]["name"] == name and matches[0]["yanked"] is False
                 and re.fullmatch("[0-9a-f]{64}", matches[0]["cksum"]), "missing or yanked version for " + name)
         checksums[name] = matches[0]["cksum"]
-        dependencies.append(f'{name} = "={version}"')
-    require(len(dependencies) == len(checksums) == 13 and "shipper" in checksums, "incomplete release train")
+    require(len(plan["packages"]) == len(checksums) == 13 and "shipper" in checksums, "incomplete release train")
+    return checksums
+
+
+def verify_public(plan, version, temp):
+    # Resolve all thirteen exact versions together. A later compatible
+    # release must not mask a missing package in this train.
+    public_root = temp / "consumer"
+    public_root.mkdir()
+    checksums = public_checksums(plan, version)
+    dependencies = [f'{name} = "={version}"' for name in checksums]
     (public_root / "lib.rs").touch()
     (public_root / "Cargo.toml").write_text(
         '[workspace]\n[package]\nname = "consumer"\nversion = "0.0.0"\nedition = "2024"\n'
@@ -307,7 +339,16 @@ def release_status(tag, sha, notes, expected, files):
     return dict(operation=operation, release_id=rid, missing=missing, assets=assets)
 
 
-def verify(checkpoints, output, tag_oid):
+def verify(checkpoints, output, tag_oid, report_sha256=None, operation=None):
+    report_path = output / "finalization.json"
+    require((report_sha256 is None) == (operation is None), "recheck requires the report digest and operation")
+    if report_sha256 is not None:
+        raw = report_path.read_bytes()
+        require(not output.is_symlink() and not report_path.is_symlink() and digest(raw) == report_sha256,
+                "unreviewed report")
+        reviewed = decode(raw)
+        require(reviewed["schema_version"] == "shipper.finalization.v1"
+                and reviewed["release"]["operation"] == operation, "wrong reviewed operation")
     identity = binary["approved_identity"]()
     sha, tree, version = (identity[k] for k in ("approved_sha", "approved_tree", "approved_version"))
     require(version == "0.5.0", "only the reviewed 0.5.0 procedure is supported")
@@ -315,7 +356,7 @@ def verify(checkpoints, output, tag_oid):
     require(not config.exists() and not config.is_symlink(), "unexpected workspace configuration")
     binary["proof"]["source_identity"](sha, tree)
     tag = "v" + version
-    require(check_refs(sha, tag) == tag_oid, "tag does not match the recorded tag object")
+    workflow = check_refs(sha, tag, tag_oid)
     path = Path(f"RELEASE_NOTES_{tag}.md")
     notes = path.read_bytes()
     require(notes.strip() and not path.is_symlink()
@@ -323,26 +364,44 @@ def verify(checkpoints, output, tag_oid):
             "missing or changed release notes")
     approved = binary["approval"]()
     chain = checkpoint_list(sha, checkpoints)
-    evidence = history(chain, identity, tag)
-    output.mkdir(mode=0o700, exist_ok=False)
+    evidence = history(chain, identity, tag, workflow)
     stage = output / "assets"
-    binary["select"](stage, identity, approved)
-    with tempfile.TemporaryDirectory(prefix="shipper-finalize-") as scratch:
-        plan = verify_completion(evidence, Path(scratch))
-        registry = verify_public(plan, version, Path(scratch))
+    if report_sha256 is None:
+        output.mkdir(mode=0o700, exist_ok=False)
+        binary["select"](stage, identity, approved)
+        with tempfile.TemporaryDirectory(prefix="shipper-finalize-") as scratch:
+            plan = verify_completion(evidence, Path(scratch))
+            registry = verify_public(plan, version, Path(scratch))
+    else:
+        # The independently retained digest binds the original install and
+        # completion results to these identical, verified checkpoint bytes.
+        binary["verify_stage"](stage, identity, approved)
+        plan = decode(evidence["plan.txt"])
+        require(public_checksums(plan, version) == reviewed["public"]["crates"], "public versions changed")
     manifest = decode((stage / binary["MANIFEST"]).read_bytes())
+    ref = workflow["ref"]
+    definition = ref if ref == sha else "refs/tags/" + ref
+    require(manifest["dispatch"]["workflow_ref"] == f'{REPO}/{binary["WORKFLOW"]}@{definition}',
+            "binary workflow ref differs from the approved definition")
     release = release_status(tag, sha, notes.decode().replace("\r\n", "\n"), manifest["assets"], evidence)
     # Fail closed on drift during the install and public downloads.
     binary["proof"]["source_identity"](sha, tree)
+    require(check_refs(sha, tag, tag_oid) == workflow and path.read_bytes() == notes, "workflow or notes changed")
+    for index, item in enumerate(checkpoint_list(sha, checkpoints)):
+        check_producer(item, workflow, tag, index == 0)
+    dispatch = binary["run_info"](*approved[:2], sha)
+    require(dispatch_matches(dispatch["head_branch"], workflow), "wrong binary workflow ref")
     binary["verify_stage"](stage, identity, approved)
-    require(check_refs(sha, tag) == tag_oid and path.read_bytes() == notes, "release tag or notes changed")
-    checkpoint_list(sha, checkpoints)
-    report = dict(schema_version="shipper.finalization.v1", operation_id=str(uuid.uuid4()),
-                  observed_at=datetime.now(timezone.utc).isoformat(), identity=dict(identity, tag=tag),
-                  tag_oid=tag_oid, plan_id=plan["plan_id"], checkpoints=checkpoints,
+    report = dict(schema_version="shipper.finalization.v1", identity=dict(identity, tag=tag),
+                  tag_oid=tag_oid, workflow=workflow, plan_id=plan["plan_id"], checkpoints=checkpoints,
                   binary_approval=os.environ["APPROVED_BINARY_SET"], reviewed_assets=manifest["assets"],
-                  notes_sha256=digest(notes), public=registry, release=release)
-    (output / "finalization.json").write_bytes(encoded(report))
+                  notes_sha256=digest(notes), release=release)
+    if report_sha256 is None:
+        report.update(operation_id=str(uuid.uuid4()), observed_at=datetime.now(timezone.utc).isoformat(), public=registry)
+        report_path.write_bytes(encoded(report))
+    else:
+        require(all(reviewed[k] == v for k, v in report.items()) and digest(report_path.read_bytes()) == report_sha256,
+                "approval, report or live release changed")
     return release["operation"]
 
 
@@ -350,12 +409,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag-oid", required=True, help="annotated tag object recorded at tag push")
     parser.add_argument("--checkpoint", action="append", required=True, help="reviewed run:1:artifact:sha256:digest, oldest first")
-    parser.add_argument("--output", required=True, type=Path, help="fresh private evidence directory")
+    parser.add_argument("--output", required=True, type=Path, help="private evidence directory, fresh unless rechecking")
+    parser.add_argument("--recheck", help="independently reviewed SHA-256 of finalization.json")
+    parser.add_argument("--operation", choices=("create_draft", "upload_missing", "publish_draft", "complete"))
     args = parser.parse_args()
     try:
-        operation = verify(args.checkpoint, args.output, args.tag_oid)
+        operation = verify(args.checkpoint, args.output, args.tag_oid, args.recheck, args.operation)
         print(operation)
-        sys.exit(0 if operation == "complete" else 2)
+        sys.exit(0 if args.recheck or operation == "complete" else 2)
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError, subprocess.SubprocessError,
             zipfile.BadZipFile, tarfile.TarError):
         sys.exit("Finalization stopped: incomplete evidence or unavailable verifier")
