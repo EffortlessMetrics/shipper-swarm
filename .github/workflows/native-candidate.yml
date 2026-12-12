@@ -75,7 +75,8 @@ jobs:
           # Actions expression equality ignores case. Require the exact
           # branch spelling before any candidate build or artifact upload.
           if [[ "$GITHUB_JOB" = windows-diagnostic ]]; then
-            [[ "$GITHUB_REF" = refs/heads/* ]]
+            # Bash 3.2 can continue after a false standalone [[ ... ]] under -e.
+            [[ "$GITHUB_REF" = refs/heads/* ]] || exit 1
             test "$GITHUB_REF" != refs/heads/main
             test "$TARGET" = x86_64-pc-windows-msvc
           else
@@ -148,12 +149,13 @@ jobs:
           CARGO_NET_OFFLINE: "true"
         run: |
           set -euo pipefail
-          timings=()
+          # Bash 3.2 on macOS treats an empty array as unset under nounset.
+          test_args=(--test-threads=1)
           if [[ "$TARGET" = x86_64-pc-windows-msvc ]]; then
-            timings=(--show-output)
+            test_args+=(--show-output)
           fi
           cargo test --locked --offline -p shipper-core --lib ops::process::timeout:: \
-            -- --test-threads=1 "${timings[@]}" | tr -d '\r' | tee -a target/native-tests.txt
+            -- "${test_args[@]}" | tr -d '\r' | tee -a target/native-tests.txt
           if [[ "$TARGET" = x86_64-pc-windows-msvc ]]; then
             grep -Fx 'test ops::process::timeout::windows_tests::bounded_windows_supervision_has_an_external_watchdog ... ok' target/native-tests.txt
             for probe in capture resources cleanup; do
