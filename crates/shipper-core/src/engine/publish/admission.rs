@@ -206,10 +206,16 @@ fn load_retained_state(
         if let Some(report) = reconciliation.as_ref()
             && changed
             && opts.force_resume
-            && report.plan_id == ws.plan.plan_id
-            && existing.plan_id != report.plan_id
+            && existing.plan_id != ws.plan.plan_id
         {
-            super::receipt_history::verify_previous_override(state_dir, &existing, report, opts)?;
+            super::receipt_history::verify_previous_override(
+                state_dir,
+                &existing,
+                report,
+                opts,
+                &ws.plan.plan_id,
+                &log,
+            )?;
         } else {
             consistency::verify_unfinished_consistency(
                 &events_path,

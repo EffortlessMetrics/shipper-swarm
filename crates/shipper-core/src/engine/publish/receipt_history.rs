@@ -44,60 +44,103 @@ fn decode(bytes: &[u8]) -> Option<Receipt> {
     serde_json::from_value(legacy).ok()
 }
 
-// A prior explicit plan override may have produced a receipt under a
-// different plan ID than the original execution snapshot. Require its
-// own journal segment. A new force flag cannot establish this history.
-fn matching_segment(dir: &Path, expected_plan: &str, completed: Option<&Receipt>) -> Result<bool> {
-    let log = events::EventLog::read_from_file(&events::events_path(dir))
-        .map_err(|_| anyhow::anyhow!("cannot verify the prior receipt against events"))?;
-    let mut matches = false;
-    let mut started = false;
-    let mut planned = false;
-    for event in log.all_events() {
-        match &event.event_type {
-            EventType::ExecutionStarted => {
-                matches = false;
-                started = completed.is_none_or(|r| event.timestamp == r.started_at);
-                planned = false;
-            }
-            EventType::PlanCreated { plan_id, .. } => planned = started && plan_id == expected_plan,
-            EventType::ExecutionFinished { result }
-                if planned && completed.is_some_and(|r| *result == r.execution_result) =>
-            {
-                matches = true;
-                started = false;
-                planned = false;
-            }
-            EventType::ExecutionFinished { .. } | EventType::ExecutionStopped { .. } => {
-                matches = false;
-                started = false;
-                planned = false;
-            }
-            _ => {}
-        }
-    }
-    Ok(matches || (completed.is_none() && planned))
+// Previous direct calls could append the start of a new plan without
+// replacing a receipt or writing a reconciliation. Attribute each file to
+// its own writer using append order, never the newest timestamp.
+#[derive(Default)]
+struct JournalTail<'a> {
+    open_plan: Option<&'a str>,
+    report_writer: Option<&'a str>,
+    completed: Option<(&'a str, chrono::DateTime<chrono::Utc>, &'a ExecutionResult)>,
 }
 
-/// Earlier versions kept the first plan ID in state even after a forced
-/// run began against a different plan. Require a matching segment of
-/// the explicitly requested plan. Direct parallel calls leave the
-/// segment open and may leave an older receipt for separate retention.
+impl<'a> JournalTail<'a> {
+    fn from_log(log: &'a events::EventLog) -> Self {
+        let mut tail = Self::default();
+        let mut start = None;
+        for event in log.all_events() {
+            match &event.event_type {
+                EventType::ExecutionStarted => {
+                    tail.open_plan = None;
+                    start = Some(event.timestamp);
+                }
+                EventType::PlanCreated { plan_id, .. } if start.is_some() => {
+                    tail.open_plan = Some(plan_id);
+                    if tail.completed.is_some_and(|(plan, ..)| plan != plan_id) {
+                        tail.completed = None;
+                    }
+                }
+                EventType::PublishReconciled { .. } => tail.report_writer = tail.open_plan,
+                EventType::ExecutionFinished { result } => {
+                    tail.report_writer = tail.open_plan;
+                    tail.completed = tail
+                        .open_plan
+                        .take()
+                        .zip(start.take())
+                        .map(|(plan, time)| (plan, time, result));
+                }
+                EventType::ExecutionStopped { .. } => {
+                    tail.completed = None;
+                    tail.open_plan = None;
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        if start.is_some() && tail.open_plan.is_none() {
+            tail.completed = None;
+        }
+        tail
+    }
+
+    fn matches(&self, receipt: &Receipt) -> bool {
+        self.completed.is_some_and(|(plan, start, result)| {
+            plan == receipt.plan_id
+                && start == receipt.started_at
+                && *result == receipt.execution_result
+        })
+    }
+}
+
+fn matching_segment(dir: &Path, receipt: &Receipt) -> Result<bool> {
+    let log = events::EventLog::read_from_file(&events::events_path(dir))
+        .map_err(|_| anyhow::anyhow!("cannot verify the prior receipt against events"))?;
+    Ok(JournalTail::from_log(&log).matches(receipt))
+}
+
+/// Older versions kept the first plan ID in state across explicit
+/// overrides. Check that any newer identity is independently confirmed
+/// by the journal, before projecting it in memory for consistency checks.
 pub(super) fn verify_previous_override(
     dir: &Path,
     prior: &ExecutionState,
     report: &crate::types::ReconciliationReport,
     opts: &RuntimeOptions,
+    requested: &str,
+    log: &events::EventLog,
 ) -> Result<()> {
-    let mut projected = prior.clone();
-    projected.plan_id.clone_from(&report.plan_id);
-    if matching_segment(dir, &report.plan_id, None)? {
-        return crate::state::consistency::verify_unfinished_consistency(
-            &events::events_path(dir),
-            &projected,
-            Some(report),
-        )
-        .context("cannot verify the unfinished plan override");
+    use crate::state::consistency;
+    let tail = JournalTail::from_log(log);
+    let path = events::events_path(dir);
+    if tail.open_plan == Some(requested) {
+        // A direct call writes a new report only on reconciliation. An
+        // earlier report can survive if its writer is still the latest
+        // and the complete ordered evidence still matches.
+        ensure!(
+            (report.plan_id == requested || report.plan_id == prior.plan_id)
+                && tail.report_writer == Some(report.plan_id.as_str()),
+            "cannot attribute the retained report to the open plan's history"
+        );
+        let mut projected = prior.clone();
+        requested.clone_into(&mut projected.plan_id);
+        let mut current = report.clone();
+        requested.clone_into(&mut current.plan_id);
+        return consistency::verify_unfinished_consistency(&path, &projected, Some(&current))
+            .context("cannot verify the unfinished plan override");
+    }
+    if report.plan_id == prior.plan_id {
+        return consistency::verify_unfinished_consistency(&path, prior, Some(report))
+            .context("cannot verify the previous plan before changing it");
     }
     let source = state::receipt_path(dir);
     ensure!(
@@ -106,18 +149,14 @@ pub(super) fn verify_previous_override(
     );
     let receipt = decode(&fs::read(&source)?).context("cannot verify the prior plan override")?;
     ensure!(
-        receipt.plan_id == report.plan_id
-            && matching_segment(dir, &receipt.plan_id, Some(&receipt))?,
+        receipt.plan_id == requested && report.plan_id == requested && tail.matches(&receipt),
         "the earlier override lacks a matching finalized receipt and journal"
     );
     super::bootstrap::validate_same_registry(&prior.registry, &receipt.registry, opts)?;
-    crate::state::consistency::verify_finalization_consistency(
-        &events::events_path(dir),
-        &projected,
-        &receipt,
-        Some(report),
-    )
-    .context("cannot verify the previous plan override")
+    let mut projected = prior.clone();
+    projected.plan_id.clone_from(&receipt.plan_id);
+    consistency::verify_finalization_consistency(&path, &projected, &receipt, Some(report))
+        .context("cannot verify the previous plan override")
 }
 
 impl PriorReceipt {
@@ -143,8 +182,7 @@ impl PriorReceipt {
         let prior = retained.context("a receipt requires retained execution state")?;
         super::bootstrap::validate_same_registry(&prior.registry, &receipt.registry, opts)?;
         ensure!(
-            receipt.plan_id == prior.plan_id
-                || matching_segment(dir, &receipt.plan_id, Some(&receipt))?,
+            receipt.plan_id == prior.plan_id || matching_segment(dir, &receipt)?,
             "the prior receipt disagrees with the retained plan"
         );
         // Preserve a completed receipt through a failed skip on the same

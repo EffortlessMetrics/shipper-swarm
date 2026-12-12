@@ -441,3 +441,93 @@ fn scope_edge_changed_plan_cannot_discard_a_retained_pending_package() -> Result
     }
     Ok(())
 }
+
+#[test]
+#[serial]
+fn scope_edge_direct_override_with_a_previous_report() -> Result<()> {
+    direct_override_with_prior_artifacts(true)
+}
+
+#[test]
+#[serial]
+fn scope_edge_direct_override_with_a_matching_receipt() -> Result<()> {
+    direct_override_with_prior_artifacts(false)
+}
+
+fn direct_override_with_prior_artifacts(prior_report: bool) -> Result<()> {
+    let mut fixture = two_levels(true);
+    let initial_id = fixture.ws.plan.plan_id.clone();
+    let active = state::receipt_path(&fixture.state_dir);
+    let report_path = state::reconciliation_path(&fixture.state_dir);
+    let report = if prior_report {
+        // A partial A reconciled its suffix. The next direct caller
+        // observes the remaining package via the ordinary precheck.
+        fixture.registry.respond_with(&[404, 200]);
+        fixture.opts.resume_from = Some("later-sibling".into());
+        let receipt = fixture.with_cargo("1", || {
+            run_publish(
+                &fixture.ws,
+                &fixture.opts,
+                &mut CollectingReporter::default(),
+            )
+        })?;
+        ensure!(receipt.execution_result == ExecutionResult::PartialFailure);
+        fixture.opts.resume_from = None;
+        fixture.ws.plan.plan_id = "replacement".into();
+        fixture.ws.plan.packages.truncate(1);
+        fixture.ws.plan.dependencies.clear();
+        Some(fs::read(&report_path)?)
+    } else {
+        // A forced full B completed a suffix, then a direct B
+        // invocation opened another segment without finalizing it.
+        fixture.ws.plan.plan_id = "replacement".into();
+        seed_partial(&fixture)?;
+        None
+    };
+    let bytes = fs::read(&active)?;
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let archive = fixture
+        .state_dir
+        .join(format!("receipt.prior.{digest}.json"));
+    let mut supplied = fixture.retained()?;
+    fixture.opts.force_resume = true;
+    fixture.registry.respond_with(&[200]);
+    invoke(
+        &fixture,
+        Entry::DirectParallel,
+        &fixture.opts,
+        &mut supplied,
+    )?;
+    let hits = fixture.registry.hits();
+    let launches = fixture.cargo_calls();
+    let mut disk = fixture.retained()?;
+    disk.plan_id = initial_id;
+    state::save_state(&fixture.state_dir, &disk)?;
+    fs::rename(&archive, &active)?;
+    if let Some(original) = report {
+        let mut unrelated: serde_json::Value = serde_json::from_slice(&original)?;
+        unrelated["plan_id"] = "unrelated".into();
+        fs::write(&report_path, serde_json::to_vec(&unrelated)?)?;
+        let before = fixture.snapshot()?;
+        let error = invoke(&fixture, Entry::Resume, &fixture.opts, &mut supplied)
+            .expect_err("the old report must come from the journal's writer");
+        ensure!(is_publish_admission_error(&error), "{error:#}");
+        ensure!(before == fixture.snapshot()?);
+        fs::write(&report_path, original)?;
+    } else {
+        let mut unrelated: serde_json::Value = serde_json::from_slice(&bytes)?;
+        unrelated["started_at"] = "2000-01-01T00:00:00Z".into();
+        fs::write(&active, serde_json::to_vec(&unrelated)?)?;
+        let before = fixture.snapshot()?;
+        let error = invoke(&fixture, Entry::Resume, &fixture.opts, &mut supplied)
+            .expect_err("a later open execution cannot bless an unrelated receipt");
+        ensure!(is_publish_admission_error(&error), "{error:#}");
+        ensure!(before == fixture.snapshot()?);
+        fs::write(&active, &bytes)?;
+    }
+    invoke(&fixture, Entry::Resume, &fixture.opts, &mut supplied)?;
+    ensure!(fixture.retained()?.plan_id == "replacement");
+    ensure!(fs::read(archive)? == bytes);
+    ensure!(fixture.registry.hits() == hits && fixture.cargo_calls() == launches);
+    Ok(())
+}
