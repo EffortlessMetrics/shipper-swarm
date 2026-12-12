@@ -144,7 +144,7 @@ be claimed as passing evidence.
 | Job | Predicate | Configured check |
 |---|---|---|
 | `lint` | `push` / `workflow_dispatch` / `schedule` | `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --all-features -- -D warnings`. |
-| `policy` | `push` / `workflow_dispatch` / `schedule` | Seven policy checks in `--mode blocking-allowlist`, advisory doc contracts, and `policy-report`. See [non-Rust rollout](../policy/NON_RUST_ROLLOUT.md). |
+| `policy` | `push` / `workflow_dispatch` / `schedule` | Run `policy-report` before the seven `--mode blocking-allowlist` checks so the uploaded reports retain the enforced results. Doc contracts stay advisory. See [non-Rust rollout](../policy/NON_RUST_ROLLOUT.md). |
 | `test` (nextest) | `push` / `workflow_dispatch` / `schedule` | `cargo nextest run --workspace --all-features --profile ci` with `INSTA_UPDATE=no`, `PROPTEST_CASES=16`, and `PROPTEST_MAX_SHRINK_ITERS=1000`; then `cargo test --workspace --doc`. Execution is on Linux. |
 | `install-smoke` | `push` / `workflow_dispatch` / `schedule` | Install the `shipper` facade from its local path, then run version/help commands. This is separate from the PR lane's `.crate` package verification. |
 | `crypto-proptests-heavy` | `push` / `workflow_dispatch` / `schedule` | `cargo nextest run -p shipper-encrypt --all-features --profile ci` with `PROPTEST_CASES=256`; only this crate receives the heavier job. |
