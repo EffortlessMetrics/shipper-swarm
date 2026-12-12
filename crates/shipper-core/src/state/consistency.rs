@@ -147,8 +147,8 @@ pub(crate) fn verify_controlled_stop_consistency(
     }
     verify_unfinished_consistency(events_path, state, reconciliation_report)?;
     let event_log = EventLog::read_from_file(events_path)?;
-    let Some(last) = controlled_stop_tail(event_log.all_events()) else {
-        bail!("authoritative event tail is not a controlled NotPublished stop");
+    let Some(last) = event_log.all_events().last() else {
+        bail!("controlled stop requires an authoritative terminal marker");
     };
     let EventType::ExecutionStopped {
         reason: shipper_types::ControlledStopReason::NotPublishedRetryBudgetExhausted,
@@ -157,50 +157,6 @@ pub(crate) fn verify_controlled_stop_consistency(
         bail!("authoritative event tail is not a controlled NotPublished stop");
     };
     verify_controlled_stop_packages(state, reconciliation_report, &last.package)
-}
-
-// An assessment can append to the same journal after a stopped execution.
-// Only a started audit can explain subsequent audit events (including a
-// registry policy). A failed assessment need not have written its closing
-// event. Any execution, cleanup, containment or unrecognized event after the
-// marker disqualifies it, even if followed by another assessment.
-fn controlled_stop_tail(
-    events: &[shipper_types::PublishEvent],
-) -> Option<&shipper_types::PublishEvent> {
-    enum Audit {
-        Preflight,
-        Rehearsal,
-    }
-    let index = events
-        .iter()
-        .rposition(|event| matches!(event.event_type, EventType::ExecutionStopped { .. }))?;
-    let (marker, suffix) = events.get(index..)?.split_first()?;
-    let mut audit = None;
-    for event in suffix {
-        match (&event.event_type, &audit) {
-            (EventType::PreflightStarted, _) => audit = Some(Audit::Preflight),
-            (EventType::RehearsalStarted { .. }, _) => audit = Some(Audit::Rehearsal),
-            (EventType::RegistryPolicyApplied { .. }, Some(_)) => {}
-            (
-                EventType::PreflightWorkspaceVerify { .. }
-                | EventType::PreflightNewCrateDetected { .. }
-                | EventType::PreflightOwnershipCheck { .. },
-                Some(Audit::Preflight),
-            ) => {}
-            (
-                EventType::RehearsalPackagePublished { .. }
-                | EventType::RehearsalPackageFailed { .. }
-                | EventType::RehearsalSmokeCheckStarted { .. }
-                | EventType::RehearsalSmokeCheckSucceeded { .. }
-                | EventType::RehearsalSmokeCheckFailed { .. },
-                Some(Audit::Rehearsal),
-            ) => {}
-            (EventType::PreflightComplete { .. }, Some(Audit::Preflight))
-            | (EventType::RehearsalComplete { .. }, Some(Audit::Rehearsal)) => audit = None,
-            _ => return None,
-        }
-    }
-    Some(marker)
 }
 
 /// An admitted run may stop at a precheck before spending any additional
@@ -1382,84 +1338,6 @@ mod tests {
             "an earlier reconciliation mismatch must not be hidden by a matching final outcome"
         );
         Ok(())
-    }
-
-    #[test]
-    fn only_scoped_audit_events_can_follow_a_controlled_stop() {
-        let event = |event_type| PublishEvent {
-            event_type,
-            package: "demo@0.1.0".into(),
-            timestamp: Utc::now(),
-        };
-        let marker = event(EventType::ExecutionStopped {
-            reason: shipper_types::ControlledStopReason::NotPublishedRetryBudgetExhausted,
-        });
-        let rehearsal = event(EventType::RehearsalStarted {
-            registry: "test".into(),
-            plan_id: "plan-a".into(),
-            package_count: 1,
-        });
-        let smoke = event(EventType::RehearsalSmokeCheckSucceeded {
-            name: "demo".into(),
-            version: "0.1.0".into(),
-            duration_ms: 10,
-        });
-        let preflight = event(EventType::PreflightStarted);
-        let policy = event(EventType::RegistryPolicyApplied {
-            evidence: shipper_types::RegistryPolicyEvidence {
-                posture: shipper_types::RegistryPolicyPosture::PrivateOptIn,
-                allow_private: true,
-                allow_loopback: false,
-                credential_authority: "https://registry.example".into(),
-                index_authority: "https://index.registry.example".into(),
-            },
-        });
-        let tail = [
-            marker.clone(),
-            rehearsal.clone(),
-            policy.clone(),
-            smoke.clone(),
-            event(EventType::RehearsalComplete {
-                passed: true,
-                registry: "test".into(),
-                plan_id: "plan-a".into(),
-                summary: "ok".into(),
-            }),
-            preflight.clone(),
-        ];
-        assert!(controlled_stop_tail(&tail).is_some());
-        assert!(controlled_stop_tail(&tail[1..]).is_none());
-        assert!(controlled_stop_tail(&[marker.clone(), policy]).is_none());
-        assert!(controlled_stop_tail(&[marker.clone(), smoke.clone()]).is_none());
-        assert!(controlled_stop_tail(&[marker.clone(), preflight.clone(), smoke]).is_none());
-        for disqualifying in [
-            EventType::ExecutionStarted,
-            EventType::PackageStarted {
-                name: "demo".into(),
-                version: "0.1.0".into(),
-            },
-            EventType::PackageUploaded,
-            EventType::PackageCleanupIncomplete {
-                message: "cleanup unknown".into(),
-            },
-            EventType::PackageYanked {
-                crate_name: "demo".into(),
-                version: "0.1.0".into(),
-                reason: "withdrawn".into(),
-                exit_code: 0,
-            },
-            EventType::ExecutionFinished {
-                result: ExecutionResult::Success,
-            },
-        ] {
-            let invalid = [
-                marker.clone(),
-                rehearsal.clone(),
-                event(disqualifying),
-                preflight.clone(),
-            ];
-            assert!(controlled_stop_tail(&invalid).is_none(), "{invalid:?}");
-        }
     }
 
     #[test]

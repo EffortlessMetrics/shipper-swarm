@@ -404,7 +404,14 @@ pub(in crate::engine) fn reserve_rehearsal(
             opts.force,
         )
         .context("failed to reserve rehearsal ownership")?;
-        validate_cleanup_safety(state_dir)?;
+        let (_, log) = load_cleanup_checked_evidence(state_dir)?;
+        // A rehearsal would claim and then remove the predecessor's lock
+        // record and extend the authoritative journal. Preserve an open
+        // execution even when the local OS guard is available.
+        ensure!(
+            !run_observation::has_open_execution(&log),
+            "cannot rehearse over a stopped or unfinished publication; inspect the retained run or use a separate state directory"
+        );
         Ok(reservation)
     })()
     .context(PublishAdmissionError)

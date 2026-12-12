@@ -1,5 +1,5 @@
 kind: fixed
-body: Keep controlled stops recoverable after ordinary preflight or an alternate-registry rehearsal. Reserve the shared journal during preflight and use --preflight-only for independent assessments.
+body: Isolate ordinary preflight diagnostics when a publication has retained evidence. Preserve the original stop marker and refuse rehearsal over a stopped or unfinished run.
 time: 2026-12-12T18:21:56Z
 custom:
   Audience: Mixed
