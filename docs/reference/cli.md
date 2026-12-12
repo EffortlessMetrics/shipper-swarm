@@ -290,11 +290,19 @@ The singular `--registry` flag changes the name without looking up endpoints
 in the multi-registry list. All three modes run Cargo metadata during discovery.
 Durable status reports one of `no_evidence`, `terminal`, `interrupted`,
 `ambiguous`, `identity_mismatch`, `live`, `unknown`, or
-`evidence_disagreement`. All but a coherent `interrupted` result are commandless
-and fail closed. A `NotLive` process
-observation is necessary but is not by itself permission to resume. Corrupt or
-unreadable evidence is a command error (exit `1`, empty stdout, diagnostic on
-stderr) before a durable envelope can be classified.
+`evidence_disagreement`. Check `outcome.safe_to_resume.value` and
+`outcome.next_action.kind` together. A `terminal` result describes a finalized
+invocation. A partial failure can still have pending work. An unfinished run
+needs evidence that its publisher has stopped before status can recommend
+resume. Corrupt or unreadable evidence is a command error (exit `1`, empty
+stdout, diagnostic on stderr) before a durable envelope can be classified.
+
+Durable status checks the full reconciliation history against the event log.
+The last appended outcome for each `name@version` determines whether that
+version still has an unresolved `still_unknown` result. A later `published`
+or `not_published` for the same version resolves that uncertainty. Preserve
+the earlier records. An unresolved outcome for another crate or version
+still requires reconciliation.
 
 ### Parallel
 

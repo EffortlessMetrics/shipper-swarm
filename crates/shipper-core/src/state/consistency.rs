@@ -283,7 +283,7 @@ pub(crate) fn verify_reconciliation_record_identities(report: &ReconciliationRep
     Ok(())
 }
 
-fn has_latest_still_unknown(report: &ReconciliationReport) -> bool {
+pub(crate) fn has_latest_still_unknown(report: &ReconciliationReport) -> bool {
     let mut seen = BTreeSet::new();
     report.records.iter().rev().any(|record| {
         seen.insert(&record.package)
@@ -1049,6 +1049,10 @@ fn verify_reconciliation_evidence(
         ));
         return;
     };
+
+    if let Err(error) = verify_reconciliation_record_identities(report) {
+        findings.push(error.to_string());
+    }
 
     if report.plan_id != expected_plan_id {
         findings.push(format!(

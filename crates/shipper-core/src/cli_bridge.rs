@@ -90,6 +90,12 @@ pub enum RunObservation {
     },
 }
 
+/// Check for unresolved ambiguity in an already verified history. Only the
+/// last reconciliation per package version describes its current outcome.
+pub fn has_latest_still_unknown(report: &ReconciliationReport) -> bool {
+    crate::state::consistency::has_latest_still_unknown(report)
+}
+
 /// Detect retryable NotPublished posture without treating it as authorization.
 pub fn has_not_published_retryable_posture(
     state: &ExecutionState,

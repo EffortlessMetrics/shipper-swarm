@@ -726,6 +726,82 @@ fn resume_scope_omitted_prefix_messages_are_not_printed() -> Result<()> {
 
 #[test]
 #[serial_test::serial]
+fn durable_status_recognizes_recovery_after_an_unknown_upload() -> Result<()> {
+    for (parallel, probe, expected, exit, result, action) in [
+        (false, 200, "published", 0, "success", "none_complete"),
+        (true, 404, "not_published", 2, "partial_failure", "resume"),
+    ] {
+        // Initial absence, then an ambiguous upload whose outcome is unknown
+        // until resume. The original attempt exhausts the one-attempt budget.
+        let registry = spawn_bounded_registry(vec![404, 503, probe], 3);
+        let fixture = ScopeFixture::new(&registry.base_url, false)?;
+        let command = || {
+            let mut cmd = fixture.command(parallel, true);
+            cmd.args(["--package", "alpha", "--max-attempts", "1"])
+                .env("SHIPPER_FAKE_PUBLISH_STDERR", "ambiguous transport close");
+            cmd
+        };
+        let status = || -> Result<serde_json::Value> {
+            let output = command().args(["status", "--durable"]).output()?;
+            ensure!(output.status.success(), "{output:?}");
+            Ok(serde_json::from_slice(&output.stdout)?)
+        };
+        let first = command().arg("publish").output()?;
+        ensure!(first.status.code() == Some(1), "{first:?}");
+        let unknown = status()?;
+        ensure!(unknown["outcome"]["status"] == "ambiguous", "{unknown}");
+        ensure!(unknown["outcome"]["next_action"]["kind"] == "reconcile");
+        ensure!(unknown["outcome"]["safe_to_resume"]["value"] == false);
+
+        let resumed = command().arg("resume").output()?;
+        ensure!(resumed.status.code() == Some(exit), "{resumed:?}");
+        registry.finish(Duration::from_secs(2))?;
+        ensure!(read_publish_log(&fixture.cargo_log).len() == 1);
+        ensure!(fixture.read("receipt.json")?["execution_result"] == result);
+        let history = fixture.read("reconciliation.json")?;
+        let records = history["records"]
+            .as_array()
+            .context("reconciliation records")?;
+        ensure!(records.len() == 2);
+        ensure!(records.iter().all(|r| r["package"] == "alpha@0.1.0"));
+        ensure!(records[0]["outcome"]["outcome"] == "still_unknown");
+        ensure!(records[1]["outcome"]["outcome"] == expected);
+
+        let resolved = status()?;
+        ensure!(resolved["schema_version"] == "shipper.status.durable.v1");
+        ensure!(resolved["outcome"]["publication_performed"] == false);
+        ensure!(resolved["outcome"]["status"] == "terminal", "{resolved}");
+        ensure!(resolved["outcome"]["execution_result"] == result);
+        ensure!(resolved["outcome"]["next_action"]["kind"] == action);
+        ensure!(resolved["outcome"]["safe_to_resume"]["value"] == (action == "resume"));
+        ensure!(fixture.read("reconciliation.json")? == history);
+
+        // A conclusive tail cannot excuse lost or inconsistent history.
+        let mut truncated = history.clone();
+        truncated["records"]
+            .as_array_mut()
+            .context("records")?
+            .remove(0);
+        let mut mismatched = history;
+        mismatched["records"][1]["version"] = serde_json::json!("0.2.0");
+        for corrupt in [truncated, mismatched] {
+            fs::write(
+                fixture.state_dir.join("reconciliation.json"),
+                serde_json::to_vec(&corrupt)?,
+            )?;
+            let drift = status()?;
+            ensure!(
+                drift["outcome"]["status"] == "evidence_disagreement",
+                "{drift}"
+            );
+            ensure!(drift["outcome"]["next_action"]["kind"] == "stop_and_investigate");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
 fn resume_scope_durable_oracle_rejects_deleted_receipts_missing_state_and_false_success()
 -> Result<()> {
     let registry = spawn_bounded_registry(vec![200], 1);

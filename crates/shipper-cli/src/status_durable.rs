@@ -8,8 +8,8 @@ use serde::Serialize;
 
 use crate::output::outcome::{ActionKind, OperatorAction};
 use shipper_core::cli_bridge::{
-    RunLiveness, RunObservation, controlled_stop_evidence_consistent, observe_run,
-    unfinished_evidence_consistent,
+    RunLiveness, RunObservation, controlled_stop_evidence_consistent, has_latest_still_unknown,
+    observe_run, unfinished_evidence_consistent,
 };
 use shipper_core::state::consistency::{verify_finalization_consistency, verify_plan_completion};
 use shipper_core::state::events::{EVENTS_FILE, EventLog, events_path};
@@ -18,8 +18,8 @@ use shipper_core::state::execution_state::{
     load_state, load_state_encrypted, reconciliation_path,
 };
 use shipper_core::types::{
-    ErrorClass, ExecutionResult, ExecutionState, PackageState, Receipt, ReconciliationOutcome,
-    ReconciliationReport, Registry, ReleasePlan,
+    ErrorClass, ExecutionResult, ExecutionState, PackageState, Receipt, ReconciliationReport,
+    Registry, ReleasePlan,
 };
 
 const SCHEMA_VERSION: &str = "shipper.status.durable.v1";
@@ -569,13 +569,12 @@ fn contains_ambiguity(packet: &EvidencePacket) -> bool {
             )
         })
     });
-    let reconciliation_unknown = packet.reconciliation.as_ref().is_some_and(|report| {
-        report
-            .records
-            .iter()
-            .any(|record| matches!(record.outcome, ReconciliationOutcome::StillUnknown { .. }))
-    });
-    state_ambiguous || receipt_ambiguous || reconciliation_unknown
+    state_ambiguous
+        || receipt_ambiguous
+        || packet
+            .reconciliation
+            .as_ref()
+            .is_some_and(has_latest_still_unknown)
 }
 
 fn identities_disagree(plan: &ReleasePlan, packet: &EvidencePacket) -> bool {
@@ -781,8 +780,8 @@ mod tests {
     use shipper_core::cli_bridge::UnknownLivenessReason;
     use shipper_core::types::{
         EnvironmentFingerprint, EventType, PackageEvidence, PackageProgress, PackageReceipt,
-        PlannedPackage, PublishEvent, ReconciliationOperatorAction, ReconciliationRecord,
-        ReconciliationTrigger,
+        PlannedPackage, PublishEvent, ReconciliationOperatorAction, ReconciliationOutcome,
+        ReconciliationRecord, ReconciliationTrigger,
     };
 
     use super::*;
@@ -1266,6 +1265,56 @@ mod tests {
                 false,
             )
             .with_context(|| format!("completed demo evidence must reject {case}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn durable_ambiguity_tracks_the_last_appended_outcome_per_crate_version() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = events_path(directory.path());
+        let mut evidence = packet(
+            RunObservation::Unfinished {
+                plan_id: Some("plan-a".into()),
+                liveness: RunLiveness::NotLive,
+            },
+            Some(PackageState::Pending),
+        );
+        let unknown = ReconciliationOutcome::StillUnknown {
+            attempts: 1,
+            elapsed_ms: 1,
+            reason: "registry unavailable".into(),
+        };
+        let absent = ReconciliationOutcome::NotPublished {
+            attempts: 1,
+            elapsed_ms: 1,
+        };
+        for (key, outcome, unresolved) in [
+            ("demo@0.1.0", unknown.clone(), true),
+            ("demo@0.2.0", absent.clone(), true),
+            ("other@0.1.0", absent.clone(), true),
+            ("demo@0.1.0", absent, false),
+            ("demo@0.1.0", unknown, true),
+        ] {
+            let mut batch = EventLog::new();
+            batch.record(PublishEvent {
+                timestamp: Utc::now(),
+                package: key.into(),
+                event_type: EventType::PublishReconciled { outcome },
+            });
+            batch.write_to_file(&path)?;
+            evidence.reconciliation =
+                shipper_core::state::reconciliation::write_report_from_events(
+                    directory.path(),
+                    "plan-a",
+                    &registry(),
+                    &path,
+                )?;
+            ensure!(
+                contains_ambiguity(&evidence) == unresolved,
+                "{key}: expected unresolved={unresolved}"
+            );
         }
         Ok(())
     }
