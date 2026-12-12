@@ -103,6 +103,7 @@ jobs:
       approval_record_sha: ${{ steps.identity.outputs.approval_record_sha }}
       approved_registry: ${{ steps.identity.outputs.approved_registry }}
       approved_auth_posture: ${{ steps.identity.outputs.approved_auth_posture }}
+      approved_binary_set: ${{ steps.binary-approval.outputs.approved_binary_set }}
     env:
       APPROVED_SHA: ${{ vars.SHIPPER_APPROVED_RELEASE_SHA }}
       APPROVED_TREE: ${{ vars.SHIPPER_APPROVED_RELEASE_TREE }}
@@ -210,6 +211,20 @@ jobs:
           printf 'approved_registry=%s\n' "$APPROVED_REGISTRY" >> "$GITHUB_OUTPUT"
           printf 'approved_auth_posture=%s\n' "$APPROVED_AUTH_POSTURE" >> "$GITHUB_OUTPUT"
 
+      - name: Bind reviewed binary dispatch
+        if: github.event_name == 'push'
+        id: binary-approval
+        shell: bash
+        env:
+          APPROVED_BINARY_SET: ${{ vars.SHIPPER_APPROVED_BINARY_SET }}
+        run: |
+          set -euo pipefail
+          [[ "$APPROVED_BINARY_SET" =~ ^[1-9][0-9]*:[1-9][0-9]*:sha256:[0-9a-f]{64}$ ]] || {
+            echo "::error::Missing or malformed protected binary approval"
+            exit 1
+          }
+          printf 'approved_binary_set=%s\n' "$APPROVED_BINARY_SET" >> "$GITHUB_OUTPUT"
+
       - name: Retain sanitized identity evidence
         uses: actions/upload-artifact@v7
         with:
@@ -218,8 +233,8 @@ jobs:
           retention-days: 90
 
   # ---------------------------------------------------------------------------
-  # Build per-platform release binaries. These are published as GitHub Release
-  # assets AFTER crates.io publish succeeds. (On tag pushes only.)
+  # Build on the reviewed dispatch and again on the tag. Only the reviewed
+  # dispatch supplies GitHub Release assets. Tag builds are a separate gate.
   # ---------------------------------------------------------------------------
   build-binaries:
     name: Build ${{ matrix.target }}
@@ -254,6 +269,15 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.release-identity-gate.outputs.approved_sha }}
+          persist-credentials: false
+
+      - *source_python
+      - name: Verify native builder checkout
+        shell: bash
+        env:
+          APPROVED_SHA: ${{ needs.release-identity-gate.outputs.approved_sha }}
+          APPROVED_TREE: ${{ needs.release-identity-gate.outputs.approved_tree }}
+        run: *check_release_source
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -269,23 +293,16 @@ jobs:
           echo "target=${{ matrix.target }}"
           rustc -vV
 
-      - name: Install Python for packaged executable proof
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12'
-
-      - name: Cache Cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ matrix.target }}-release-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ matrix.target }}-release-
-
+      # Use the same clean build as the development qualification. Never
+      # restore compiled outputs from another run or commit into this job.
       - name: Build release binary
-        run: cargo build --locked --release --target ${{ matrix.target }} -p shipper
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target "$TARGET"
+          cargo build --locked --release --target "$TARGET" -p shipper --offline
 
       - name: Package binary (Unix)
         if: matrix.archive != 'zip'
@@ -368,6 +385,17 @@ jobs:
       (github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'binaries'))
     needs: [release-identity-gate, build-binaries]
+    outputs:
+      reviewed_artifact_id: ${{ steps.stage.outputs.artifact-id }}
+    env: &binary_approval
+      APPROVED_SHA: ${{ needs.release-identity-gate.outputs.approved_sha }}
+      APPROVED_TREE: ${{ needs.release-identity-gate.outputs.approved_tree }}
+      APPROVED_VERSION: ${{ needs.release-identity-gate.outputs.approved_version }}
+      APPROVAL_RECORD_REF: ${{ needs.release-identity-gate.outputs.approval_record_ref }}
+      APPROVAL_RECORD_SHA: ${{ needs.release-identity-gate.outputs.approval_record_sha }}
+      APPROVED_REGISTRY: ${{ needs.release-identity-gate.outputs.approved_registry }}
+      APPROVED_AUTH_POSTURE: ${{ needs.release-identity-gate.outputs.approved_auth_posture }}
+      APPROVED_BINARY_SET: ${{ needs.release-identity-gate.outputs.approved_binary_set }}
     permissions:
       contents: read
       actions: read
@@ -378,17 +406,19 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.release-identity-gate.outputs.approved_sha }}
+          persist-credentials: false
 
-      - name: Install Python for packaged executable proof
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12'
+      - *source_python
+      - name: Verify binary worker checkout
+        shell: bash
+        run: *check_release_source
 
       - name: Download binary artifacts
         uses: actions/download-artifact@v8
         with:
           path: artifacts
           pattern: shipper-*
+          digest-mismatch: error
 
       - name: Verify binary identity and checksums
         shell: bash
@@ -435,12 +465,34 @@ jobs:
             --approved-version "$APPROVED_VERSION" \
             --output target/policy/release-binary-smoke.json
 
+      - name: Record observed binary dispatch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DISPATCH_MODE: ${{ inputs.mode }}
+        run: python -IB scripts/release/reviewed_binaries.py record
+
       - name: Retain packaged executable verification
         uses: actions/upload-artifact@v7
         with:
           name: release-binary-smoke
           path: target/policy/release-binary-smoke.json
           retention-days: 90
+
+      - name: Select reviewed release archives
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -IB scripts/release/reviewed_binaries.py select
+
+      - name: Stage reviewed release archives
+        if: github.event_name == 'push'
+        id: stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: reviewed-release-binaries
+          path: target/reviewed-binaries/
+          if-no-files-found: error
+          retention-days: 7
 
   # ---------------------------------------------------------------------------
   # MSRV sanity check gates the publish train. The published crates declare
@@ -656,6 +708,7 @@ jobs:
       needs.release-identity-gate.result == 'success' &&
       needs.build-binaries.result == 'success' &&
       needs.verify-binaries.result == 'success' &&
+      needs.verify-binaries.outputs.reviewed_artifact_id != '' &&
       needs.release-proof-gate.result == 'success' &&
       needs.msrv-gate.result == 'success' &&
       needs.policy-gate.result == 'success'
@@ -1072,11 +1125,13 @@ jobs:
       needs.release-identity-gate.result == 'success' &&
       needs.build-binaries.result == 'success' &&
       needs.verify-binaries.result == 'success' &&
+      needs.verify-binaries.outputs.reviewed_artifact_id != '' &&
       needs.publish-crates-io.result == 'success'
     runs-on:
       group: em-ci-small
       labels: [self-hosted, linux, x64, em-ci, cx53, rust-large, trusted-pr]
     needs: [release-identity-gate, build-binaries, verify-binaries, publish-crates-io]
+    env: *binary_approval
     permissions:
       contents: write
     steps:
@@ -1092,17 +1147,19 @@ jobs:
       - name: Verify reviewed release notes
         run: test -f "RELEASE_NOTES_v${{ needs.release-identity-gate.outputs.approved_version }}.md"
 
-      - name: Download binary artifacts
+      - name: Download reviewed release archives
         uses: actions/download-artifact@v8
         with:
-          path: artifacts
-          pattern: shipper-*
+          artifact-ids: ${{ needs.verify-binaries.outputs.reviewed_artifact_id }}
+          path: target/reviewed-binaries/
+          digest-mismatch: error
 
       - name: Download final shipper state
         uses: actions/download-artifact@v8
         with:
           name: shipper-state-final
           path: artifacts/shipper-state-final
+          digest-mismatch: error
 
       - name: Bundle final shipper state
         run: |
@@ -1110,19 +1167,16 @@ jobs:
           tar czvf shipper-release-state.tar.gz shipper-state-final
           rm -rf shipper-state-final
 
-      - name: List release assets
-        run: ls -la artifacts/ artifacts/*/ 2>/dev/null || true
+      - name: Recheck reviewed assets before attachment
+        run: python -IB scripts/release/reviewed_binaries.py verify
 
       - name: Create release
         uses: softprops/action-gh-release@v3
         with:
           files: |
-            artifacts/**/shipper-*.tar.gz
-            artifacts/**/shipper-*.zip
-            artifacts/**/shipper-*.sha256
-            artifacts/**/shipper-*.metadata.json
-            artifacts/**/shipper-*.smoke.json
+            target/reviewed-binaries/shipper-*
             artifacts/shipper-release-state.tar.gz
+          fail_on_unmatched_files: true
           body_path: RELEASE_NOTES_v${{ needs.release-identity-gate.outputs.approved_version }}.md
           generate_release_notes: false
           draft: false

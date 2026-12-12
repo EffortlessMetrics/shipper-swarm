@@ -324,20 +324,23 @@ A maintainer should apply the label when:
 
 ## Release Proof
 
-`release.yml` proves end-to-end publication safety. Triggers on `v*.*.*` tag push or `workflow_dispatch`.
+Only the release authority (`EffortlessMetrics/shipper`) runs the release
+jobs. A manual rehearsal, a binary dispatch and an approved recovery serve
+different purposes. See the [release runbook](../release-runbook.md).
 
 | Job (release.yml) | What it proves |
 |---|---|
-| `build-binaries` | Linux/Windows/macOS release binaries produced (one matrix leg per target). |
-| `msrv-gate` | `cargo check --workspace` on declared MSRV. |
-| `policy-gate` | `cargo xtask no-panic check --mode blocking` + `cargo xtask check-lint-policy`. Blocks publish if either ledger has drifted since the SHA the baseline was generated at. (#187) |
-| `publish-crates-io` | Dogfoods Shipper itself: `shipper plan` → `shipper preflight` → `shipper publish`. Trusted Publishing via OIDC; falls back to `CARGO_REGISTRY_TOKEN`. Idempotent — resumes from `.shipper/state.json` on rerun. |
-| `create-release` | Attaches platform binaries and `.shipper/` state to the GitHub Release. Runs only after `publish-crates-io` succeeds. |
-| `release-rehearse` | `workflow_dispatch mode=rehearse`: plan + preflight dry-run only. Useful before cutting a tag. |
-| `release-resume` | `workflow_dispatch mode=resume`: re-enters the publish train from a prior run's `shipper-state-final` artifact. Plan-ID match required. |
+| `release-identity-gate` | Binds protected approval, workflow, event and actual checkout. A tag push also requires the reviewed binary dispatch and manifest digest. |
+| `build-binaries` | Builds locked archives and exercises their packaged executables on Linux, Windows and both macOS architectures. |
+| `verify-binaries` | Checks all native receipts. On a tag it also retrieves the separately approved dispatch and stages its exact archives and sidecars by immutable artifact ID. |
+| `release-proof-gate` | Reversible source, package and policy checks on binary dispatch and tag push. |
+| `msrv-gate`, `policy-gate` | Check the declared MSRV and enforce no-panic and lint policy. |
+| `publish-crates-io` | Starts the fresh tag train only after all gates pass. Checks the approved plan, authentication posture and preflight evidence before publishing. Job reruns are refused. |
+| `create-release` | Rechecks the approved files and attaches them and final state after successful tag publication. |
+| `release-rehearse` | Runs plan and preflight with a dry run. |
+| `release-resume` | A fresh recovery dispatch needs the immediate predecessor, protected artifact approval and remaining cumulative attempt budget. Verify and finalize the release separately. |
 
-The live recover rehearsal remains a manual release-candidate procedure because
-it intentionally publishes throwaway crates.io versions and then yanks them.
+The development recovery workflows use fake Cargo and loopback registries.
 The full-CI proof is the synthetic side: `ci.yml` runs
 `cargo test -p shipper-cli --test e2e_rehearse -- --nocapture`, which exercises
 a real `shipper publish` interruption/resume sequence against fake Cargo and a

@@ -447,6 +447,41 @@ Rehearsal and binary-only modes cannot publish crates or create a GitHub
 Release. Do not tag if artifacts will expire before publication or if a target
 used the wrong operating-system runner.
 
+### Approve the retained archives
+
+From a clean checkout of the approved release-authority commit, use GitHub
+CLI with Actions read access. Set `BINARY_RUN_ID` and `BINARY_ATTEMPT` from
+the completed public `mode=binaries` run. Use a new private directory outside
+the checkout for `EVIDENCE_DIR`. Read the seven identity fields from the
+independent release record. Do not derive approval from the run under review.
+
+```bash
+set -eu
+export APPROVED_SHA="$RELEASE_SHA" APPROVED_TREE="$RELEASE_TREE"
+export APPROVED_VERSION="$VERSION" APPROVED_REGISTRY=crates-io
+export APPROVAL_RECORD_REF APPROVAL_RECORD_SHA APPROVED_AUTH_POSTURE
+manifest="${EVIDENCE_DIR:?}/reviewed-binaries.json"
+test ! -e "$manifest"
+python -IB scripts/release/reviewed_binaries.py inspect \
+  --run-id "$BINARY_RUN_ID" --attempt "$BINARY_ATTEMPT" > "$manifest"
+```
+
+A successful inspection prints the proposed `RUN_ID:ATTEMPT:sha256:HEX` on
+stderr. Keep the exact JSON bytes. Verify the hash independently, review the
+six Actions ZIPs, upload jobs, expiry times, native receipts and all 16 file
+hashes. Record the decision alongside the other pre-tag evidence. Only after
+review may a release owner bind that value to `SHIPPER_APPROVED_BINARY_SET`
+in the protected release environment. Leave the original identity fields
+unchanged. Stop on a rerun, missing evidence, expired archives, changed source
+or changed approval. A replacement requires a fresh dispatch and review.
+
+The tag workflow repeats native builds as a separate check. Before publication
+it retrieves the approved dispatch, recomputes the manifest and stages only
+the reviewed bytes in `reviewed-release-binaries`. The release job downloads
+that exact artifact ID and checks the manifest and all files again. Even a
+rebuild from the same commit can change archive timestamps. Never substitute a
+rebuild when completing a release after recovery.
+
 ### Authentication posture
 
 Review the release auth evidence. It must identify observed OIDC context, token minting, fallback configuration/use, and selected auth source without retaining token values. Trusted Publishing may remain advisory when the fallback-token path is the proved release posture; the checklist must state which path is actually authorized.
@@ -612,6 +647,24 @@ Verify:
 - final `.shipper` plan, preflight, events, state, receipt, auth evidence, and policy reports are retained;
 - no credential value appears in logs or committed evidence;
 - the readiness record includes the final tag, workflow runs, artifacts, and carry-over.
+
+While the reviewed evidence is still valid, compare the public assets to the
+retained manifest from the approval step. Use a fresh approved checkout with
+the same seven exported values, the independent approval digest and an empty
+staging path. Review the full release listing separately for unexpected assets
+and verify the final state bundle.
+
+```bash
+set -eu
+export APPROVED_BINARY_SET="${SHIPPER_APPROVED_BINARY_SET:?}"
+stage=target/reviewed-binaries
+test ! -e "$stage"
+mkdir -p "$stage"
+cp "${EVIDENCE_DIR:?}/reviewed-binaries.json" "$stage/"
+gh release download "v$VERSION" --repo EffortlessMetrics/shipper --dir "$stage" \
+  --pattern 'shipper-x86_64-*' --pattern 'shipper-aarch64-*'
+python -IB scripts/release/reviewed_binaries.py verify
+```
 
 ## 11. Backfill release authority into swarm
 

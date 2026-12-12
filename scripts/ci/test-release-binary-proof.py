@@ -135,6 +135,7 @@ class BinaryProof(unittest.TestCase):
         helper = cls.repo / "scripts/release/verify_binary.py"
         helper.parent.mkdir(parents=True)
         shutil.copyfile(ROOT / "scripts/release/verify_binary.py", helper)
+        shutil.copyfile(ROOT / "scripts/release/reviewed_binaries.py", helper.with_name("reviewed_binaries.py"))
         shutil.copyfile(ROOT / "rust-toolchain.toml", cls.repo / "rust-toolchain.toml")
         checked(["git", "add", "Cargo.lock", "rust-toolchain.toml", "scripts"], cwd=cls.repo, env=cls.env)
         checked(["git", "commit", "--quiet", "-m", "bounded source fixture"], cwd=cls.repo, env=cls.env)
@@ -505,10 +506,216 @@ python() {
         self.assertIn(f'RUSTUP_TOOLCHAIN: "{TOOLCHAIN}"', build)
         self.assertIn("toolchain: ${{ env.RUSTUP_TOOLCHAIN }}", build)
         self.assertLess(build.index("name: Install Rust"), build.index("name: Record runner and target"))
-        self.assertIn("cargo build --locked --release --target", build)
+        self.assertIn("persist-credentials: false", build)
+        self.assertLess(build.index("*source_python"), build.index("run: *check_release_source"))
+        self.assertLess(build.index("run: *check_release_source"), build.index("name: Install Rust"))
+        self.assertNotIn("actions/cache", build)
+        self.assertIn('cargo fetch --locked --target "$TARGET"', build)
+        self.assertIn('cargo build --locked --release --target "$TARGET" -p shipper --offline', build)
         self.assertLess(build.index("name: Smoke packaged release executable"), build.index("name: Upload artifact"))
         self.assertNotIn("continue-on-error", build)
-        self.assertIn("artifacts/**/shipper-*.smoke.json", text)
+        self.assertIn("target/reviewed-binaries/shipper-*", text)
+
+    def test_release_pins_approval_and_staged_artifact(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        gate = text.split("  release-identity-gate:\n", 1)[1].split("  build-binaries:", 1)[0]
+        verify = text.split("  verify-binaries:\n", 1)[1].split("  msrv-gate:", 1)[0]
+        publish = text.split("  publish-crates-io:\n", 1)[1].split("  create-release:", 1)[0]
+        release = text.split("  create-release:\n", 1)[1].split("  release-rehearse:", 1)[0]
+        self.assertIn("APPROVED_BINARY_SET: ${{ vars.SHIPPER_APPROVED_BINARY_SET }}", gate)
+        self.assertIn("approved_binary_set: ${{ steps.binary-approval.outputs.approved_binary_set }}", gate)
+        self.assertIn("APPROVED_BINARY_SET: ${{ needs.release-identity-gate.outputs.approved_binary_set }}", verify)
+        self.assertIn("env: *binary_approval", release)
+        self.assertIn("reviewed_artifact_id: ${{ steps.stage.outputs.artifact-id }}", verify)
+        for job in (publish, release):
+            self.assertIn("needs.verify-binaries.outputs.reviewed_artifact_id != ''", job.split("    runs-on:")[0])
+        self.assertIn("artifact-ids: ${{ needs.verify-binaries.outputs.reviewed_artifact_id }}", release)
+        self.assertNotIn("pattern:", release)
+        self.assertNotIn("artifacts/**", release)
+        self.assertIn("target/reviewed-binaries/shipper-*", release)
+        self.assertIn("fail_on_unmatched_files: true", release)
+        self.assertNotIn("continue-on-error:", verify + release)
+        for block, order in (
+            (verify, ["verify_binary.py aggregate", "reviewed_binaries.py record", "name: release-binary-smoke",
+                      "reviewed_binaries.py select", "name: reviewed-release-binaries"]),
+            (release, ["Download reviewed release archives", "reviewed_binaries.py verify", "softprops/action-gh-release"])
+        ):
+            positions = [block.index(token) for token in order]
+            self.assertEqual(positions, sorted(positions))
+
+        valid = "89:1:sha256:" + "a" * 64
+        for value in (valid, "", "89:0:sha256:" + "a" * 64, "0" + valid, valid + "\ninjected=x", valid[:-1]):
+            self.output.unlink(missing_ok=True)
+            result = subprocess.run(["bash", "-c", workflow_step("Bind reviewed binary dispatch")],
+                                    env={**self.env, "APPROVED_BINARY_SET": value, "GITHUB_OUTPUT": str(self.output)},
+                                    text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode == 0, value == valid)
+            if value == valid:
+                self.assertEqual(self.output.read_text(), "approved_binary_set=" + valid + "\n")
+            else:
+                self.assertFalse(self.output.exists())
+
+    def test_reviewed_binary_handoff(self):
+        # Actual producer, selection CLI and final consumer. Only the GitHub
+        # transport, archive headers and native receipts are fixtures.
+        folder = Path(self.storage.name) / "responses"
+        folder.mkdir()
+        gh = folder / "gh"
+        gh.write_text("#!" + sys.executable + "\n" + """
+import os, sys
+from pathlib import Path
+assert sys.argv[1:4] == ["api", "--method", "GET"]
+prefix = "repos/EffortlessMetrics/shipper/actions/"
+assert sys.argv[4].startswith(prefix)
+path = sys.argv[4][len(prefix):].replace("/", "_")
+sys.stdout.buffer.write((Path(os.environ["RESPONSE_DIR"]) / path).read_bytes())
+""")
+        gh.chmod(0o755)
+        repo = "EffortlessMetrics/shipper"
+        workflow = ".github/workflows/release.yml"
+        env = {**self.env, "PATH": str(folder) + os.pathsep + os.environ["PATH"], "RESPONSE_DIR": str(folder),
+               "APPROVAL_RECORD_REF": "review", "APPROVAL_RECORD_SHA": "fixture", "APPROVED_REGISTRY": "crates-io",
+               "GITHUB_REPOSITORY": repo, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_SHA": self.sha,
+               "GITHUB_WORKFLOW_REF": f"{repo}/{workflow}@refs/heads/review", "GITHUB_WORKFLOW_SHA": self.sha,
+               "GITHUB_RUN_ID": "89", "GITHUB_RUN_ATTEMPT": "1", "DISPATCH_MODE": "binaries"}
+        env["APPROVED_AUTH_POSTURE"] = "trusted_publishing"
+        stage = self.repo / "target/reviewed-binaries"
+
+        def command(*args, success=True, **changes):
+            result = subprocess.run([sys.executable, "-IB", "scripts/release/reviewed_binaries.py", *args],
+                                    cwd=self.repo, env={**env, **changes}, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            if not success and args == ("select",):
+                self.assertFalse(stage.exists())
+            return result.stdout
+
+        def respond(path, data):
+            (folder / path.replace("/", "_")).write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+
+        run = dict(id=89, run_attempt=1, repository={"full_name": repo}, head_repository={"full_name": repo},
+                   path=workflow, event="workflow_dispatch", head_sha=self.sha, head_branch="review",
+                   status="completed", conclusion="success")
+        jobs, artifacts = [], []
+        job_path = "runs/89/attempts/1/jobs?per_page=100"
+        artifact_path = "runs/89/artifacts?per_page=100"
+
+        def bundle(name, job, step, members):
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as z:
+                for filename, raw in members.items():
+                    z.writestr(filename, raw)
+            raw = data.getvalue()
+            artifact_id = len(artifacts) + 101
+            respond(f"artifacts/{artifact_id}/zip", raw)
+            jobs.append(dict(id=artifact_id + 10, name=job, run_id=89, run_attempt=1, head_sha=self.sha,
+                             status="completed", conclusion="success", steps=[
+                                 dict(name=step, number=11, status="completed", conclusion="success",
+                                      started_at="2026-11-01T01:59:59-04:00", completed_at="2026-11-01T01:00:02-05:00")]))
+            artifacts.append(dict(id=artifact_id, name=name, size_in_bytes=len(raw), digest="sha256:" + sha256(raw),
+                                  created_at="2026-11-01T06:00:00Z", expires_at="2099-12-01T06:00:00Z", expired=False,
+                                  workflow_run=dict(id=89, head_sha=self.sha)))
+
+        fixtures = self.aggregate_fixtures()
+        self.assert_pass(self.run_workflow("Verify binary identity and checksums"))
+        summary = self.repo / "target/policy/release-binary-smoke.json"
+        for field, value in (("DISPATCH_MODE", "rehearse"), ("GITHUB_EVENT_NAME", "push"),
+                             ("GITHUB_WORKFLOW_SHA", "b" * 40), ("GITHUB_REPOSITORY", "wrong/repo")):
+            command("record", success=False, **{field: value})
+        command("record")
+        identity = dict(schema_version="shipper.release_identity.v1", approved_sha=self.sha, approved_tree=self.tree,
+                        approved_version=VERSION, tag=None, registry="crates-io", approval_record_ref="review",
+                        approval_record_sha="fixture", auth_posture=env["APPROVED_AUTH_POSTURE"])
+        bundle("release-identity-gate", "Release identity gate", "Retain sanitized identity evidence",
+               {"release-identity.json": json.dumps(identity)})
+        bundle("release-binary-smoke", "Verify release binaries", "Retain packaged executable verification",
+               {summary.name: summary.read_bytes()})
+        runners = {"x86_64-unknown-linux-gnu": "ubuntu-24.04", "x86_64-apple-darwin": "macos-15-intel",
+                   "aarch64-apple-darwin": "macos-15", "x86_64-pc-windows-msvc": "windows-2025"}
+        for target, (archive, _) in fixtures.items():
+            metadata = archive.with_name(archive.name + ".metadata.json")
+            metadata.write_text(json.dumps({**json.loads(metadata.read_text()), "runner": runners[target]}))
+            bundle("shipper-" + target, "Build " + target, "Upload artifact",
+                   {path.name: path.read_bytes() for path in archive.parent.iterdir()})
+
+        respond("runs/89", run)
+        respond(job_path, {"total_count": len(jobs), "jobs": jobs})
+        respond(artifact_path, {"total_count": len(artifacts), "artifacts": artifacts})
+        raw = command("inspect", "--run-id", "89", "--attempt", "1")
+        self.assertEqual(len(json.loads(raw)["assets"]), 16)
+        env["APPROVED_BINARY_SET"] = "89:1:sha256:" + sha256(raw)
+        command("select", success=False, APPROVED_BINARY_SET="89:1:sha256:" + "0" * 64)
+        command("select", success=False, APPROVAL_RECORD_SHA="changed")
+
+        for path, data, attr, values in [
+            ("runs/89", run, "event", ["push"]),
+            ("runs/89", run, "run_attempt", [2]),
+            ("runs/89", run, "conclusion", ["failure"]),
+            ("runs/89", run, "head_branch", ["different"]),
+            ("runs/89", run, "head_repository", [{"full_name": "fork/release"}]),
+            ("runs/89", run, "head_sha", ["b" * 40]),
+            (job_path, jobs[0]["steps"][0], "conclusion", ["skipped", "failure"]),
+            (job_path, jobs[0]["steps"][0], "number", [0]),
+            (job_path, jobs[0], "run_attempt", [2]),
+            (artifact_path, artifacts[0], "expired", [True]),
+            (artifact_path, artifacts[0], "expires_at", ["2000-01-01T00:00:00Z", "2099-01-01T01:00:00"]),
+            (artifact_path, artifacts[0], "created_at", ["2026-11-01T05:59:50Z"]),
+            (artifact_path, artifacts[0], "digest", [None, "sha256:" + "c" * 64]),
+            (artifact_path, artifacts[0], "id", [artifacts[1]["id"]]),
+            (artifact_path, artifacts[0], "name", [artifacts[1]["name"]]),
+        ]:
+            for value in values:
+                with self.subTest(endpoint=path, field=attr, value=value):
+                    before = data[attr]
+                    data[attr] = value
+                    current = {"runs/89": run, job_path: {"total_count": len(jobs), "jobs": jobs},
+                               artifact_path: {"total_count": len(artifacts), "artifacts": artifacts}}[path]
+                    respond(path, current)
+                    command("inspect", "--run-id", "89", "--attempt", "1", success=False)
+                    data[attr] = before
+                    respond(path, current)
+
+        # A provider digest authenticates a ZIP, not its inner file set.
+        item = artifacts[0]
+        endpoint = f"artifacts/{item['id']}/zip"
+        original_zip = (folder / endpoint.replace("/", "_")).read_bytes()
+        for extra_name in ("../release-identity.json", "unexpected.json", "release-identity.json"):
+            broken = io.BytesIO()
+            with zipfile.ZipFile(broken, "w") as z:
+                z.writestr(extra_name, b'{"tag": null, "tag": "unexpected"}')
+            changed = broken.getvalue()
+            respond(endpoint, changed)
+            respond(artifact_path, {"total_count": len(artifacts), "artifacts": [
+                dict(item, size_in_bytes=len(changed), digest="sha256:" + sha256(changed)), *artifacts[1:]]})
+            command("inspect", "--run-id", "89", "--attempt", "1", success=False)
+        respond(artifact_path, {"total_count": len(artifacts), "artifacts": artifacts})
+        respond(endpoint, original_zip[:-1])
+        command("inspect", "--run-id", "89", "--attempt", "1", success=False)
+        respond(endpoint, original_zip)
+
+        # A second valid build from the same commit can have a different
+        # archive hash even when only the gzip timestamp has changed.
+        original, receipt = fixtures["x86_64-unknown-linux-gnu"]
+        expected = original.read_bytes()
+        original.write_bytes(expected[:4] + bytes([expected[4] ^ 1]) + expected[5:])
+        rebuilt = sha256(original.read_bytes())
+        self.write_receipt(original, dict(receipt, archive_sha256=rebuilt))
+        original.with_name(original.name + ".sha256").write_text(f"{rebuilt} *{original.name}\n")
+        self.assert_pass(self.run_workflow("Verify binary identity and checksums"))
+        self.assertIn(rebuilt, summary.read_text())
+        # Selection must still consume the earlier approved bytes.
+        command("select")
+        staged = stage / original.name
+        self.assertEqual(staged.read_bytes(), expected)
+        self.assertEqual((stage / "reviewed-binaries.json").read_bytes(), raw)
+        command("verify")
+        extra = stage / "shipper-surprise.zip"
+        extra.write_bytes(expected)
+        command("verify", success=False)
+        extra.unlink()
+        staged.write_bytes(original.read_bytes())
+        command("verify", success=False)
+        staged.unlink()
+        command("verify", success=False)
 
 
 class SourceIdentityProof(unittest.TestCase):
