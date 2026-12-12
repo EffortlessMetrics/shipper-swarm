@@ -514,6 +514,17 @@ created = "2026-10-28"
 review_after = "2027-01-28"
 
 [[file]]
+path = "scripts/ci/test-operator-guide.py"
+kind = "ci_policy_script"
+surface = "ci"
+classification = "script"
+owner = "release/ci"
+reason = "Execute the canonical operator guide's Bash and jq preflight gate with bounded protocol fixtures and an external publication ledger, proving that unapproved gaps, missing checks and conflicting evidence stop before publication."
+covered_by = ["cargo test -p xtask --test operator_guide", "python -B scripts/ci/test-operator-guide.py"]
+created = "2026-12-12"
+review_after = "2027-03-12"
+
+[[file]]
 path = "scripts/ci/test-release-resume-artifacts.py"
 kind = "ci_policy_script"
 surface = "ci"

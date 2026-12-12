@@ -687,7 +687,8 @@ sys.stdout.buffer.write((Path(os.environ["RESPONSE_DIR"]) / path).read_bytes())
         command("record")
         identity = dict(schema_version="shipper.release_identity.v1", approved_sha=self.sha, approved_tree=self.tree,
                         approved_version=VERSION, tag=None, registry="crates-io", approval_record_ref="review",
-                        approval_record_sha="fixture", auth_posture=env["APPROVED_AUTH_POSTURE"])
+                        approval_record_sha="fixture", auth_posture=env["APPROVED_AUTH_POSTURE"],
+                        preflight_authority_policy="require_proven")
         bundle("release-identity-gate", "Release identity gate", "Retain sanitized identity evidence",
                {"release-identity.json": json.dumps(identity)})
         bundle("release-binary-smoke", "Verify release binaries", "Retain packaged executable verification",
@@ -708,6 +709,8 @@ sys.stdout.buffer.write((Path(os.environ["RESPONSE_DIR"]) / path).read_bytes())
         env["APPROVED_BINARY_SET"] = "89:1:sha256:" + sha256(raw)
         command("select", success=False, APPROVED_BINARY_SET="89:1:sha256:" + "0" * 64)
         command("select", success=False, APPROVAL_RECORD_SHA="changed")
+        command("select", success=False, APPROVED_PREFLIGHT_AUTHORITY="public_owners_unverified")
+        command("select", success=False, APPROVED_PREFLIGHT_AUTHORITY="allow_any_gap")
 
         for path, data, attr, values in [
             ("runs/89", run, "event", ["push"]),

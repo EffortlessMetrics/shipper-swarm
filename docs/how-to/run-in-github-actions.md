@@ -26,6 +26,17 @@ approving the job. Confirm the registry name, API URL and index URL match
 the intended destination for that credential. A registry name alone does
 not pin the API host.
 
+The preflight gate defaults to `require_proven`. Public owners metadata cannot
+prove credential scope, so an otherwise successful existing-crate preflight
+can remain `not_proven`. A release owner may review the exact source, package
+set, registry and auth posture and set the protected environment variable
+`SHIPPER_APPROVED_PREFLIGHT_AUTHORITY=public_owners_unverified`. That narrow
+policy accepts only the named authority gap after actual owners-query and
+workspace dry-run passes. It does not accept new crates, skipped checks or
+arbitrary unknowns. Retain the decision with the approved source; do not obtain
+the policy value from the report or an unreviewed dispatch input. Reapprove
+the policy when those release inputs change.
+
 Commit `/.shipper/` in the root `.gitignore` before dispatch. Check it with
 `git check-ignore -v .shipper/plan.txt`. The workflow creates plan and
 preflight files before Shipper checks the working tree. Untracked files
@@ -91,13 +102,15 @@ jobs:
       - name: Preflight
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          PREFLIGHT_AUTHORITY_POLICY: ${{ vars.SHIPPER_APPROVED_PREFLIGHT_AUTHORITY || 'require_proven' }}
         shell: bash
         run: |
           set -euo pipefail
           shipper preflight --policy safe --strict-ownership --verify-mode workspace \
             --preflight-only --state-dir "$SHIPPER_STATE_DIR" --format json \
             > "$SHIPPER_STATE_DIR/preflight.json"
-          jq -e -s --slurpfile plan "$SHIPPER_STATE_DIR/plan.txt" '
+          jq -e -s --arg policy "${PREFLIGHT_AUTHORITY_POLICY:-require_proven}" \
+            --slurpfile plan "$SHIPPER_STATE_DIR/plan.txt" '
             length == 1 and ($plan | length == 1) and
             ($plan[0] | .schema_version == "shipper.plan.v1" and
              .outcome.status == "planned" and .outcome.publication_performed == false and
@@ -107,15 +120,34 @@ jobs:
                  (.version | type == "string" and length > 0)) and
              ([.packages[].name] | unique | length) == .publishable_count and
              .publishable_count == (.packages | length)) and
-            (.[0] | .schema_version == "shipper.preflight.v1" and
-             .plan_id == $plan[0].plan_id and .finishability == "proven" and
-             .outcome.status == "proven" and .outcome.publication_performed == false and
-             .failed_checks == [] and .gaps == [] and .token_detected == true and
+            (.[0] | .dry_run_output as $workspace_evidence |
+             [.packages[] | .name + "@" + .version] as $refs |
+             .schema_version == "shipper.preflight.v1" and
+             .plan_id == $plan[0].plan_id and
+             .outcome.publication_performed == false and
+             .failed_checks == [] and .token_detected == true and
              (.dry_run_output | startswith("workspace dry-run: exit_code=0;")) and
              (.packages | type == "array" and length > 0) and
              ([.packages[] | [.name, .version]] == [$plan[0].packages[] | [.name, .version]]) and
-             all(.packages[]; .dry_run_passed == true and .ownership_verified == true and
-                 .is_new_crate == false and .already_published == false))
+             all(.packages[]; .dry_run_status == "passed" and .dry_run_passed == true and
+                 .dry_run_output == $workspace_evidence and .owners_query_status == "passed" and
+                 .is_new_crate == false and .already_published == false) and
+             (.proofs | type == "array") and
+             ([.proofs[] | select(.id == "local_dry_run") | {status, packages}] ==
+              [{status: "passed", packages: $refs}]) and
+             all(.proofs[]; .id != "local_dry_run_partial") and
+             (if $policy == "require_proven" then
+                .finishability == "proven" and .outcome.status == "proven" and .gaps == [] and
+                all(.packages[]; .ownership_verified == true)
+              elif $policy == "public_owners_unverified" then
+                .finishability == "not_proven" and .outcome.status == "not_proven" and
+                ([.proofs[] | select(.id == "owners_query") | {status, packages}] ==
+                 [{status: "completed", packages: $refs}]) and
+                all(.packages[]; .ownership_verified == false) and
+                (.gaps | type == "array" and length == 1) and
+                .gaps[0].id == "ownership_unverified" and .gaps[0].status == "not_proven" and
+                .gaps[0].packages == $refs
+              else false end))
           ' "$SHIPPER_STATE_DIR/preflight.json" >/dev/null
 
       - name: Upload preflight artifact
@@ -166,8 +198,11 @@ This example assumes existing crates and uses Bash and `jq` on the Ubuntu runner
 publication. Shipper's own release workflow checks the public destination
 and approved package set with `cargo xtask verify-release-plan` before
 authentication. It checks the fresh workspace dry-run transcript with
-`cargo xtask verify-release-preflight`. Successful ownership reads alone
-cannot establish permission to publish.
+`cargo xtask verify-release-preflight` and binds its authority policy to the
+approved release identity. Successful ownership reads alone cannot establish
+permission to publish; the narrow policy preserves that `not_proven` verdict
+instead of manufacturing a `proven` report. This example's protected
+environment decision is separate from Shipper's own release approval.
 
 Upload the selected state directory after plan, after preflight, and after
 publish or failure. `if: always()` retains available evidence after a command

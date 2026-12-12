@@ -346,6 +346,27 @@ fn run_script(
     environment: &(String, String, String),
     exit: &str,
 ) -> Result<std::process::Output> {
+    // The fixture deliberately approves only the public owners-query gap.
+    // This is a local protocol input, not a production release approval.
+    run_script_with_authority(
+        root,
+        script,
+        state_dir,
+        environment,
+        exit,
+        "public_owners_unverified",
+    )
+}
+
+#[cfg(unix)]
+fn run_script_with_authority(
+    root: &Path,
+    script: &str,
+    state_dir: &str,
+    environment: &(String, String, String),
+    exit: &str,
+    authority: &str,
+) -> Result<std::process::Output> {
     let mut command = Command::new("bash");
     command
         .current_dir(root)
@@ -367,6 +388,7 @@ fn run_script(
             assert_cmd::cargo::cargo_bin!("shipper-cli"),
         )
         .env("SHIPPER_STATE_DIR", state_dir)
+        .env("PREFLIGHT_AUTHORITY_POLICY", authority)
         .env("CARGO_REGISTRY_TOKEN", SECRET)
         .env("CARGO_REGISTRIES_CI_FIXTURE_TOKEN", SECRET)
         .env("SHIPPER_FAKE_PUBLISH_LOG", root.join("cargo-publish-calls"))
@@ -733,6 +755,39 @@ fn ci_github_actions_preflight_refuses_failed_or_inconclusive_reports() -> Resul
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(workspace.path().join(".shipper/preflight.json"))?)?;
         ensure!(report["finishability"] == verdict);
+        let calls = fs::read_to_string(workspace.path().join("cargo-publish-calls"))?;
+        ensure!(calls.lines().count() == 1 && calls.contains("--workspace --dry-run"));
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+#[serial]
+fn ci_github_actions_public_owners_gap_needs_explicit_approval() -> Result<()> {
+    for authority in ["require_proven", "", "allow_unknown"] {
+        let workspace = tempdir()?;
+        create_single_crate_workspace(workspace.path());
+        let environment = install_shippershim(workspace.path())?;
+        let registry = spawn_bounded_registry(vec![404, 200, 200], 3);
+        configure_registry(workspace.path(), &registry.base_url)?;
+        run_plan(workspace.path(), "./.shipper", &environment)?;
+        let output = run_script_with_authority(
+            workspace.path(),
+            &documented_step("Preflight")?,
+            "./.shipper",
+            &environment,
+            "0",
+            authority,
+        )?;
+        ensure!(!output.status.success(), "unapproved owner gap accepted");
+        registry.finish(Duration::from_secs(3))?;
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(workspace.path().join(".shipper/preflight.json"))?)?;
+        ensure!(report["finishability"] == "not_proven");
+        ensure!(report["packages"][0]["owners_query_status"] == "passed");
+        ensure!(report["packages"][0]["ownership_verified"] == false);
+        ensure!(report["packages"][0]["dry_run_status"] == "passed");
         let calls = fs::read_to_string(workspace.path().join("cargo-publish-calls"))?;
         ensure!(calls.lines().count() == 1 && calls.contains("--workspace --dry-run"));
     }
