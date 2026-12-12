@@ -435,6 +435,16 @@ fn newer_retry_failed(log: &EventLog, key: &str, attempts: u32) -> bool {
                 class: ErrorClass::Retryable,
                 ..
             } => retried = newer,
+            // A permanent failure ends its attempt. It does not erase the
+            // earlier reconciliation, which the report still carries. Only
+            // a subsequent numbered attempt can establish a newer retry.
+            EventType::PackageFailed {
+                class: ErrorClass::Permanent,
+                ..
+            } => {
+                attempted = None;
+                retried = false;
+            }
             EventType::PackageNotLaunched { attempt, .. } => {
                 retried = newer
                     && *attempt == attempts
