@@ -259,6 +259,14 @@ can confirm presence. A `304` with no valid positive record triggers one
 unconditional refresh before absence can be claimed: cached bytes and ETags
 are stored separately and a partial cache write must not authorize a retry.
 
+Before starting pending or retryable work with index checks enabled,
+the executor keeps the API safeguard and checks the selected index.
+It requires the same two-source absence rule, including after backoff.
+An inconclusive precheck preserves any retained retryable failure in the
+event projection. A `PackageStarted` record alone spends no attempt.
+The API-only precheck for this work retains its best-effort warning
+policy. Ambiguous and uploaded packages use their own reconciliation.
+
 The polling loop may recover from transient errors. If its final poll is
 unknown, an earlier negative poll cannot authorize `NotPublished`: the engine
 records `StillUnknown`, retains ambiguous state, and stops before another

@@ -74,13 +74,16 @@ subdirectory.
 
 ```toml
 [policy]
-# Publishing policy: safe (verify+strict), balanced (verify when needed), or fast (no verify)
+# Choose safe, balanced or fast. Configure strict ownership separately.
 mode = "safe"
 ```
 
-- **safe** (default): Run verify with strict checks. Recommended for production.
-- **balanced**: Run verify only when needed. Good balance of speed and safety.
-- **fast**: No verify. Fastest option, but carries risk of publishing broken packages.
+- **safe** (default) honors configured verification and readiness. It checks
+  ownership unless skipped. Strict ownership must be enabled separately.
+- **balanced** keeps configured verification and readiness but skips ownership
+  checks.
+- **fast** skips preflight dry runs, ownership checks and readiness polling.
+  Reserve it for disposable test registries.
 
 ### Verify Mode
 
@@ -132,9 +135,13 @@ Readiness checks ensure your published packages are visible on the registry befo
 
 **Readiness Methods:**
 
-- **api** (default): Check crates.io HTTP API. Fast and usually reliable.
-- **index**: Check the sparse index. Slower but more accurate, as it directly verifies the crate index entry.
-- **both**: Check both methods. Slowest but most reliable. Use `prefer_index` to prioritize index checks.
+- **api** (default) checks the registry HTTP API.
+- **index** checks the sparse index after an upload.
+- **both** accepts visibility from either source and requires both to confirm absence in the same poll. Use `prefer_index` to query the index first.
+
+With readiness enabled, `index` and `both` also check the index alongside the API
+before pending or retryable uploads, including after backoff. An inconclusive
+result stops the attempt. See [readiness checking](readiness.md).
 
 > **Note:** `prefer_index` and `index_path` are config-file-only settings with no corresponding CLI flags.
 
@@ -321,7 +328,7 @@ The `--policy fast` flag will override the config file and use `fast` mode.
 schema_version = "shipper.config.v1"
 
 [policy]
-# Publishing policy: safe (verify+strict), balanced (verify when needed), or fast (no verify)
+# Choose safe, balanced or fast. Configure strict ownership separately.
 mode = "safe"
 
 [verify]

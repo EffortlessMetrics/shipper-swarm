@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 
 use crate::engine::Reporter;
+use crate::engine::execute_package::InconclusivePrecheck;
 use crate::plan::PlannedWorkspace;
 use crate::state::events;
 use crate::state::execution_state as state;
@@ -24,10 +25,29 @@ pub(in crate::engine) fn record_recoverable_stop(
     state: &ExecutionState,
     reporter: &mut dyn Reporter,
 ) -> Result<anyhow::Error> {
-    let Some(stop) = error.downcast_ref::<crate::engine::PublishRecoverableStopError>() else {
-        return Ok(error);
-    };
-    let package = stop.package.clone();
+    let precheck = error.is::<InconclusivePrecheck>();
+    let package =
+        if let Some(stop) = error.downcast_ref::<crate::engine::PublishRecoverableStopError>() {
+            stop.package.clone()
+        } else if precheck {
+            // ExecutionStarted supersedes the previous marker. Only carry the
+            // stop forward if the joined state and unchanged reconciliation
+            // evidence still prove a budget-exhausted package.
+            let path = state::reconciliation_path(state_dir);
+            if !path.try_exists()? {
+                return Ok(error);
+            }
+            let report = serde_json::from_slice(&std::fs::read(path)?)
+                .context("failed to read retained reconciliation after a refused upload")?;
+            let Some(package) =
+                crate::state::consistency::unresolved_exhausted_stop(events_path, state, &report)?
+            else {
+                return Ok(error);
+            };
+            package
+        } else {
+            return Ok(error);
+        };
     event_log.record(PublishEvent {
         timestamp: Utc::now(),
         event_type: EventType::ExecutionStopped {
@@ -37,6 +57,11 @@ pub(in crate::engine) fn record_recoverable_stop(
     });
     event_log.write_to_file(events_path)?;
     record_consistency_drift(events_path, state, event_log, reporter);
+    if precheck {
+        // Preserve the actual precheck error. This invocation did not
+        // confirm absence and must not recommend raising the retry limit.
+        return Ok(error);
+    }
     let evidence_consistent =
         crate::engine::controlled_stop_evidence_consistent(state_dir, events_path, state);
     Ok(crate::engine::PublishRecoverableStopError {

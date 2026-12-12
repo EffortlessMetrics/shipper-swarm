@@ -336,6 +336,10 @@ fn termination_signals_cleanup_stop_and_resume_without_duplicate_upload() {
         assert!(start.elapsed() < Duration::from_secs(4));
         let report = failure_report(&output);
         assert_eq!(report["category"], "interrupted", "{output:?}");
+        assert_eq!(report["next_action"]["kind"], "inspect_events");
+        let hint = report["next_action"]["reason"].as_str().unwrap();
+        assert!(hint.contains("readiness settings"), "{hint}");
+        assert!(hint.contains("before retrying its upload"), "{hint}");
         let calls_before = fs::read(td.path().join("cargo-calls")).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&calls_before).lines().count(),
