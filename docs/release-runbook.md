@@ -527,8 +527,12 @@ run, or the most recent interrupted resume run, that uploaded the last valid
 `shipper-state-final` artifact. Every publish and resume run uses this same name
 within its own run. Follow [checkpoint approval](release/release-preparation-checklist.md#approve-the-immediate-recovery-checkpoint)
 before dispatch. Record the immediate producer's run, attempt, artifact ID and
-archive digest independently. The release authority must bind that tuple to
-`SHIPPER_APPROVED_RESUME_PREDECESSOR` in the protected release environment.
+archive digest independently. Include the reviewed cumulative per-crate
+attempt limit in `SHIPPER_APPROVED_RESUME_PREDECESSOR` in the protected
+release environment. An interrupted first attempt can reuse the original
+ceiling of 12 if it still covers the remaining work. After a controlled stop
+at 12 attempts, a ceiling of 13 permits that crate one more attempt. Raising
+the ceiling requires review of the entire train because it applies to every crate.
 Use the approved run ID in a new dispatch. An older artifact can share the
 same plan ID even when it lacks the most recent retry.
 
@@ -560,8 +564,10 @@ gh workflow run release.yml \
   -f approved_auth_posture="$APPROVED_AUTH_POSTURE"
 ```
 
-The source artifact must contain `state.json`, the event/receipt evidence, and
-the matching `.shipper/release-identity.json`. The resume job validates source
+The source artifact must contain `state.json`, `events.jsonl`,
+`auth-evidence.json` and `release-identity.json`. A terminal receipt can be
+absent after interruption. The resume job checks the original auth receipt
+against the producing job, run and attempt. It also validates source
 SHA/tree, version, tag, registry, approval record, and approved auth posture
 before minting a fresh token or doing work. Record both the source artifact run
 and the resume run. Before resuming, inspect events and state; after resuming,
@@ -574,10 +580,13 @@ run. The job summary records the selected predecessor run and artifact ID. A
 `shipper-state-preflight` artifact is not a resume input. If another interruption
 occurs, record and approve the new checkpoint before a new dispatch. Never
 reuse the original publication artifact or rename a download manually.
-The job refuses reruns and checks every page of the repository checkpoint
+Both fresh publication and resume refuse reruns. The resume job checks
+every page of the repository checkpoint
 listing for a newer or simultaneous artifact on this source. It never chooses
 a replacement. Publication and recovery share one concurrency group. Let each
 run finish and reconcile its evidence before dispatching the next attempt.
+The workflow attempts to preserve partial evidence once it invokes Shipper.
+A missing or incomplete upload requires a release-owner investigation.
 
 Do not create a new tag or start a fresh publish workflow to recover an interrupted train.
 

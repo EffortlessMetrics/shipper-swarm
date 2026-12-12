@@ -462,24 +462,32 @@ Do not blind-retry an ambiguous publish. Reconcile registry truth first. If the 
    uncertain uploads. An earlier run can share the same source and plan.
 2. Record the producing run ID, attempt number, immutable artifact ID and
    SHA-256 of the **archive** in the independent release record. Compare the
-   archive digest with GitHub and the producer's summary. Preserve this record
-   outside the restored state.
+   archive digest with GitHub and the producer's summary. Compare the run,
+   attempt, workflow event, source and job with `auth-evidence.json`. Preserve
+   this record outside the restored state.
 3. The release authority sets the protected `release` environment variable
    `SHIPPER_APPROVED_RESUME_PREDECESSOR` to the reviewed value in the form
-   `RUN_ID:ATTEMPT:ARTIFACT_ID:sha256:64_LOWERCASE_HEX_DIGITS`. This is
-   public metadata. Set `artifact_run_id` to that same run ID in a new
+   `RUN_ID:ATTEMPT:ARTIFACT_ID:sha256:64_LOWERCASE_HEX_DIGITS:MAX_ATTEMPTS`.
+   Append the explicitly approved cumulative per-crate limit to the producer's
+   checkpoint string. This positive integer includes previous attempts and
+   applies to every package. For a retryable failure at attempt 12, a reviewed
+   ceiling of 13 allows one more attempt on that crate. Never increase the
+   limit automatically. Set `artifact_run_id` to that same run ID in a new
    `mode=resume` dispatch. Publication and resume share one concurrency group.
-   Do not rerun a resume job or queue another continuation.
+   Do not rerun a publication or resume job or queue another continuation.
 4. The job checks the approved run, attempt, workflow, repository, source,
    artifact ID and digest before download. It checks the paginated repository
    listing for a newer or simultaneous checkpoint on the same source, even
    when the old approval still matches. It rejects missing, expired or
    ambiguous evidence without choosing a replacement. It enforces archive
-   integrity and rechecks the producer before recovery invokes Cargo.
+   integrity and checks the producer receipt and remaining retry budget before
+   recovery invokes Cargo. If setup fails before Shipper is invoked, no new
+   checkpoint is created. A runner loss may prevent any upload. Treat partial
+   evidence as an investigation record and stop.
 5. Retire the approval after use. A second interruption needs a fresh review
    and the **new** checkpoint. The listing cannot establish what happened
-   after a lost, deleted or never-uploaded checkpoint. Verify that the restored journal
-   retains the full predecessor prefix and cumulative attempt counts.
+   after a lost, deleted or never-uploaded checkpoint. Verify that the
+   restored journal retains the full predecessor prefix and cumulative attempts.
    Successful resume still requires section I verification and finalization.
 
 ## I. Post-release verification and backfill

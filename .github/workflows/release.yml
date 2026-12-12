@@ -683,6 +683,15 @@ jobs:
       - *source_python
       - *verify_worker_checkout
 
+      - name: Refuse fresh publication reruns
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 ]] || {
+            echo "::error::Do not restart the train. Reconcile the original run and use reviewed recovery."
+            exit 1
+          }
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -792,7 +801,7 @@ jobs:
 
       - name: Record release auth evidence
         id: auth-evidence
-        if: always()
+        if: always() && (steps.auth.outcome == 'success' || steps.auth.outcome == 'failure')
         shell: bash
         env:
           SHIPPER_RELEASE_AUTH_ACTION_OUTCOME: ${{ steps.auth.outcome }}
@@ -942,6 +951,7 @@ jobs:
             echo "::error::The approved registry token is missing or malformed"
             exit 1
           }
+          printf 'invoked=true\n' >> "$GITHUB_OUTPUT"
           shipper publish \
             --registry crates-io \
             --state-dir .shipper \
@@ -1022,10 +1032,7 @@ jobs:
       # --- Step 7: always persist final .shipper/ state --------------------
       - name: Upload .shipper/ (final state)
         id: checkpoint
-        if: >-
-          always() &&
-          (steps.publish.outcome == 'success' || steps.publish.outcome == 'failure' || steps.publish.outcome == 'cancelled') &&
-          hashFiles('.shipper/state.json') != ''
+        if: always() && steps.publish.outputs.invoked == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: shipper-state-final
@@ -1042,6 +1049,12 @@ jobs:
           ARTIFACT_DIGEST: ${{ steps.checkpoint.outputs.artifact-digest }}
         run: |
           set -euo pipefail
+          for file in state.json events.jsonl release-identity.json auth-evidence.json; do
+            [[ -s ".shipper/$file" && -f ".shipper/$file" && ! -L ".shipper/$file" ]] || {
+              echo "::error::Incomplete evidence uploaded. Reconcile $file before approving recovery."
+              exit 1
+            }
+          done
           digest="${ARTIFACT_DIGEST#sha256:}"
           [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
           printf 'Recovery checkpoint for review `%s:%s:%s:sha256:%s`\n' \
@@ -1227,7 +1240,7 @@ jobs:
 
       - name: Record release auth evidence
         id: auth-evidence
-        if: always()
+        if: always() && (steps.auth.outcome == 'success' || steps.auth.outcome == 'failure')
         shell: bash
         env:
           SHIPPER_RELEASE_AUTH_ACTION_OUTCOME: ${{ steps.auth.outcome }}
@@ -1405,10 +1418,14 @@ jobs:
             echo "::error::resume requires a positive artifact_run_id from the prior publish or resume run"
             exit 1
           }
-          artifact_id="$(gh api --paginate \
+          selected="$(gh api --paginate \
             "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID/artifacts?per_page=100" | \
             jq -ers --argjson run_id "$ARTIFACT_RUN_ID" '
-              [.[].artifacts[] | select(.name == "shipper-state-final")] |
+              [.[].artifacts[]] as $all |
+              ($all | length) as $count |
+              if all(.[]; .total_count == $count) and ([$all[].id] | unique | length) == $count
+              then [$all[] | select(.name == "shipper-state-final")]
+              else error("incomplete or inconsistent artifact listing") end |
               if length != 1 then
                 error("expected exactly one shipper-state-final artifact in the selected run; missing or ambiguous evidence")
               elif .[0].expired != false then
@@ -1417,8 +1434,12 @@ jobs:
                 error("selected artifact does not belong to the requested run")
               elif (.[0].id | type) != "number" or .[0].id <= 0 or .[0].id != (.[0].id | floor) then
                 error("selected artifact has an invalid ID")
-              else .[0].id end')"
+              elif (.[0].digest | type) != "string" or (.[0].digest | test("^sha256:[0-9a-f]{64}\\z") | not) then
+                error("selected artifact has an invalid digest")
+              else .[0] | [.id, .digest] | @tsv end')"
+          read -r artifact_id artifact_digest <<< "$selected"
           printf 'artifact_id=%s\n' "$artifact_id" >> "$GITHUB_OUTPUT"
+          printf 'artifact_digest=%s\n' "$artifact_digest" >> "$GITHUB_OUTPUT"
           printf 'Selected checkpoint, pending approval: run `%s`, artifact `%s` (`shipper-state-final`).\n' \
             "$ARTIFACT_RUN_ID" "$artifact_id" >> "$GITHUB_STEP_SUMMARY"
 
@@ -1431,13 +1452,14 @@ jobs:
           APPROVED_SHA: ${{ needs.release-identity-gate.outputs.approved_sha }}
           ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
           ARTIFACT_ID: ${{ steps.prior-state.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ steps.prior-state.outputs.artifact_digest }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
             echo "::error::Use a new resume dispatch with a reviewed checkpoint"
             exit 1
           fi
-          if [[ ! "$APPROVED_PREDECESSOR" =~ ^([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*):(sha256:[0-9a-f]{64})$ ]]; then
+          if [[ ! "$APPROVED_PREDECESSOR" =~ ^([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*):(sha256:[0-9a-f]{64}):([1-9][0-9]{0,9})$ ]]; then
             echo "::error::Missing or malformed protected recovery predecessor"
             exit 1
           fi
@@ -1445,6 +1467,11 @@ jobs:
           attempt="${BASH_REMATCH[2]}"
           artifact_id="${BASH_REMATCH[3]}"
           digest="${BASH_REMATCH[4]}"
+          max_attempts="${BASH_REMATCH[5]}"
+          [[ "$attempt" == 1 && "$digest" == "$ARTIFACT_DIGEST" && "$max_attempts" -le 4294967295 ]] || {
+            echo "::error::Unexpected producing attempt, archive digest or cumulative retry maximum"
+            exit 1
+          }
           [[ "$run_id" == "$ARTIFACT_RUN_ID" && "$run_id" != "$GITHUB_RUN_ID" && "$artifact_id" == "$ARTIFACT_ID" ]] || {
             echo "::error::Selected run or artifact differs from the approved predecessor"
             exit 1
@@ -1475,6 +1502,7 @@ jobs:
               ($all | length) as $count |
               $count > 0 and all(.[]; .total_count == $count) and
               ([$all[].id] | unique | length) == $count and
+              ([$all[] | select(.workflow_run.id == $run)] | length) == 1 and
               ($approved | length) == 1 and
               ($approved[0] | (.created_at | fromdateiso8601) > 0 and
                 .workflow_run.id == $run and .workflow_run.head_sha == $sha and
@@ -1486,6 +1514,7 @@ jobs:
                  (.workflow_run.head_sha | test("^[0-9a-f]{40}$") and . != $sha)))
             ' >/dev/null || { echo "::error::Newer, ambiguous or unverifiable recovery checkpoint. Review the release record."; exit 1; }
           printf 'attempt=%s\n' "$attempt" >> "$GITHUB_OUTPUT"
+          printf 'max_attempts=%s\n' "$max_attempts" >> "$GITHUB_OUTPUT"
           printf 'Approved predecessor `%s`\n' "$APPROVED_PREDECESSOR" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Download prior .shipper/ state
@@ -1503,18 +1532,45 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
           APPROVED_ATTEMPT: ${{ steps.predecessor.outputs.attempt }}
+          APPROVED_MAX_ATTEMPTS: ${{ steps.predecessor.outputs.max_attempts }}
+          APPROVED_SHA: ${{ needs.release-identity-gate.outputs.approved_sha }}
+          APPROVED_TREE: ${{ needs.release-identity-gate.outputs.approved_tree }}
+          APPROVED_AUTH_POSTURE: ${{ needs.release-identity-gate.outputs.approved_auth_posture }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID" |
-            jq -es --argjson id "$ARTIFACT_RUN_ID" --argjson attempt "$APPROVED_ATTEMPT" '
-              length == 1 and (.[0] | .id == $id and .run_attempt == $attempt and .status == "completed")
-            ' >/dev/null || { echo "::error::Predecessor changed during transfer"; exit 1; }
-          for file in state.json events.jsonl release-identity.json; do
+          producer="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID" |
+            jq -ers --argjson id "$ARTIFACT_RUN_ID" --argjson attempt "$APPROVED_ATTEMPT" '
+              if length != 1 or .[0].id != $id or .[0].run_attempt != $attempt or .[0].status != "completed"
+              then error("predecessor changed during transfer")
+              elif .[0].event == "push" then "publish-crates-io"
+              elif .[0].event == "workflow_dispatch" then "release-resume"
+              else error("unexpected predecessor event") end')"
+          for file in state.json events.jsonl release-identity.json auth-evidence.json; do
             [[ -s ".shipper/$file" && -f ".shipper/$file" && ! -L ".shipper/$file" ]] || {
               echo "::error::Missing or invalid recovered $file"
               exit 1
             }
           done
+          # The run API identifies the latest attempt. Check the receipt in
+          # the immutable artifact before a new mint replaces it.
+          jq -es --arg job "$producer" --arg id "$ARTIFACT_RUN_ID" --arg attempt "$APPROVED_ATTEMPT" \
+            --arg sha "$APPROVED_SHA" --arg tree "$APPROVED_TREE" --arg auth "$APPROVED_AUTH_POSTURE" '
+              length == 1 and (.[0] |
+                .schema_version == "shipper.release_auth_evidence.v1" and .workflow == "Release" and
+                .environment == "release" and .job == $job and .run_id == $id and .run_attempt == $attempt and
+                .commit == $sha and .tree == $tree and .workflow_event_commit == $sha and
+                .selected_token_source == $auth)
+            ' .shipper/auth-evidence.json >/dev/null || { echo "::error::Wrong producer receipt"; exit 1; }
+          # Fail early on exhausted retryable work. Shipper still performs
+          # admission under the lock with the full journal and registry context.
+          jq -es --argjson limit "$APPROVED_MAX_ATTEMPTS" '
+              length == 1 and (.[0].packages | type == "object" and length > 0 and all(.[];
+                (.attempts | type == "number" and . == floor and . >= 0 and . <= 4294967295) and
+                (.state.state != "failed" or .state.class != "retryable" or .attempts < $limit)))
+            ' .shipper/state.json >/dev/null || {
+            echo "::error::Invalid retained attempts or exhausted cumulative maximum. Review before resuming."
+            exit 1
+          }
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -1577,7 +1633,7 @@ jobs:
 
       - name: Record release auth evidence
         id: auth-evidence
-        if: always()
+        if: always() && (steps.auth.outcome == 'success' || steps.auth.outcome == 'failure')
         shell: bash
         env:
           SHIPPER_RELEASE_AUTH_ACTION_OUTCOME: ${{ steps.auth.outcome }}
@@ -1662,6 +1718,7 @@ jobs:
       - name: shipper resume
         id: resume
         env:
+          APPROVED_MAX_ATTEMPTS: ${{ steps.predecessor.outputs.max_attempts }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
@@ -1673,6 +1730,7 @@ jobs:
             echo "::error::The approved registry token is missing or malformed"
             exit 1
           }
+          printf 'invoked=true\n' >> "$GITHUB_OUTPUT"
           shipper resume \
             --registry crates-io \
             --state-dir .shipper \
@@ -1681,17 +1739,14 @@ jobs:
             --readiness-method both \
             --readiness-timeout 15m \
             --verify-timeout 10m \
-            --max-attempts 12 \
+            --max-attempts "$APPROVED_MAX_ATTEMPTS" \
             --base-delay 10s \
             --max-delay 15m \
             --retry-strategy exponential
 
       - name: Upload .shipper/ (post-resume state)
         id: checkpoint
-        if: >-
-          always() &&
-          (steps.resume.outcome == 'success' || steps.resume.outcome == 'failure' || steps.resume.outcome == 'cancelled') &&
-          hashFiles('.shipper/state.json') != ''
+        if: always() && steps.resume.outputs.invoked == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: shipper-state-final
@@ -1710,6 +1765,12 @@ jobs:
           ARTIFACT_DIGEST: ${{ steps.checkpoint.outputs.artifact-digest }}
         run: |
           set -euo pipefail
+          for file in state.json events.jsonl release-identity.json auth-evidence.json; do
+            [[ -s ".shipper/$file" && -f ".shipper/$file" && ! -L ".shipper/$file" ]] || {
+              echo "::error::Incomplete evidence uploaded. Reconcile $file before approving recovery."
+              exit 1
+            }
+          done
           digest="${ARTIFACT_DIGEST#sha256:}"
           [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
           printf 'Recovery checkpoint for review `%s:%s:%s:sha256:%s`\n' \

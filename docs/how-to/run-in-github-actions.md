@@ -312,7 +312,8 @@ history.
 For Shipper's own release workflow, [approve the immediate checkpoint](../release/release-preparation-checklist.md#approve-the-immediate-recovery-checkpoint)
 before a fresh `mode=resume` dispatch. The `artifact_run_id` must match
 the protected approval for the last run, attempt, artifact ID and archive
-digest. After another interruption, review the latest checkpoint again.
+digest. The approval also sets the cumulative per-crate attempt limit.
+After another interruption, review the latest checkpoint again.
 
 The generated fresh-publication recipe does not download or cache mutable
 execution state. For recovery, explicitly select the source run and the named
