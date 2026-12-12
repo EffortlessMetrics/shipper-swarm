@@ -52,14 +52,16 @@ fn preserve_prior_stop(
     let path = state::reconciliation_path(state_dir);
     let read = || StopEvidenceFailure("cannot read retained reconciliation");
     let verify = || StopEvidenceFailure("cannot verify the retained stop");
-    let package = if path.try_exists().map_err(|_| read())? {
+    let report = if path.try_exists().map_err(|_| read())? {
         let bytes = std::fs::read(path).map_err(|_| read())?;
-        let report = serde_json::from_slice(&bytes).map_err(|_| read())?;
-        consistency::unresolved_exhausted_stop(events_path, state, &report).map_err(|_| verify())?
+        Some(serde_json::from_slice(&bytes).map_err(|_| read())?)
     } else {
         None
     };
-    if let Some(package) = package {
+    if let Some(package) =
+        consistency::unresolved_exhausted_stop(events_path, state, report.as_ref())
+            .map_err(|_| verify())?
+    {
         append_stop(package, events_path, event_log, state, reporter)
             .map_err(|_| StopEvidenceFailure("cannot append the stop marker"))?;
     } else if consistency::has_current_not_published_retryable_failure(events_path)

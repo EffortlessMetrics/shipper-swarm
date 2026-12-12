@@ -166,11 +166,11 @@ pub(crate) fn verify_controlled_stop_consistency(
 pub(crate) fn unresolved_exhausted_stop(
     events_path: &Path,
     state: &ExecutionState,
-    report: &ReconciliationReport,
+    report: Option<&ReconciliationReport>,
 ) -> Result<Option<String>> {
-    if !has_not_published_retryable_posture(state, Some(report)) {
-        return Ok(None);
-    }
+    // Select the candidate independently of its report. A pending worker
+    // in ordinary backoff can mask the run-wide event predicate, but cannot
+    // excuse lost evidence for a different, exhausted package.
     let log = EventLog::read_from_file(events_path)?;
     let postures = recovery_postures(&log);
     let Some((package, _)) = state.packages.iter().find(|(package, progress)| {
@@ -194,6 +194,8 @@ pub(crate) fn unresolved_exhausted_stop(
     }) else {
         return Ok(None);
     };
+    let report = report.context("an exhausted stop requires retained reconciliation")?;
+    verify_reconciliation_record_identities(report)?;
     verify_unfinished_consistency(events_path, state, Some(report))?;
     verify_controlled_stop_packages(state, Some(report), package)?;
     Ok(Some(package.clone()))

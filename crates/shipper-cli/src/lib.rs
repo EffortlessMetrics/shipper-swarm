@@ -1379,10 +1379,8 @@ fn precheck_method(error: &anyhow::Error) -> Option<&'static str> {
     Some(method)
 }
 
-fn failed_stop_hint(error: &anyhow::Error) -> String {
-    let mut hint = String::from(
-        "Stop and inspect the retained state, events and reconciliation. The stop evidence could not be verified or saved. Do not retry until the evidence is consistent.",
-    );
+fn recovery_hint(error: &anyhow::Error, guidance: &str) -> String {
+    let mut hint = guidance.to_owned();
     if let Some(method) = precheck_method(error) {
         hint.push_str(&format!(
             " Registry visibility was inconclusive before upload with --readiness-method {method}."
@@ -1390,6 +1388,8 @@ fn failed_stop_hint(error: &anyhow::Error) -> String {
     }
     hint
 }
+
+const FAILED_STOP_RECOVERY: &str = "Stop and inspect the retained state, events and reconciliation. The stop evidence could not be verified or saved. Do not retry until the evidence is consistent.";
 
 fn inconclusive_precheck_hint(error: &anyhow::Error) -> Option<String> {
     let method = precheck_method(error)?;
@@ -1461,7 +1461,7 @@ fn mark_publish_engine_error(
             },
             next_action: OperatorAction::posture(
                 ActionKind::InspectEvents,
-                failed_stop_hint(&error),
+                recovery_hint(&error, FAILED_STOP_RECOVERY),
             ),
             evidence: still_unknown_evidence(evidence_state_dir, true),
         }
@@ -1498,7 +1498,7 @@ fn mark_publish_engine_error(
                     value: Some(false),
                     reason: "the current process is stopping; retained evidence must be preserved for a fresh invocation",
                 },
-                next_action: OperatorAction::posture(ActionKind::InspectEvents, INTERRUPTED_RECOVERY),
+                next_action: OperatorAction::posture(ActionKind::InspectEvents, recovery_hint(&error, INTERRUPTED_RECOVERY)),
                 evidence: still_unknown_evidence(evidence_state_dir, false),
             }.into()
         }
@@ -1559,14 +1559,15 @@ fn mark_resume_engine_error(
         );
     }
     if engine::is_stop_evidence_failure(&error) {
-        let hint = failed_stop_hint(&error);
+        let hint = recovery_hint(&error, FAILED_STOP_RECOVERY);
         return error.context(hint);
     }
     if matches!(
         engine::classify_publish_stop(&error),
         Some(engine::PublishStopClassification::Interrupted)
     ) {
-        return error.context(format!("resume was interrupted. {INTERRUPTED_RECOVERY}"));
+        let hint = recovery_hint(&error, INTERRUPTED_RECOVERY);
+        return error.context(format!("resume was interrupted. {hint}"));
     }
     let Some(budget) = engine::classify_resume_retry_budget(&error) else {
         if engine::is_publish_admission_error(&error) {

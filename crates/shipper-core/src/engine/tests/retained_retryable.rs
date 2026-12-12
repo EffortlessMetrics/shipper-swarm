@@ -807,6 +807,37 @@ fn controlled_stop_survives_a_failed_precheck_until_the_registry_recovers() {
                 assert_eq!(suffix.contains("package_attempted"), after_backoff);
                 assert!(controlled_stop_evidence_consistent(&dir, &path, &after));
                 assert!(!state::receipt_path(&dir).exists());
+                if after_backoff {
+                    // A pending peer has an ordinary backoff in the event
+                    // stream. It cannot conceal missing evidence for demo.
+                    let location = state::reconciliation_path(&dir);
+                    let mut empty: serde_json::Value = serde_json::from_slice(&report).unwrap();
+                    empty["records"] = serde_json::json!([]);
+                    fs::rename(&location, location.with_extension("original")).unwrap();
+                    for missing in [true, false] {
+                        if !missing {
+                            fs::write(&location, serde_json::to_vec(&empty).unwrap()).unwrap();
+                        }
+                        let cause = anyhow::anyhow!("index unavailable").context(
+                            execute_package::InconclusivePrecheck {
+                                package: "peer@0.1.0".into(),
+                                method: crate::types::ReadinessMethod::Both,
+                            },
+                        );
+                        let failure = publish::finalize::record_recoverable_stop(
+                            cause,
+                            &dir,
+                            &path,
+                            &mut events::EventLog::new(),
+                            &after,
+                            &mut CollectingReporter::default(),
+                        )
+                        .unwrap();
+                        assert!(is_stop_evidence_failure(&failure), "{failure:#}");
+                        assert_eq!(fs::read(&path).unwrap(), current);
+                    }
+                    fs::write(&location, &report).unwrap();
+                }
                 opts.resume_from = None;
                 let recovered = run_resume(&ws, &opts, &mut CollectingReporter::default())
                     .expect("healthy API should allow safe recovery");

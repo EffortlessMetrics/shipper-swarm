@@ -42,12 +42,24 @@ fn finish_publish_errors(mut errors: Vec<anyhow::Error>) -> Result<()> {
             "parallel publish stopped after incomplete process cleanup: {summary}"
         )));
     }
-    if let Some(index) = errors.iter().position(|error| {
-        error
-            .downcast_ref::<crate::ops::process::interruption::Interrupted>()
-            .is_some()
-    }) {
-        return Err(errors.swap_remove(index).context(format!(
+    use crate::ops::process::interruption::Interrupted;
+    if let Some(index) = errors.iter().position(|error| error.is::<Interrupted>()) {
+        // The scheduler may add a plain interruption while a joined worker
+        // has the typed refusal. Retain the method in either worker order.
+        let failure = if let Some(probe) = errors
+            .iter()
+            .position(|error| crate::engine::inconclusive_precheck_method(error).is_some())
+        {
+            let refusal = errors.swap_remove(probe);
+            if refusal.is::<Interrupted>() {
+                refusal
+            } else {
+                refusal.context(Interrupted)
+            }
+        } else {
+            errors.swap_remove(index)
+        };
+        return Err(failure.context(format!(
             "parallel publication interrupted after joining active workers: {summary}"
         )));
     }
@@ -359,6 +371,23 @@ mod tests {
             assert!(format!("{failure:#}").contains("index unavailable"));
         }
 
+        for reverse in [false, true] {
+            use crate::ops::process::interruption::Interrupted;
+            let mut errors = vec![Interrupted.into(), precheck().context(Interrupted)];
+            if reverse {
+                errors.reverse();
+            }
+            let failure = finish_publish_errors(errors).unwrap_err();
+            assert_eq!(
+                classify_publish_stop(&failure),
+                Some(crate::engine::PublishStopClassification::Interrupted)
+            );
+            assert_eq!(
+                inconclusive_precheck_method(&failure),
+                Some(ReadinessMethod::Both)
+            );
+        }
+
         for higher in [
             anyhow::Error::new(crate::engine::PublishCleanupIncompleteError {
                 message: "incomplete cleanup".into(),
@@ -374,7 +403,12 @@ mod tests {
             assert!(expected.is_some());
             let failure = finish_publish_errors(vec![precheck(), higher]).unwrap_err();
             assert_eq!(classify_publish_stop(&failure), expected);
-            assert!(inconclusive_precheck_method(&failure).is_none());
+            let interrupted =
+                expected == Some(crate::engine::PublishStopClassification::Interrupted);
+            assert_eq!(
+                inconclusive_precheck_method(&failure),
+                interrupted.then_some(ReadinessMethod::Both)
+            );
         }
     }
 
