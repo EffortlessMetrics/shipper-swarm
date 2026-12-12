@@ -1095,6 +1095,9 @@ fn assert_first_registry_transport_failure(parallel: bool) {
             }
         };
         stream
+            .set_nonblocking(false)
+            .expect("blocking request read");
+        stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .expect("bounded read");
         let mut request_line = String::new();
@@ -1145,6 +1148,11 @@ fn assert_first_registry_transport_failure(parallel: bool) {
         report["next_action"]["kind"].as_str(),
         Some("stop_and_investigate")
     );
+    let guidance = report["next_action"]["reason"]
+        .as_str()
+        .expect("recovery advice");
+    assert!(guidance.contains("--readiness-method api"));
+    assert!(!guidance.contains("index"));
     assert!(!state_dir.join("receipt.json").exists());
     assert!(!state_dir.join("reconciliation.json").exists());
     let state = shipper_core::state::execution_state::load_state(&state_dir)
