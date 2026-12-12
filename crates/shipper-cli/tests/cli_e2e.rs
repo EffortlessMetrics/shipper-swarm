@@ -691,7 +691,7 @@ Packages:
 ┌─────────────────────┬─────────┬──────────┬──────────┬───────────────┬─────────────┬─────────────┐
 │ Package             │ Version │ Published│ New Crate │ Auth Type     │ Ownership   │ Dry-run     │
 ├─────────────────────┼─────────┼──────────┼──────────┼───────────────┼─────────────┼─────────────┤
-│ demo                │ 0.1.0   │ No       │ Yes      │ -             │ ✗           │ ✓           │
+│ demo                │ 0.1.0   │ No       │ Yes      │ -             │ unverified  │ passed      │
 └─────────────────────┴─────────┴──────────┴──────────┴───────────────┴─────────────┴─────────────┘
 
 Summary:
@@ -709,7 +709,7 @@ Proof explanation:
     - registry version/new-crate checks completed for 1 package.
     - registry pacing estimate generated from the crates-io profile.
   Proof gaps:
-    - ownership was not verified for 1 of 1 package: demo@0.1.0.
+    - publish authority was not established for 1 of 1 package; a public owners query does not prove credential scope.
     - no registry token or Trusted Publishing context was detected.
   Failed checks:
     - none.
@@ -866,6 +866,82 @@ fn preflight_command_with_policy_flags() {
         .success();
 
     registry.join();
+}
+
+#[test]
+#[cfg(unix)]
+fn preflight_intentional_skips_emit_no_dry_run_proof_or_cargo_publish() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for flags in [
+        vec!["--policy", "fast"],
+        vec!["--no-verify"],
+        vec!["--verify-mode", "none"],
+    ] {
+        let td = tempdir().expect("tempdir");
+        create_workspace(td.path());
+        let registry = spawn_registry(vec![404], 2);
+        let cargo = td.path().join("cargo-fixture");
+        let ledger = td.path().join("cargo-publish-ledger");
+        fs::write(
+            &cargo,
+            r#"#!/bin/sh
+if [ "$1" = publish ]; then
+    printf '%s\n' "$*" >> "$CARGO_CALL_LEDGER"
+    exit 97
+fi
+exec "$REAL_CARGO" "$@"
+"#,
+        )
+        .expect("write cargo fixture");
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let output = loopback_shipper_cmd()
+            .arg("--manifest-path")
+            .arg(td.path().join("Cargo.toml"))
+            .arg("--api-base")
+            .arg(&registry.base_url)
+            .args(["--allow-dirty", "--skip-ownership-check"])
+            .args(flags)
+            .args(["preflight", "--preflight-only", "--format", "json"])
+            .env("SHIPPER_CARGO_BIN", &cargo)
+            .env("REAL_CARGO", env::var("CARGO").expect("actual cargo"))
+            .env("CARGO_CALL_LEDGER", &ledger)
+            .env("CARGO_HOME", td.path().join("cargo-home"))
+            .env_remove("CARGO_REGISTRY_TOKEN")
+            .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+            .output()
+            .expect("preflight");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("JSON report");
+        assert_eq!(report["finishability"], "not_proven");
+        assert_eq!(report["packages"][0]["dry_run_status"], "skipped");
+        assert_eq!(report["packages"][0]["dry_run_passed"], false);
+        assert_eq!(report["failed_checks"], serde_json::json!([]));
+        assert!(
+            report["proofs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|proof| proof["id"] != "local_dry_run")
+        );
+        assert!(
+            report["gaps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|gap| gap["id"] == "dry_run_skipped")
+        );
+        assert!(
+            !ledger.exists(),
+            "an intentional skip launched Cargo publish"
+        );
+        registry.join();
+    }
 }
 
 #[test]
@@ -1154,7 +1230,7 @@ fn ci_gitlab_includes_cache() {
 }
 
 #[test]
-fn preflight_command_finishability_proven() {
+fn preflight_command_skipped_ownership_remains_not_proven() {
     let td = tempdir().expect("tempdir");
     create_workspace(td.path());
     fs::create_dir_all(td.path().join("cargo-home")).expect("mkdir");
@@ -1179,7 +1255,9 @@ fn preflight_command_finishability_proven() {
         .clone();
 
     let stdout = String::from_utf8(out).expect("utf8");
-    assert!(stdout.contains("PROVEN"));
+    let unstyled = shipper_output_sanitizer::strip_ansi(&stdout);
+    assert!(unstyled.contains("Finishability: NOT PROVEN"));
+    assert!(!unstyled.contains("Finishability: PROVEN"));
     registry.join();
 }
 

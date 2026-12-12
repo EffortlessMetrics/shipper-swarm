@@ -33,6 +33,7 @@ const EXPECTED_PUBLISHABLE_PACKAGES: &[&str] = &[
 ];
 
 const AUTH_POSTURES: &[&str] = &["trusted_publishing", "fallback_secret"];
+const PREFLIGHT_AUTHORITY_POLICIES: &[&str] = &["require_proven", "public_owners_unverified"];
 const IDENTITY_SCHEMA_VERSION: &str = "shipper.release_identity.v1";
 
 #[derive(Args, Debug)]
@@ -77,6 +78,10 @@ pub struct ReleaseIdentityArgs {
     #[arg(long)]
     pub auth_posture: String,
 
+    /// Authority-gap disposition in the same protected source approval.
+    #[arg(long, default_value = "require_proven")]
+    pub preflight_authority_policy: String,
+
     /// Previously retained release identity artifact to validate, such as a
     /// downloaded `.shipper/release-identity.json` during resume.
     #[arg(long)]
@@ -96,8 +101,15 @@ pub struct ReleaseIdentity {
     pub tag: Option<String>,
     pub registry: String,
     pub auth_posture: String,
+    /// Legacy approvals remain strict. This field never establishes token scope.
+    #[serde(default = "default_preflight_authority_policy")]
+    pub preflight_authority_policy: String,
     pub approval_record_ref: String,
     pub approval_record_sha: String,
+}
+
+fn default_preflight_authority_policy() -> String {
+    "require_proven".to_string()
 }
 
 pub fn validate(args: ReleaseIdentityArgs) -> Result<()> {
@@ -199,6 +211,7 @@ fn validate_inputs(args: &ReleaseIdentityArgs) -> Result<ReleaseIdentity> {
         tag: args.tag.clone(),
         registry: args.registry.clone(),
         auth_posture: args.auth_posture.clone(),
+        preflight_authority_policy: args.preflight_authority_policy.clone(),
         approval_record_ref: args.approval_record_ref.clone(),
         approval_record_sha: args.approval_record_sha.clone(),
     };
@@ -242,6 +255,12 @@ fn validate_identity(identity: &ReleaseIdentity) -> Result<()> {
             "unsupported release auth posture {}; expected one of {}",
             identity.auth_posture,
             AUTH_POSTURES.join(", ")
+        );
+    }
+    if !PREFLIGHT_AUTHORITY_POLICIES.contains(&identity.preflight_authority_policy.as_str()) {
+        bail!(
+            "unsupported preflight authority policy {}",
+            identity.preflight_authority_policy
         );
     }
     Ok(())
@@ -472,6 +491,7 @@ mod tests {
             approval_record_sha: "record-2026-08-04".to_string(),
             registry: "crates-io".to_string(),
             auth_posture: "trusted_publishing".to_string(),
+            preflight_authority_policy: "require_proven".to_string(),
             artifact: None,
             output: PathBuf::from("target/policy/release-identity.json"),
         }
@@ -541,10 +561,48 @@ mod tests {
                 .contains("unsupported release auth posture")
         );
 
+        for policy in ["", "allow_any_gap", "public_owners_unverified\nother=value"] {
+            let mut args = fixture_args();
+            args.preflight_authority_policy = policy.to_string();
+            let error = validate_inputs(&args).expect_err("unapproved authority policy must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported preflight authority policy")
+            );
+        }
+
         let mut args = fixture_args();
         args.tag = Some("v0.5.0".to_string());
         let error = validate_inputs(&args).expect_err("tag without date must fail");
         assert!(error.to_string().contains("requires --tag-date"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_identity_requires_proven_and_policy_drift_refuses_recovery() -> Result<()> {
+        let mut approved = validate_inputs(&fixture_args())?;
+        approved.tag = Some("v0.5.0".to_string());
+        let mut legacy = serde_json::to_value(&approved)?;
+        legacy
+            .as_object_mut()
+            .expect("identity object")
+            .remove("preflight_authority_policy");
+        let retained: ReleaseIdentity = serde_json::from_value(legacy)?;
+        assert_eq!(retained.preflight_authority_policy, "require_proven");
+        validate_retained_identity(&retained, &approved, Path::new("identity.json"), "0.5.0")?;
+
+        let mut changed = approved.clone();
+        changed.preflight_authority_policy = "public_owners_unverified".to_string();
+        validate_identity(&changed)?;
+        assert!(
+            validate_retained_identity(&retained, &changed, Path::new("identity.json"), "0.5.0")
+                .is_err()
+        );
+        assert!(
+            validate_retained_identity(&changed, &approved, Path::new("identity.json"), "0.5.0")
+                .is_err()
+        );
         Ok(())
     }
 
@@ -575,6 +633,7 @@ mod tests {
             tag: Some("v0.5.0".to_string()),
             registry: "crates-io".to_string(),
             auth_posture: "trusted_publishing".to_string(),
+            preflight_authority_policy: "require_proven".to_string(),
             approval_record_ref: "shipper#477".to_string(),
             approval_record_sha: "record-2026-08-04".to_string(),
         };
@@ -611,6 +670,7 @@ mod tests {
             tag: Some("v0.5.0".to_string()),
             registry: "crates-io".to_string(),
             auth_posture: "trusted_publishing".to_string(),
+            preflight_authority_policy: "require_proven".to_string(),
             approval_record_ref: "shipper#477".to_string(),
             approval_record_sha: "record-2026-08-04".to_string(),
         };

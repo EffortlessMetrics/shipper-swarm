@@ -43,8 +43,8 @@ use shipper_core::registry::{RegistryPolicy, ValidatedRegistry};
 use shipper_core::runtime::execution::pkg_key;
 use shipper_core::types::{
     ErrorClass, EventType, ExecutionResult, ExecutionState, Finishability, PackageProgress,
-    PackageState, PlannedPackage, PreflightPackage, PreflightReport, PublishEvent, Registry,
-    ReleasePlan, ReleaseSpec, RuntimeOptions,
+    PackageState, PlannedPackage, PreflightCheckStatus, PreflightPackage, PreflightReport,
+    PublishEvent, Registry, ReleasePlan, ReleaseSpec, RuntimeOptions,
 };
 
 mod ci;
@@ -120,14 +120,14 @@ struct Cli {
     #[arg(long, global = true)]
     allow_dirty: bool,
 
-    /// Skip owners/permissions preflight.
+    /// Skip the public owners query during preflight.
     #[arg(long, global = true)]
     skip_ownership_check: bool,
 
     /// Require a registry token during strict-ownership preflight and before publish execution.
-    /// Preflight also fails when ownership verification fails.
+    /// Preflight also fails on public owners query errors.
     ///
-    /// Note: crates.io token scopes may not allow querying owners; this is best-effort.
+    /// A successful public owners query does not prove publish authority.
     #[arg(long, global = true)]
     strict_ownership: bool,
 
@@ -3978,8 +3978,18 @@ fn print_preflight(rep: &PreflightReport, format: &str) {
                     Some(shipper_core::types::AuthType::Unknown) => "Unknown",
                     None => "-",
                 };
-                let ownership = if p.ownership_verified { "✓" } else { "✗" };
-                let dry_run = if p.dry_run_passed { "✓" } else { "✗" };
+                let ownership = if p.ownership_verified {
+                    "verified"
+                } else {
+                    "unverified"
+                };
+                let dry_run = match p.dry_run_status {
+                    PreflightCheckStatus::Passed => "passed",
+                    PreflightCheckStatus::Failed => "failed",
+                    PreflightCheckStatus::Skipped => "skipped",
+                    PreflightCheckStatus::NotApplicable => "n/a",
+                    PreflightCheckStatus::Unknown => "unknown",
+                };
 
                 println!(
                     "│ {:<19} │ {:<7} │ {:<8} │ {:<8} │ {:<13} │ {:<11} │ {:<11} │",
@@ -3995,7 +4005,9 @@ fn print_preflight(rep: &PreflightReport, format: &str) {
             let failed_packages: Vec<_> = rep
                 .packages
                 .iter()
-                .filter(|p| !p.dry_run_passed && p.dry_run_output.is_some())
+                .filter(|p| {
+                    p.dry_run_status == PreflightCheckStatus::Failed && p.dry_run_output.is_some()
+                })
                 .collect();
 
             if !failed_packages.is_empty() {
@@ -4019,7 +4031,11 @@ fn print_preflight(rep: &PreflightReport, format: &str) {
             let already_published = rep.packages.iter().filter(|p| p.already_published).count();
             let new_crates = rep.packages.iter().filter(|p| p.is_new_crate).count();
             let ownership_verified = rep.packages.iter().filter(|p| p.ownership_verified).count();
-            let dry_run_passed = rep.packages.iter().filter(|p| p.dry_run_passed).count();
+            let dry_run_passed = rep
+                .packages
+                .iter()
+                .filter(|p| p.dry_run_status.is_passed())
+                .count();
 
             println!("Summary:");
             println!("  Total packages: {}", total);
@@ -4039,7 +4055,7 @@ fn print_preflight(rep: &PreflightReport, format: &str) {
             }
             println!();
 
-            print_preflight_proof_explanation(rep, total, dry_run_passed);
+            print_preflight_proof_explanation(rep);
 
             println!("Result: {}", preflight_outcome_summary(&report.outcome));
             match report.outcome.next_action.command_line() {
@@ -4068,7 +4084,7 @@ fn build_preflight_outcome(rep: &PreflightReport) -> PreflightOutcomeReport {
         }
         Finishability::NotProven => OperatorAction::posture(
             ActionKind::InvestigateUnknowns,
-            "inspect the ownership and authentication gaps, correct configuration if needed, then rerun preflight with the same selection",
+            "inspect the verification, ownership and authentication gaps, correct configuration if needed, then rerun preflight with the same selection",
         ),
         Finishability::Failed => OperatorAction::posture(
             ActionKind::ResolveBlockers,
@@ -4088,7 +4104,7 @@ fn all_packages_are_first_publish_candidates(rep: &PreflightReport) -> bool {
         && rep
             .packages
             .iter()
-            .all(|package| package.is_new_crate && package.dry_run_passed)
+            .all(|package| package.is_new_crate && package.dry_run_status.is_passed())
 }
 
 fn preflight_outcome_summary(outcome: &PreflightOutcomeReport) -> &'static str {
@@ -4138,7 +4154,17 @@ mod preflight_outcome_tests {
             is_new_crate,
             auth_type: None,
             ownership_verified,
+            owners_query_status: if ownership_verified {
+                PreflightCheckStatus::Passed
+            } else {
+                PreflightCheckStatus::Failed
+            },
             dry_run_passed,
+            dry_run_status: if dry_run_passed {
+                PreflightCheckStatus::Passed
+            } else {
+                PreflightCheckStatus::Failed
+            },
             dry_run_output: None,
         }
     }
@@ -4217,15 +4243,93 @@ mod preflight_outcome_tests {
         ensure!(!outcome.next_action.requires_confirmation);
         Ok(())
     }
+
+    #[test]
+    fn skipped_and_legacy_checks_create_gaps_without_fabricating_passes_or_failures() {
+        for (status, gap) in [
+            (PreflightCheckStatus::Skipped, "dry_run_skipped"),
+            (
+                PreflightCheckStatus::NotApplicable,
+                "dry_run_not_applicable",
+            ),
+            (PreflightCheckStatus::Unknown, "dry_run_unverified"),
+        ] {
+            let mut checked = package("new", true, false, true);
+            // Legacy booleans cannot override factual execution status.
+            checked.dry_run_status = status;
+            let assessment = report(Finishability::NotProven, true, vec![checked]);
+            let output = build_preflight_json_report(&assessment);
+            assert!(
+                output
+                    .proofs
+                    .iter()
+                    .all(|item| !item.id.starts_with("local_dry_run"))
+            );
+            assert!(output.failed_checks.is_empty());
+            assert!(
+                output
+                    .gaps
+                    .iter()
+                    .any(|item| item.id == gap && item.packages == ["new@1.0.0"])
+            );
+            assert_eq!(
+                output.outcome.next_action.kind,
+                ActionKind::InvestigateUnknowns
+            );
+        }
+    }
+
+    #[test]
+    fn successful_public_query_is_separate_from_publish_authority() {
+        let mut checked = package("existing", false, false, true);
+        checked.owners_query_status = PreflightCheckStatus::Passed;
+        let assessment = report(Finishability::NotProven, true, vec![checked]);
+        let output = build_preflight_json_report(&assessment);
+        assert!(
+            output
+                .proofs
+                .iter()
+                .any(|item| item.id == "owners_query" && item.status == "completed")
+        );
+        assert!(
+            output
+                .proofs
+                .iter()
+                .any(|item| item.id == "local_dry_run" && item.status == "passed")
+        );
+        assert_eq!(output.gaps.len(), 1);
+        assert_eq!(output.gaps[0].id, "ownership_unverified");
+        assert_eq!(output.outcome.status, Finishability::NotProven);
+        assert_eq!(
+            output.outcome.next_action.kind,
+            ActionKind::InvestigateUnknowns
+        );
+    }
+
+    #[test]
+    fn only_executed_failures_enter_failed_checks() {
+        let failed = package("failed", false, false, false);
+        let mut skipped = package("skipped", false, false, false);
+        skipped.dry_run_status = PreflightCheckStatus::Skipped;
+        let assessment = report(Finishability::Failed, true, vec![failed, skipped]);
+        let output = build_preflight_json_report(&assessment);
+        assert_eq!(output.failed_checks.len(), 1);
+        assert_eq!(output.failed_checks[0].packages, ["failed@1.0.0"]);
+        assert!(output.gaps.iter().any(|item| item.id == "dry_run_skipped"));
+    }
 }
 
 fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_> {
     let total = rep.packages.len();
-    let dry_run_passed = rep.packages.iter().filter(|p| p.dry_run_passed).count();
+    let dry_run_passed = rep
+        .packages
+        .iter()
+        .filter(|p| p.dry_run_status.is_passed())
+        .count();
     let dry_run_failed = rep
         .packages
         .iter()
-        .filter(|p| !p.dry_run_passed)
+        .filter(|p| p.dry_run_status == PreflightCheckStatus::Failed)
         .collect::<Vec<_>>();
     let ownership_unverified = rep
         .packages
@@ -4234,7 +4338,7 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
         .collect::<Vec<_>>();
 
     let mut proofs = Vec::new();
-    if dry_run_failed.is_empty() {
+    if total > 0 && dry_run_passed == total {
         proofs.push(PreflightEvidenceItem {
             id: "local_dry_run",
             status: "passed",
@@ -4259,7 +4363,7 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
             packages: rep
                 .packages
                 .iter()
-                .filter(|p| p.dry_run_passed)
+                .filter(|p| p.dry_run_status.is_passed())
                 .map(package_ref)
                 .collect(),
         });
@@ -4288,13 +4392,60 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
         });
     }
 
+    let queried = rep
+        .packages
+        .iter()
+        .filter(|p| p.owners_query_status.is_passed())
+        .map(package_ref)
+        .collect::<Vec<_>>();
+    if !queried.is_empty() {
+        proofs.push(PreflightEvidenceItem {
+            id: "owners_query",
+            status: "completed",
+            summary: "Public owners queries succeeded; this does not establish credential scope or publish authority.".to_string(),
+            packages: queried,
+        });
+    }
+
     let mut gaps = Vec::new();
+    for (status, id, summary) in [
+        (
+            PreflightCheckStatus::Skipped,
+            "dry_run_skipped",
+            "Dry-run verification was skipped by policy or configuration.",
+        ),
+        (
+            PreflightCheckStatus::NotApplicable,
+            "dry_run_not_applicable",
+            "No applicable dry-run verification was executed.",
+        ),
+        (
+            PreflightCheckStatus::Unknown,
+            "dry_run_unverified",
+            "Dry-run execution evidence is missing or from an older unqualified report.",
+        ),
+    ] {
+        let packages = rep
+            .packages
+            .iter()
+            .filter(|p| p.dry_run_status == status)
+            .map(package_ref)
+            .collect::<Vec<_>>();
+        if !packages.is_empty() {
+            gaps.push(PreflightEvidenceItem {
+                id,
+                status: "not_proven",
+                summary: summary.to_string(),
+                packages,
+            });
+        }
+    }
     if !ownership_unverified.is_empty() {
         gaps.push(PreflightEvidenceItem {
             id: "ownership_unverified",
             status: "not_proven",
             summary: format!(
-                "Ownership was not verified for {} of {} {}.",
+                "Publish authority was not established for {} of {} {}; a public owners query does not prove credential scope.",
                 ownership_unverified.len(),
                 total,
                 package_noun(total)
@@ -4358,76 +4509,24 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
     }
 }
 
-fn print_preflight_proof_explanation(rep: &PreflightReport, total: usize, dry_run_passed: usize) {
-    let dry_run_failed = rep
-        .packages
-        .iter()
-        .filter(|package| !package.dry_run_passed)
-        .collect::<Vec<_>>();
-    let ownership_unverified = rep
-        .packages
-        .iter()
-        .filter(|package| !package.ownership_verified)
-        .collect::<Vec<_>>();
-
+fn print_preflight_proof_explanation(rep: &PreflightReport) {
+    let report = build_preflight_json_report(rep);
     println!("Proof explanation:");
-    println!("  Proven now:");
-    println!(
-        "    - local package dry-run passed for {} of {} {}.",
-        dry_run_passed,
-        total,
-        package_noun(total)
-    );
-    println!(
-        "    - registry version/new-crate checks completed for {} {}.",
-        total,
-        package_noun(total)
-    );
-    if let Some(estimate) = &rep.estimated_publish_duration {
-        println!(
-            "    - registry pacing estimate generated from the {} profile.",
-            estimate.registry_profile
-        );
+    for (heading, items) in [
+        ("Proven now", &report.proofs),
+        ("Proof gaps", &report.gaps),
+        ("Failed checks", &report.failed_checks),
+        ("Live-release evidence", &report.live_release_evidence),
+    ] {
+        println!("  {heading}:");
+        if items.is_empty() {
+            println!("    - none.");
+        }
+        for item in items {
+            println!("    - {}", evidence_bullet(&item.summary));
+        }
     }
-
-    println!("  Proof gaps:");
-    if ownership_unverified.is_empty() {
-        println!("    - none from local preflight.");
-    } else {
-        println!(
-            "    - ownership was not verified for {} of {} {}: {}.",
-            ownership_unverified.len(),
-            total,
-            package_noun(total),
-            package_refs(ownership_unverified.iter().copied())
-        );
-    }
-    if let Some(gap) = preflight_auth_gap(rep) {
-        println!("    - {}", evidence_bullet(&gap.summary));
-    }
-
-    println!("  Failed checks:");
-    if dry_run_failed.is_empty() {
-        println!("    - none.");
-    } else {
-        println!(
-            "    - dry-run failed for {} of {} {}: {}.",
-            dry_run_failed.len(),
-            total,
-            package_noun(total),
-            package_refs(dry_run_failed.iter().copied())
-        );
-    }
-
-    println!("  Live-release evidence:");
-    println!(
-        "    - registry acceptance and post-publish visibility are recorded during publish/resume."
-    );
     println!();
-}
-
-fn package_refs<'a>(packages: impl Iterator<Item = &'a PreflightPackage>) -> String {
-    packages.map(package_ref).collect::<Vec<_>>().join(", ")
 }
 
 fn package_ref(package: &PreflightPackage) -> String {

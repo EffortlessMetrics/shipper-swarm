@@ -30,6 +30,7 @@ Command blocks use a POSIX shell for compactness. On Windows, run the equivalent
 | Approval record identifier | `TBD` |
 | Approved registry posture | `crates-io` |
 | Approved auth posture | `TBD` |
+| Approved preflight-authority policy | `require_proven` unless explicitly reviewed otherwise |
 | Reviewed release notes | `RELEASE_NOTES_v<version>.md` |
 | Release rehearsal run | `TBD` |
 | Release workflow ref | `TBD` |
@@ -322,6 +323,14 @@ its actual date, the changelog date and current main. The reversible proof,
 publication, rehearsal, resume and GitHub Release jobs independently recheck
 their own checkout before using it.
 
+Record the same approval's preflight-authority policy as
+`SHIPPER_APPROVED_PREFLIGHT_AUTHORITY`. The default is `require_proven`.
+The explicit `public_owners_unverified` disposition permits only the exact
+existing-crate authority gap described in the
+[runbook](../release-runbook.md#6-prove-the-release-authority), with actual
+passed queries, dry runs and matching proof package sets. It never changes a
+`not_proven` report to `proven` or accepts another unknown or failed check.
+
 Accept the identity-gate result only when the workflow definition and `xtask`
 validator came from the recorded immutable `WORKFLOW_REF`/`WORKFLOW_SHA` pair;
 the approved release SHA/tree and dispatch values are candidate data until
@@ -384,7 +393,7 @@ gh workflow run release.yml \
 - [ ] The binaries run passes the reversible release proof gate on the same source SHA/tree before tagging. The gate runs again at tag time.
 - [ ] No workspace `.shipper.toml` is present. Before authentication, `cargo xtask verify-release-plan` confirms the crates.io API, index and approved package set. The plan and identity digests must remain unchanged through preflight.
 - [ ] Rehearsal passes on `RELEASE_SHA` using the approved authentication posture. Retain the plan, `preflight.json` and `preflight_workspace_verify.txt`.
-- [ ] `cargo xtask verify-release-preflight` confirms a proven result for all 13 existing crates at the approved version in plan order, with successful ownership reads and a fresh workspace dry run. A completed CLI report alone is insufficient. Check trusted-publisher registration separately for each crate.
+- [ ] `cargo xtask verify-release-preflight` accepts the factual verdict under the recorded preflight-authority policy for all 13 existing crates at the approved version in plan order, with executed successful owners queries, a fresh workspace dry run and matching proof package sets. A completed CLI report alone is insufficient. Check trusted-publisher registration separately for each crate.
 - [ ] For a version already visible on the registry, inspect retained state and follow approved recovery. Do not start another fresh train.
 - [ ] Four-target binary matrix passes on `RELEASE_SHA` using matching operating-system runners.
 - [ ] Binary builds use `--locked` and the approved tracked source and `Cargo.lock` remain unchanged.

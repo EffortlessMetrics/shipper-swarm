@@ -50,8 +50,16 @@ struct Report {
     token_detected: bool,
     dry_run_output: String,
     failed_checks: Vec<IgnoredAny>,
-    gaps: Vec<IgnoredAny>,
+    proofs: Vec<EvidenceItem>,
+    gaps: Vec<EvidenceItem>,
     packages: Vec<Checked>,
+}
+
+#[derive(Deserialize)]
+struct EvidenceItem {
+    id: String,
+    status: String,
+    packages: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -59,7 +67,9 @@ struct Checked {
     name: String,
     version: String,
     ownership_verified: bool,
+    owners_query_status: String,
     dry_run_passed: bool,
+    dry_run_status: String,
     dry_run_output: String,
     is_new_crate: bool,
     already_published: bool,
@@ -70,7 +80,7 @@ fn read<T: DeserializeOwned>(directory: &Path, name: &str) -> Result<T> {
     serde_json::from_slice(&bytes).with_context(|| format!("invalid {name}"))
 }
 
-fn approved_plan(directory: &Path) -> Result<Plan> {
+fn approved_plan(directory: &Path) -> Result<(Plan, ReleaseIdentity)> {
     let identity: ReleaseIdentity = read(directory, "release-identity.json")?;
     let plan: Plan = read(directory, "plan.txt")?;
     validate_identity(&identity)?;
@@ -102,11 +112,11 @@ fn approved_plan(directory: &Path) -> Result<Plan> {
             "release plan contains an invalid position, name or version"
         );
     }
-    Ok(plan)
+    Ok((plan, identity))
 }
 
 pub(crate) fn verify_plan(directory: &Path) -> Result<()> {
-    let plan = approved_plan(directory)?;
+    let (plan, _) = approved_plan(directory)?;
     println!(
         "Verified crates.io plan for {} packages",
         plan.publishable_count
@@ -115,18 +125,48 @@ pub(crate) fn verify_plan(directory: &Path) -> Result<()> {
 }
 
 pub(crate) fn verify(directory: &Path) -> Result<()> {
-    let plan = approved_plan(directory)?;
+    let (plan, identity) = approved_plan(directory)?;
     let report: Report = read(directory, "preflight.json")?;
     ensure!(
         report.schema_version == "shipper.preflight.v1"
             && report.plan_id == plan.plan_id
-            && report.outcome.status == "proven"
+            && report.outcome.status == report.finishability
             && !report.outcome.publication_performed
-            && report.finishability == "proven"
             && report.token_detected
-            && report.failed_checks.is_empty()
-            && report.gaps.is_empty(),
-        "preflight did not prove the current plan. Inspect preflight.json before proceeding"
+            && report.failed_checks.is_empty(),
+        "preflight did not satisfy the current plan. Inspect preflight.json before proceeding"
+    );
+
+    let packages = plan
+        .packages
+        .iter()
+        .map(|p| format!("{}@{}", p.name, p.version))
+        .collect::<Vec<_>>();
+    let authority_gap = identity.preflight_authority_policy == "public_owners_unverified"
+        && report.finishability == "not_proven"
+        && report.gaps.len() == 1
+        && exact_evidence(
+            &report.gaps,
+            "ownership_unverified",
+            "not_proven",
+            &packages,
+        );
+    let proven = identity.preflight_authority_policy == "require_proven"
+        && report.finishability == "proven"
+        && report.gaps.is_empty();
+    ensure!(
+        proven || authority_gap,
+        "preflight authority gap has no matching protected approval, or contains other gaps"
+    );
+    ensure!(
+        exact_evidence(&report.proofs, "local_dry_run", "passed", &packages)
+            && !report
+                .proofs
+                .iter()
+                .any(|item| item.id == "local_dry_run_partial")
+            && (!authority_gap
+                || exact_evidence(&report.proofs, "owners_query", "completed", &packages)),
+        "missing or contradictory preflight check evidence"
     );
 
     ensure!(
@@ -147,8 +187,12 @@ pub(crate) fn verify(directory: &Path) -> Result<()> {
             planned.name
         );
         ensure!(
-            checked.ownership_verified && checked.dry_run_passed && !checked.is_new_crate,
-            "missing dry-run or existing-crate ownership evidence for {}",
+            checked.dry_run_passed
+                && checked.dry_run_status == "passed"
+                && !checked.is_new_crate
+                && checked.owners_query_status == "passed"
+                && checked.ownership_verified != authority_gap,
+            "missing dry-run or existing-crate evidence for {}",
             planned.name
         );
         ensure!(
@@ -158,7 +202,7 @@ pub(crate) fn verify(directory: &Path) -> Result<()> {
         );
     }
 
-    // A skipped workspace dry-run can still leave per-package checks true.
+    // Require the actual workspace transcript as well as typed per-package status.
     let evidence = fs::read_to_string(directory.join("preflight_workspace_verify.txt"))
         .context("workspace dry-run evidence is missing")?;
     ensure!(
@@ -166,8 +210,14 @@ pub(crate) fn verify(directory: &Path) -> Result<()> {
         "workspace dry-run did not succeed"
     );
     println!(
-        "Release preflight verified for all {} planned updates",
-        plan.publishable_count
+        "Release preflight accepted for all {} planned updates; authority policy: {}",
+        plan.publishable_count, identity.preflight_authority_policy
     );
     Ok(())
+}
+
+fn exact_evidence(items: &[EvidenceItem], id: &str, status: &str, packages: &[String]) -> bool {
+    let mut matching = items.iter().filter(|item| item.id == id);
+    matches!(matching.next(), Some(item) if item.status == status && item.packages == packages)
+        && matching.next().is_none()
 }

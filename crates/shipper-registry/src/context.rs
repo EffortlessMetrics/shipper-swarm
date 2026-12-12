@@ -356,14 +356,16 @@ impl RegistryClient {
         }
     }
 
-    /// Attempt ownership verification for a crate.
+    /// Query owners without inferring publishing authority from a public response.
     ///
-    /// Returns true when the owners response is valid, or false for an observed
-    /// HTTP 401, 403, or 404 response. Transport failures, malformed owners JSON,
-    /// and other HTTP statuses remain errors.
+    /// Returns false for a valid public owners response and for an observed
+    /// HTTP 401, 403, or 404: none establishes this credential's actor or scope.
+    /// Use `list_owners` for the enumeration result. Transport failures, malformed
+    /// owners JSON, and other HTTP statuses remain errors. The boolean return is
+    /// retained for source compatibility; it never upgrades enumeration to proof.
     pub fn verify_ownership(&self, crate_name: &str, token: &str) -> Result<bool> {
         match self.list_owners(crate_name, token) {
-            Ok(_) => Ok(true),
+            Ok(_) => Ok(false),
             Err(error)
                 if error
                     .downcast_ref::<OwnersHttpStatusError>()
@@ -1428,7 +1430,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_ownership_returns_true_on_success() {
+    fn verify_ownership_does_not_prove_authority_on_success() {
         let owners_json = r#"{"users":[{"id":1,"login":"user1","name":null},{"id":2,"login":"user2","name":null}]}"#;
 
         let (api_base, handle) = with_server(move |req| {
@@ -1444,7 +1446,7 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
         let verified = cli.verify_ownership("demo", "fake-token").expect("verify");
-        assert!(verified);
+        assert!(!verified);
         handle.join().expect("join");
     }
 
@@ -4055,7 +4057,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_ownership_returns_true_with_single_owner() {
+    fn verify_ownership_does_not_prove_authority_with_single_owner() {
         let body = r#"{"users":[{"id":42,"login":"sole-owner","name":"Only Me"}]}"#;
 
         let (api_base, handle) = with_server(move |req| {
@@ -4069,12 +4071,12 @@ mod tests {
         });
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
-        assert!(cli.verify_ownership("demo", "token").expect("verify"));
+        assert!(!cli.verify_ownership("demo", "token").expect("verify"));
         handle.join().expect("join");
     }
 
     #[test]
-    fn verify_ownership_returns_true_with_many_owners() {
+    fn verify_ownership_does_not_prove_authority_with_many_owners() {
         let mut users = Vec::new();
         for i in 0..20 {
             users.push(format!(
@@ -4095,12 +4097,12 @@ mod tests {
         });
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
-        assert!(cli.verify_ownership("demo", "token").expect("verify"));
+        assert!(!cli.verify_ownership("demo", "token").expect("verify"));
         handle.join().expect("join");
     }
 
     #[test]
-    fn verify_ownership_returns_true_even_with_empty_owners_list() {
+    fn verify_ownership_does_not_prove_authority_with_empty_owners() {
         let body = r#"{"users":[]}"#;
 
         let (api_base, handle) = with_server(move |req| {
@@ -4114,8 +4116,8 @@ mod tests {
         });
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
-        // verify_ownership returns true if list_owners succeeds (even if empty)
-        assert!(cli.verify_ownership("demo", "token").expect("verify"));
+        // A successful public response cannot establish the token actor or scope.
+        assert!(!cli.verify_ownership("demo", "token").expect("verify"));
         handle.join().expect("join");
     }
 
@@ -4886,7 +4888,7 @@ mod tests {
     // ── 8. Empty owner list ──────────────────────────────────────────
 
     #[test]
-    fn empty_owners_response_verify_ownership_still_returns_true() {
+    fn empty_owners_response_leaves_publish_authority_unverified() {
         let (api_base, handle) = with_server(|req| {
             let resp = Response::from_string(r#"{"users":[]}"#)
                 .with_status_code(StatusCode(200))
@@ -4898,9 +4900,9 @@ mod tests {
         });
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
-        // verify_ownership returns true when API call succeeds, even if user list is empty
+        // An empty successful enumeration is still no publishing-authority proof.
         let verified = cli.verify_ownership("demo", "token").expect("verify");
-        assert!(verified);
+        assert!(!verified);
         handle.join().expect("join");
     }
 

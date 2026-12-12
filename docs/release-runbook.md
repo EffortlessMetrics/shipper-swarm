@@ -305,7 +305,19 @@ SHIPPER_APPROVAL_RECORD_REF
 SHIPPER_APPROVAL_RECORD_SHA
 SHIPPER_APPROVED_REGISTRY=crates-io
 SHIPPER_APPROVED_AUTH_POSTURE=trusted_publishing|fallback_secret
+SHIPPER_APPROVED_PREFLIGHT_AUTHORITY=require_proven|public_owners_unverified
 ```
+
+The preflight-authority policy defaults to `require_proven`. Public owners
+metadata does not prove that a supplied token can publish. If the release
+owner approves `public_owners_unverified` in the same independent GO record,
+the release consumer permits exactly that remaining ownership gap: every
+selected crate must already exist, have an executed successful owners query
+and workspace dry run, and have a detected token. New or already-published
+versions, skipped checks, other unknowns, mismatched proof arrays and actual
+failures remain blocked. The report retains its factual `not_proven` verdict.
+Set the protected value only from that reviewed decision; a candidate report
+cannot choose its own policy. See the [structured consumer contract](how-to/run-in-github-actions.md).
 
 The tag-time identity job rejects missing values, a changed `shipper/main`, a
 tag/version/SHA/tree mismatch, a changed 13-crate package graph, a missing or
@@ -326,8 +338,8 @@ The release-authority coordination issues consume this contract as follows:
 
 - `EffortlessMetrics/shipper#476` records the approved version, SHA, tree,
   approval-record identifier, registry posture, auth posture, workflow
-  definition identity, reviewed release notes, and binary dependency before
-  marking rehearsal/GO readiness.
+  definition identity, preflight-authority policy, reviewed release notes,
+  and binary dependency before marking rehearsal/GO readiness.
 - `EffortlessMetrics/shipper#477` refuses tag/publication/resume unless those
   fields are present and the tag-time identity gate, reversible release gate,
   exact four-platform binary matrix, reviewed-note binding, and exact public
@@ -400,8 +412,9 @@ and identity digests again after preflight.
 Retain `release-identity.json`, `plan.txt`, the authentication evidence,
 `preflight.json`, `preflight_workspace_verify.txt` and the isolated
 `preflight-only-*.events.jsonl` log. Require `cargo xtask verify-release-preflight`
-to confirm a proven verdict and the workspace dry run. A completed report
-can describe a failure. Rehearsal creates no publish state or receipt.
+to accept the factual verdict under the approved identity's authority policy
+and confirm the executed workspace dry run and exact proof package set.
+A completed report can describe a failure. Rehearsal creates no publish state or receipt.
 The separate binaries run retains the reversible policy evidence.
 
 ### Binary matrix
@@ -452,14 +465,15 @@ used the wrong operating-system runner.
 From a clean checkout of the approved release-authority commit, use GitHub
 CLI with Actions read access. Set `BINARY_RUN_ID` and `BINARY_ATTEMPT` from
 the completed public `mode=binaries` run. Use a new private directory outside
-the checkout for `EVIDENCE_DIR`. Read the seven identity fields from the
-independent release record. Do not derive approval from the run under review.
+the checkout for `EVIDENCE_DIR`. Read the identity fields and preflight-authority
+policy from the independent release record. Do not derive approval from the run under review.
 
 ```bash
 set -eu
 export APPROVED_SHA="$RELEASE_SHA" APPROVED_TREE="$RELEASE_TREE"
 export APPROVED_VERSION="$VERSION" APPROVED_REGISTRY=crates-io
 export APPROVAL_RECORD_REF APPROVAL_RECORD_SHA APPROVED_AUTH_POSTURE
+export APPROVED_PREFLIGHT_AUTHORITY="${APPROVED_PREFLIGHT_AUTHORITY:?set from the independent GO record}"
 manifest="${EVIDENCE_DIR:?}/reviewed-binaries.json"
 test ! -e "$manifest"
 python -IB scripts/release/reviewed_binaries.py inspect \

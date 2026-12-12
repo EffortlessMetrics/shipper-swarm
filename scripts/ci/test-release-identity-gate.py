@@ -50,7 +50,7 @@ def gate_step(workflow, consumer):
                     assert value == "${{ needs.release-identity-gate.outputs." + key.lower() + " }}"
                 else:
                     raise AssertionError(f"unrecognized gate environment input: {key}")
-    for output in ["approved_sha", "approved_tree", "approved_version", "approval_record_ref", "approval_record_sha", "approved_registry", "approved_auth_posture"]:
+    for output in ["approved_sha", "approved_tree", "approved_version", "approval_record_ref", "approval_record_sha", "approved_registry", "approved_auth_posture", "approved_preflight_authority"]:
         script = script.replace("${{ needs.release-identity-gate.outputs." + output + " }}", "$" + output.upper())
     assert "${{" not in script, "unrecognized workflow expression in exercised step"
     return script, environment
@@ -76,9 +76,9 @@ def test_protected_handoff(workflow):
                     "APPROVED_TREE": "APPROVED_RELEASE_TREE",
                     "APPROVED_VERSION": "APPROVED_RELEASE_VERSION"}
     assert "    environment: release\n" in env
-    assert dict(re.findall(r"^      ([A-Z_]+): (.+)$", env, re.M)) == {
-        key: "${{ vars.SHIPPER_" + source_names.get(key, key) + " }}" for key in fields
-    }
+    expected_env = {key: "${{ vars.SHIPPER_" + source_names.get(key, key) + " }}" for key in fields}
+    expected_env["APPROVED_PREFLIGHT_AUTHORITY"] = "${{ vars.SHIPPER_APPROVED_PREFLIGHT_AUTHORITY || 'require_proven' }}"
+    assert dict(re.findall(r"^      ([A-Z_]+): (.+)$", env, re.M)) == expected_env
     bind, checkout = steps.split("      - uses: actions/checkout@", 1)
     assert bind.startswith("      - name: Bind workflow and request to protected approval\n")
     assert "          ref: ${{ env.APPROVED_SHA }}\n" in checkout.split("\n      - ", 1)[0]
@@ -103,7 +103,7 @@ def test_protected_handoff(workflow):
         for key, name in requested.items()
     }
     assert "${{" not in script
-    protected = dict(fields, GITHUB_SHA=fields["APPROVED_SHA"], GITHUB_WORKFLOW_SHA=fields["APPROVED_SHA"])
+    protected = dict(fields, APPROVED_PREFLIGHT_AUTHORITY="require_proven", GITHUB_SHA=fields["APPROVED_SHA"], GITHUB_WORKFLOW_SHA=fields["APPROVED_SHA"])
     matches = {key: protected[name] for key, name in requested.items()}
 
     def check(values, success):
@@ -113,6 +113,9 @@ def test_protected_handoff(workflow):
         assert "fixture-sensitive" not in result.stdout + result.stderr
 
     check({**protected, **matches}, True)
+    check({**protected, **matches, "APPROVED_PREFLIGHT_AUTHORITY": "public_owners_unverified"}, True)
+    for policy in ("", "unknown", "public_owners_unverified\nextra"):
+        check({**protected, **matches, "APPROVED_PREFLIGHT_AUTHORITY": policy}, False)
     check({**protected, **dict.fromkeys(requested, "")}, True)
     for key in fields:
         check({**protected, **matches, key: ""}, False)
@@ -224,6 +227,7 @@ print('{"fixture_plan": true}')
             "APPROVED_SHA": sha, "APPROVED_TREE": tree, "APPROVED_VERSION": "0.5.0",
             "APPROVAL_RECORD_REF": "fixture#477", "APPROVAL_RECORD_SHA": "fixture-record",
             "APPROVED_REGISTRY": "crates-io", "APPROVED_AUTH_POSTURE": "trusted_publishing",
+            "APPROVED_PREFLIGHT_AUTHORITY": "require_proven",
         })
         env.update(step_environment)
         if drift in ("APPROVED_SHA", "APPROVED_TREE"):
@@ -435,6 +439,10 @@ def test_release_preflight(workflow, xtask):
         # registry, token, Cargo or publication command can be reached.
         shims = r'''
 shipper() {
+    if [[ "$1" == "publish" ]]; then
+        printf 'upload\n' >> "$PUBLISH_LEDGER"
+        return 0
+    fi
     [[ "$*" == "preflight --registry crates-io --state-dir .shipper --policy safe --strict-ownership --verify-mode workspace --preflight-only --format json" ]] || exit 81
     [[ "$CARGO_REGISTRY_TOKEN" == "fixture" ]] || exit 82
     printf '%s\n' "$REPORT"
@@ -458,7 +466,7 @@ elif [[ "$CASE" == "changed_plan" ]]; then
     printf ' ' >> .shipper/plan.txt
 fi
 export CARGO_REGISTRY_TOKEN="$SELECTED"
-""", script(auth), script(title)])
+""", script(auth), script(title), "shipper publish"])
         cases = [
             "pass", "fallback", "auth_drift", "missing_token", "blank_token", "nonzero", "malformed",
             "empty", "trailing", "failed", "not_proven", "status", "schema", "plan_id",
@@ -467,6 +475,10 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
             "dry_run", "new", "owner", "missing_workspace", "failed_workspace", "stale", "retained",
             "api", "index", "bad_sha", "bad_tree", "bad_auth", "bad_record", "both_reversed",
             "late_config", "changed_identity", "changed_plan", "skipped", "package_skipped",
+            "missing_status", "skipped_status", "unknown_status", "failed_status", "missing_proof", "contradictory_proof",
+            "missing_owners_query", "authority_gap_allowed", "authority_gap_default", "authority_gap_other",
+            "authority_gap_wrong_packages", "authority_gap_missing_query", "authority_gap_skipped_dry_run",
+            "authority_gap_verified", "authority_gap_bad_policy", "authority_gap_duplicate", "authority_gap_proven",
         ]
         for case in cases:
             with tempfile.TemporaryDirectory(prefix="shipper-preflight-") as temp:
@@ -483,10 +495,51 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
                             registry=dict(name="crates-io", api_base="https://crates.io"),
                             publishable_count=len(packages))
                 checked = [dict(**p, already_published=False, is_new_crate=False, dry_run_passed=True,
-                                ownership_verified=True, dry_run_output=summary) for p in packages]
+                                ownership_verified=True, owners_query_status="passed", dry_run_status="passed", dry_run_output=summary) for p in packages]
                 report = dict(schema_version="shipper.preflight.v1", plan_id=plan["plan_id"],
                               finishability="proven", token_detected=True, failed_checks=[], gaps=[], dry_run_output=summary,
-                              outcome=dict(status="proven", publication_performed=False), packages=checked)
+                              outcome=dict(status="proven", publication_performed=False), packages=checked,
+                              proofs=[dict(id="local_dry_run", status="passed", packages=[p["name"] + "@" + p["version"] for p in packages]),
+                                      dict(id="owners_query", status="completed", packages=[p["name"] + "@" + p["version"] for p in packages])])
+                if case.startswith("authority_gap_"):
+                    identity["preflight_authority_policy"] = "public_owners_unverified"
+                    report["finishability"] = report["outcome"]["status"] = "not_proven"
+                    for package in checked:
+                        package["ownership_verified"] = False
+                    report["gaps"] = [dict(id="ownership_unverified", status="not_proven",
+                                           packages=[p["name"] + "@" + p["version"] for p in packages])]
+                    if case == "authority_gap_default":
+                        del identity["preflight_authority_policy"]
+                    elif case == "authority_gap_other":
+                        report["gaps"].append(dict(id="unknown_gap", status="not_proven", packages=[]))
+                    elif case == "authority_gap_wrong_packages":
+                        report["gaps"][0]["packages"].pop()
+                    elif case == "authority_gap_missing_query":
+                        checked[0]["owners_query_status"] = "unknown"
+                    elif case == "authority_gap_skipped_dry_run":
+                        checked[0]["dry_run_status"] = "skipped"
+                        checked[0]["dry_run_passed"] = False
+                    elif case == "authority_gap_verified":
+                        checked[0]["ownership_verified"] = True
+                    elif case == "authority_gap_bad_policy":
+                        identity["preflight_authority_policy"] = "allow_any_gap"
+                    elif case == "authority_gap_duplicate":
+                        report["gaps"].append(report["gaps"][0].copy())
+                    elif case == "authority_gap_proven":
+                        report["finishability"] = report["outcome"]["status"] = "proven"
+                        report["gaps"] = []
+                        for package in checked:
+                            package["ownership_verified"] = True
+                if case == "missing_status":
+                    del checked[0]["dry_run_status"]
+                elif case in ("skipped_status", "unknown_status", "failed_status"):
+                    checked[0]["dry_run_status"] = case.removesuffix("_status")
+                elif case == "missing_proof":
+                    report["proofs"].pop(0)
+                elif case == "contradictory_proof":
+                    report["proofs"].append(dict(report["proofs"][0], status="skipped"))
+                elif case == "missing_owners_query":
+                    del checked[0]["owners_query_status"]
                 if case in ("failed", "not_proven"):
                     report["finishability"] = report["outcome"]["status"] = case
                 elif case == "status":
@@ -550,6 +603,7 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
                     assert shasum, "release gate tests need sha256sum or shasum"
                     write_executable(state / "sha256sum", f'#!/bin/sh\nexec {shlex.quote(shasum)} -a 256 "$@"\n')
                 env = dict(PATH=str(state), XTASK=str(xtask), SELECTED=selected, CASE=case, RUNNER_TEMP=temp,
+                           PUBLISH_LEDGER=str(Path(temp) / "publish-ledger"),
                            OTHER_IDENTITY=json.dumps(dict(identity, approved_tree="d" * 40)),
                            APPROVED_AUTH_POSTURE=identity["auth_posture"],
                            TOKEN_MINTED=str(case not in ("auth_drift", "missing_token", "fallback")).lower(),
@@ -559,8 +613,9 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
                            CLI_EXIT="1" if case == "nonzero" else "0")
                 result = subprocess.run([bash, "--noprofile", "--norc", "-c", command], cwd=temp,
                                         env=env, text=True, capture_output=True, timeout=10)
-                assert (result.returncode == 0) == (case in ("pass", "fallback")), (name, case, result)
+                assert (result.returncode == 0) == (case in ("pass", "fallback", "authority_gap_allowed")), (name, case, result)
                 assert result.returncode not in (81, 82, 83), (name, case, result)
+                assert (Path(temp) / "publish-ledger").exists() == (case in ("pass", "fallback", "authority_gap_allowed")), (name, case, result)
                 if case in ("auth_drift", "missing_token", "blank_token", "stale", "retained",
                             "api", "index", "wrong_registry", "late_config", "bad_record", "bad_sha",
                             "bad_tree", "bad_auth", "plan_count", "both_reversed"):

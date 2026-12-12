@@ -2112,7 +2112,7 @@ mod tests {
                     ),
                     (
                         "/api/v1/crates/demo".to_string(),
-                        vec![(404, "{}".to_string())],
+                        vec![(200, "{}".to_string())],
                     ),
                     (
                         "/api/v1/crates/demo/owners".to_string(),
@@ -2139,7 +2139,7 @@ mod tests {
                 reporter
                     .warns
                     .iter()
-                    .any(|w| w.contains("owners preflight failed"))
+                    .any(|w| w.contains("owners query failed"))
             );
 
             let seen = server.seen.lock().expect("lock");
@@ -2293,7 +2293,7 @@ mod tests {
                 reporter
                     .infos
                     .iter()
-                    .any(|i| i.contains("new crate, skipping ownership check"))
+                    .any(|i| i.contains("new crate, no owners query is applicable"))
             );
             // #106 PR 1: preflight must stamp PublishRegime::FirstPublish
             // on the plan so the downstream publish retry loop can
@@ -2668,8 +2668,8 @@ mod tests {
             .expect("preflight 2");
             assert_eq!(
                 rep2.finishability,
-                Finishability::Proven,
-                "fresh_audit must reflect current registry state, not cached"
+                Finishability::NotProven,
+                "fresh audit records current queries without treating public owners as authority"
             );
             assert!(!rep2.packages[0].is_new_crate);
             server2.join();
@@ -5071,7 +5071,9 @@ mod tests {
             is_new_crate,
             auth_type: Some(AuthType::Token),
             ownership_verified: true,
+            owners_query_status: crate::types::PreflightCheckStatus::Passed,
             dry_run_passed: true,
+            dry_run_status: crate::types::PreflightCheckStatus::Passed,
             dry_run_output: None,
         }
     }
@@ -5117,7 +5119,9 @@ mod tests {
                 is_new_crate: false,
                 auth_type: Some(AuthType::Token),
                 ownership_verified: true,
+                owners_query_status: crate::types::PreflightCheckStatus::Passed,
                 dry_run_passed: true,
+                dry_run_status: crate::types::PreflightCheckStatus::Passed,
                 dry_run_output: None,
             }],
             timestamp: Utc::now(),
@@ -5146,7 +5150,9 @@ mod tests {
                 is_new_crate: false,
                 auth_type: Some(AuthType::Token),
                 ownership_verified: true,
+                owners_query_status: crate::types::PreflightCheckStatus::Passed,
                 dry_run_passed: true,
+                dry_run_status: crate::types::PreflightCheckStatus::Passed,
                 dry_run_output: None,
             }],
             timestamp: Utc::now(),
@@ -5170,7 +5176,9 @@ mod tests {
                 is_new_crate: true,
                 auth_type: Some(AuthType::Token),
                 ownership_verified: false,
+                owners_query_status: crate::types::PreflightCheckStatus::Unknown,
                 dry_run_passed: true,
+                dry_run_status: crate::types::PreflightCheckStatus::Passed,
                 dry_run_output: None,
             }],
             timestamp: Utc::now(),
@@ -5194,7 +5202,9 @@ mod tests {
                 is_new_crate: false,
                 auth_type: Some(AuthType::Token),
                 ownership_verified: true,
+                owners_query_status: crate::types::PreflightCheckStatus::Passed,
                 dry_run_passed: false,
+                dry_run_status: crate::types::PreflightCheckStatus::Failed,
                 dry_run_output: None,
             }],
             timestamp: Utc::now(),
@@ -5214,7 +5224,9 @@ mod tests {
             is_new_crate: true,
             auth_type: Some(AuthType::Token),
             ownership_verified: true,
+            owners_query_status: crate::types::PreflightCheckStatus::Passed,
             dry_run_passed: true,
+            dry_run_status: crate::types::PreflightCheckStatus::Passed,
             dry_run_output: None,
         };
 
@@ -5249,6 +5261,38 @@ mod tests {
     }
 
     // Integration tests for preflight scenarios
+
+    #[test]
+    #[serial]
+    fn preflight_empty_plan_preserves_executed_workspace_failure() {
+        for (exit, expected) in [
+            ("1", Finishability::Failed),
+            ("0", Finishability::NotProven),
+        ] {
+            let td = tempdir().expect("tempdir");
+            let bin = td.path().join("bin");
+            write_fake_tools(&bin);
+            with_test_env(
+                &bin,
+                vec![("SHIPPER_CARGO_EXIT", Some(exit.to_string()))],
+                || {
+                    let mut ws = planned_workspace(td.path(), "http://127.0.0.1:9".to_string());
+                    ws.plan.packages.clear();
+                    let mut opts = default_opts(PathBuf::from(".shipper"));
+                    opts.allow_dirty = true;
+                    opts.skip_ownership_check = true;
+                    let report = run_preflight(&ws, &opts, &mut CollectingReporter::default())
+                        .expect("preflight");
+                    assert!(report.packages.is_empty());
+                    assert_eq!(report.finishability, expected);
+                    let events = fs::read_to_string(td.path().join(".shipper/events.jsonl"))
+                        .expect("events");
+                    let status = if exit == "1" { "failed" } else { "passed" };
+                    assert!(events.contains(&format!(r#""status":"{status}""#)));
+                },
+            );
+        }
+    }
 
     #[test]
     #[serial]
@@ -5458,7 +5502,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn preflight_finishability_proven_with_all_checks_pass() {
+    fn preflight_public_owners_query_does_not_prove_authority() {
         let td = tempdir().expect("tempdir");
         let bin = td.path().join("bin");
         write_fake_tools(&bin);
@@ -5496,9 +5540,13 @@ mod tests {
                 let report = run_preflight(&ws, &opts, &mut reporter).expect("preflight");
 
                 assert_eq!(report.packages.len(), 1);
-                assert!(report.packages[0].ownership_verified);
+                assert!(!report.packages[0].ownership_verified);
+                assert_eq!(
+                    report.packages[0].owners_query_status,
+                    crate::types::PreflightCheckStatus::Passed
+                );
                 assert!(report.packages[0].dry_run_passed);
-                assert_eq!(report.finishability, Finishability::Proven);
+                assert_eq!(report.finishability, Finishability::NotProven);
                 server.join();
             },
         );
@@ -5536,8 +5584,13 @@ mod tests {
                 let mut reporter = CollectingReporter::default();
                 let report = run_preflight(&ws, &opts, &mut reporter).expect("preflight");
 
-                // dry_run_passed should be true (skipped), not false (cargo would have failed)
-                assert!(report.packages[0].dry_run_passed);
+                // A skipped verification is neither an executed pass nor a failure.
+                assert!(!report.packages[0].dry_run_passed);
+                assert_eq!(
+                    report.packages[0].dry_run_status,
+                    crate::types::PreflightCheckStatus::Skipped
+                );
+                assert_eq!(report.finishability, Finishability::NotProven);
                 // ownership_verified should be false (skipped by Fast policy)
                 assert!(!report.packages[0].ownership_verified);
                 // Finishability is NotProven because ownership unverified
@@ -5638,8 +5691,12 @@ mod tests {
 
                 // All checks ran
                 assert!(report.packages[0].dry_run_passed);
-                assert!(report.packages[0].ownership_verified);
-                assert_eq!(report.finishability, Finishability::Proven);
+                assert!(!report.packages[0].ownership_verified);
+                assert_eq!(
+                    report.packages[0].owners_query_status,
+                    crate::types::PreflightCheckStatus::Passed
+                );
+                assert_eq!(report.finishability, Finishability::NotProven);
                 server.join();
             },
         );
@@ -5676,8 +5733,13 @@ mod tests {
                 let mut reporter = CollectingReporter::default();
                 let report = run_preflight(&ws, &opts, &mut reporter).expect("preflight");
 
-                // dry_run_passed is true because verify_mode=None skips it
-                assert!(report.packages[0].dry_run_passed);
+                // A skipped verification is neither an executed pass nor a failure.
+                assert!(!report.packages[0].dry_run_passed);
+                assert_eq!(
+                    report.packages[0].dry_run_status,
+                    crate::types::PreflightCheckStatus::Skipped
+                );
+                assert_eq!(report.finishability, Finishability::NotProven);
                 assert!(
                     reporter
                         .infos
