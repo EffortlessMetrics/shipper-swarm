@@ -359,12 +359,41 @@ class BinaryProof(unittest.TestCase):
                                                  TARGET=target, TEST_LINES=lines, STATUS=str(status))
                     self.assertEqual(result.returncode == 0, count >= needed and not status, result.stderr)
 
+    def test_candidate_runs_serial_supervision_on_both_macos_hosts(self):
+        (self.repo / "target").mkdir(exist_ok=True)
+        step = "Check process supervision and interruption"
+        cases = ("timeout_kills_owned_descendants_without_waiting_for_inherited_pipes",
+                 "escaped_inherited_pipe_returns_typed_cleanup_failure_within_allowance",
+                 "repeated_cleanup_reaps_children_and_releases_pipes_without_reader_threads")
+        stub = r'''
+cargo() {
+    [[ "$*" == "test --locked --offline -p shipper-core --lib ops::process::timeout:: -- --test-threads=1" ]] || return 93
+    printf '%s' "$TEST_LINES"
+    return "$STATUS"
+}
+'''
+        for target in ("aarch64-apple-darwin", "x86_64-apple-darwin"):
+            for count, status in ((2, 0), (3, 1), (3, 0)):
+                (self.repo / "target/native-tests.txt").unlink(missing_ok=True)
+                lines = "".join(f"test ops::process::timeout::cleanup_tests::{case} ... ok\n"
+                                for case in cases[:count])
+                with self.subTest(target=target, count=count, status=status):
+                    result = self.candidate_step(step, prefix=stub, TARGET=target,
+                                                 TEST_LINES=lines, STATUS=str(status))
+                    self.assertEqual(result.returncode == 0, count == len(cases) and not status, result.stderr)
+        # Stock macOS Bash 3.2 treats an empty array as unset under nounset.
+        script = workflow_step(step, ROOT / ".github/workflows/native-candidate.yml")
+        self.assertNotRegex(script, r"(?m)^\s*\w+=\(\)\s*$")
+
     def test_candidate_requires_native_supervision_and_both_windows_schedulers(self):
         (self.repo / "target").mkdir(exist_ok=True)
         step = "Check process supervision and interruption"
         windows = "test ops::process::timeout::windows_tests::bounded_windows_supervision_has_an_external_watchdog ... ok"
         stub = r'''
-cargo() { printf '%s\n' "$TEST_LINES"; }
+cargo() {
+    [[ "$*" == "test --locked --offline -p shipper-core --lib ops::process::timeout:: -- --test-threads=1 --show-output" ]] || return 93
+    printf '%s\n' "$TEST_LINES"
+}
 python() {
     if [[ "$2" == scripts/ci/check-windows-publish-interruption.py ]]; then
         [[ "$4" == "target/$TARGET/release/shipper.exe" ]] || exit 91
