@@ -276,7 +276,12 @@ fn spawn_bounded_registry(statuses: Vec<u16>, expected_requests: usize) -> Bound
                 .copied()
                 .or_else(|| statuses.last().copied())
                 .unwrap_or(404);
-            let response = Response::from_string("{}")
+            let body = if req.url().ends_with("/owners") {
+                r#"{"users":[]}"#
+            } else {
+                "{}"
+            };
+            let response = Response::from_string(body)
                 .with_status_code(StatusCode(status))
                 .with_header(
                     Header::from_bytes("Content-Type", "application/json").expect("header"),
