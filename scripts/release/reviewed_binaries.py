@@ -68,10 +68,11 @@ def instant(value):
 
 def check_dispatch(context, sha, run_id, attempt):
     ref = context["workflow_ref"]
+    prefix = f"{REPOSITORY}/{WORKFLOW}@"
     require(context["repository"] == REPOSITORY and context["workflow_sha"] == sha
             and context["event"] == "workflow_dispatch" and context["mode"] == "binaries"
             and context["run_id"] == run_id and context["run_attempt"] == attempt
-            and re.fullmatch(re.escape(f"{REPOSITORY}/{WORKFLOW}@refs/") + r"(heads|tags)/\S+", ref),
+            and (ref == prefix + sha or re.fullmatch(re.escape(prefix) + r"refs/(heads|tags)/\S+", ref)),
             "wrong binary dispatch or workflow identity")
 
 
@@ -206,7 +207,8 @@ def inspect(run_id, attempt, identity, scratch):
     summary = decode(retained["release-binary-smoke.json"])
     context = summary.pop("dispatch")
     check_dispatch(context, sha, run_id, attempt)
-    require(context["workflow_ref"].split("@refs/", 1)[1].split("/", 1)[1] == run["head_branch"],
+    ref = context["workflow_ref"].split("@", 1)[1]
+    require(run["head_branch"] in ((None, sha) if ref == sha else (ref.split("/", 2)[2],)),
             "binary workflow ref does not match the run")
 
     for target in targets:

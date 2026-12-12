@@ -627,44 +627,138 @@ Do not create a new tag or start a fresh publish workflow to recover an interrup
 
 ## 10. Verify and close the release
 
-After publication:
+Use this path after a normal publication **and** after a successful resume.
+The resume job ends at checkpoint upload. Its exit code alone cannot establish
+that the package train, public installation or GitHub Release is complete.
+
+Only the release operator in `EffortlessMetrics/shipper` may take the write
+steps below, after [#476's explicit GO](https://github.com/EffortlessMetrics/shipper/issues/476)
+for this exact source and [#477's publication decision](https://github.com/EffortlessMetrics/shipper/issues/477).
+Wait for the producing workflow to finish. Keep other operators and workflows
+quiescent. Never start another publication or create a tag to retry finalization.
+
+### Select the completed checkpoint
+
+Use a clean Linux checkout of the approved public commit, Python 3.11 or
+newer, GitHub CLI with Actions read access and visibility into drafts, curl,
+jq and Rust. Keep the [approved source, policy and binary values](#approve-the-retained-archives)
+from the independent handoff. Use the **annotated tag object ID** recorded
+at tag push as `RELEASE_TAG_OID`. It differs from the commit ID. Keep the
+recorded `WORKFLOW_REF` and `WORKFLOW_SHA` from the binary and resume
+dispatches. The preparation tag must still resolve to the approved commit.
+
+Create `$EVIDENCE_DIR/checkpoints.txt` outside the checkout from the reviewed
+publication and resume summaries. Include every accepted `shipper-state-final`
+in chronological order, one `RUN_ID:1:ARTIFACT_ID:sha256:HEX` per line.
+Omit the resume retry limit. Check each predecessor against the recovery
+record and confirm that the final invocation completed the full plan. A
+failed downstream install or release job can leave a successful train.
+
+### Verify without writing to either service
+
+Run this Bash block from the checkout root before each decision. Use a new
+evidence directory for every pass so a failed check cannot reuse an old report.
 
 ```bash
-cargo install shipper --version "$VERSION" --locked
-shipper --version
-shipper doctor --help
-shipper plan --help
-shipper publish --help
-shipper resume --help
-```
-
-Verify:
-
-- all 13 crate versions are visible on crates.io;
-- the facade installs from crates.io;
-- the installed version and help surfaces are correct;
-- GitHub Release contains the four expected binaries and checksums;
-- final `.shipper` plan, preflight, events, state, receipt, auth evidence, and policy reports are retained;
-- no credential value appears in logs or committed evidence;
-- the readiness record includes the final tag, workflow runs, artifacts, and carry-over.
-
-While the reviewed evidence is still valid, compare the public assets to the
-retained manifest from the approval step. Use a fresh approved checkout with
-the same seven exported values, the independent approval digest and an empty
-staging path. Review the full release listing separately for unexpected assets
-and verify the final state bundle.
-
-```bash
-set -eu
+set -euo pipefail
+umask 077
 export APPROVED_BINARY_SET="${SHIPPER_APPROVED_BINARY_SET:?}"
-stage=target/reviewed-binaries
-test ! -e "$stage"
-mkdir -p "$stage"
-cp "${EVIDENCE_DIR:?}/reviewed-binaries.json" "$stage/"
-gh release download "v$VERSION" --repo EffortlessMetrics/shipper --dir "$stage" \
-  --pattern 'shipper-x86_64-*' --pattern 'shipper-aarch64-*'
-python -IB scripts/release/reviewed_binaries.py verify
+export WORKFLOW_REF WORKFLOW_SHA
+pass="$(mktemp -d "${EVIDENCE_DIR:?}/finalization.XXXXXXXX")"
+args=()
+while IFS= read -r key || [[ -n "$key" ]]; do
+  args+=(--checkpoint "$key")
+done < "$EVIDENCE_DIR/checkpoints.txt"
+rc=0
+python3 -IB scripts/release/verify_finalization.py \
+  --tag-oid "${RELEASE_TAG_OID:?}" --output "$pass/result" "${args[@]}" || rc=$?
+report="$pass/result/finalization.json"
+[[ "$rc" == 0 || "$rc" == 2 ]] && [[ -s "$report" ]] || exit 1
+jq -e '{operation_id, identity, workflow, tag_oid, checkpoints, release}' "$report"
+sha256sum "$report"
 ```
+
+Exit 1 or a missing report means **stop**. Investigate changed refs, missing
+or expired evidence, conflicting assets, or unavailable services. Exit 2
+with a report identifies a missing operation. Exit 0 requires a published
+release and a fresh public download of every reviewed file.
+
+The verifier rechecks the producer, checkpoint digests, identity, token
+minting and fallback use, journal prefix and cumulative attempts. It runs
+the approved preflight validator and `shipper status --durable` against the
+retained files. It derives the ordered packages and dependency edges again
+from the approved checkout and compares them with the retained plan. It
+checks all 13 unyanked sparse-index entries, resolves their exact versions
+together, compares the checksums and installs the locked facade into a fresh
+root. It records the version and hashes of the binary and six help outputs.
+Confirm the owners and registry posture against the approved record separately.
+
+### Complete only the missing operation
+
+Inspect the new report and the release listing before acting. Compare the
+notes and source against the approval. Independently record the exact
+`REVIEWED_REPORT_SHA256` and `REVIEWED_OPERATION` from that review. Confirm
+the protected approval is still current. Run the following Bash block in
+the same shell. The read-only recheck must exit 0 with the same report,
+source, producer attempts, checkpoint bytes, unyanked versions, unexpired
+approved files and live release ID and assets. It never replaces a
+conflicting file. After each operation,
+including a partial upload or a lost response, return to the read-only check
+above. Stop if another actor has changed the release.
+
+```bash
+set -euo pipefail
+repo=EffortlessMetrics/shipper
+tag="v${APPROVED_VERSION:?}"
+notes="RELEASE_NOTES_${tag}.md"
+report="${pass:?}/result/finalization.json"
+op="$(jq -er '.release.operation' "$report")"
+[[ "$op" == "${REVIEWED_OPERATION:?}" ]]
+python3 -IB scripts/release/verify_finalization.py \
+  --tag-oid "${RELEASE_TAG_OID:?}" --output "$pass/result" "${args[@]}" \
+  --recheck "${REVIEWED_REPORT_SHA256:?}" --operation "$op"
+[[ "$(sha256sum "$report" | cut -d' ' -f1)" == "$REVIEWED_REPORT_SHA256" ]]
+[[ "$(jq -er '.notes_sha256' "$report")" == "$(sha256sum "$notes" | cut -d' ' -f1)" ]]
+case "$op" in
+  create_draft)
+    gh release create "$tag" --repo "$repo" --verify-tag --draft \
+      --target "$APPROVED_SHA" --title "Shipper $tag" --notes-file "$notes"
+    ;;
+  upload_missing)
+    jq -er '.release.missing[]' "$report" > "$pass/missing"
+    files=()
+    while IFS= read -r name; do
+      [[ "$name" == shipper-* && "$name" != */* ]]
+      file="$pass/result/assets/$name"
+      sha="$(jq -er --arg name "$name" '.reviewed_assets[$name]' "$report")"
+      [[ "$sha" == "$(sha256sum "$file" | cut -d' ' -f1)" ]]
+      files+=("$file")
+    done < "$pass/missing"
+    gh release upload "$tag" --repo "$repo" "${files[@]}"
+    ;;
+  publish_draft)
+    id="$(jq -er '.release.release_id' "$report")"
+    [[ "$id" =~ ^[1-9][0-9]*$ ]]
+    gh api --method PATCH "repos/$repo/releases/$id" -F draft=false
+    ;;
+  complete)
+    printf 'Retain %s for the release record.\n' "$report"
+    ;;
+  *) exit 1 ;;
+esac
+```
+
+If the push job attached `shipper-release-state.tar.gz`, the verifier also
+compares its members with the final checkpoint. Keep raw recovery files
+private during manual completion. Do not upload the checkpoint, its manifest
+or additional diagnostics as release assets.
+
+Retain the complete chain, plan, preflight, events, state, receipt,
+reconciliation, sanitized auth evidence and policy, package and semver reports.
+Keep each operation ID, provider artifact IDs and digests, approved manifest,
+public file hashes and final install results with the release record. Report
+only sanitized evidence in #477. After a final `complete` readback, hand
+factual documentation updates and history backfill to #479.
 
 ## 11. Backfill release authority into swarm
 
