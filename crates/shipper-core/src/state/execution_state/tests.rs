@@ -297,6 +297,7 @@ fn load_receipt_recovers_only_implicit_v040_partial_outcomes() -> Result<()> {
         let result = load_receipt(dir.path())?
             .context("receipt")?
             .execution_result;
+        assert_eq!(migrate_receipt(&path)?.execution_result, result);
         assert_eq!(fs::read(&path)?, bytes, "never rewrite retained evidence");
         Ok(result)
     };

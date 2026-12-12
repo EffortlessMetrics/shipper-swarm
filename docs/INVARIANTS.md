@@ -42,11 +42,15 @@ the current receipt's `evidence.attempts` lists just one call. Readiness and
 reconciliation poll counts measure registry observations separately.
 A Pending package with no matching journal row has zero attempts. A positive
 count in that position blocks admission even with a higher retry limit.
+Retryable and permanent failures with a positive count require a numbered
+attempt. A package start alone cannot justify another registry check or
+Cargo invocation for such a failure.
 
 Shipper 0.4.0 also counted another pass through its visibility loop after
 a successful upload. Replay recognizes the old Cargo output and readiness
-events followed by a timeout, matching retry schedule, wait, backoff and
-new readiness check. The old count survives without creating extra Cargo
+events followed by a timeout or the parallel runner's `readiness check failed`
+error, a matching retry schedule, wait, backoff and new readiness check.
+The old count survives without creating extra Cargo
 history. Shipper 0.4.0 omitted the receipt result, so Shipper reconstructs
 partial failure from its nonterminal receipt rows and checks that result
 against the journal. It preserves the original receipt bytes.
@@ -67,6 +71,8 @@ execution start cannot excuse drift. If several executions share the same
 plan, start time and result, their histories must agree on the counts.
 When an old count predates the available journal, the retained state can
 confirm it only if no later numbered attempt could have changed it.
+Preserve the original files before offline recovery. Rebuilding from a
+journal that starts after an upload cannot restore that earlier count.
 
 If `shipper status --durable` reports
 `evidence_disagreement`, preserve the files and inspect the journal before

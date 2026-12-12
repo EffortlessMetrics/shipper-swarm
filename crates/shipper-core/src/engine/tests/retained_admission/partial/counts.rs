@@ -256,10 +256,6 @@ fn historical_count_survives_an_interrupted_precheck() -> Result<()> {
                 class: ErrorClass::Ambiguous,
                 message: "prior upload".into(),
             },
-            PackageState::Failed {
-                class: ErrorClass::Retryable,
-                message: "connection reset".into(),
-            },
         ] {
             let mut fixture = Fixture::new(parallel, false);
             fixture.opts.readiness.enabled = true;
@@ -273,7 +269,8 @@ fn historical_count_survives_an_interrupted_precheck() -> Result<()> {
             // state has not changed at this boundary.
             fixture.registry.respond_with(&[200]);
             let retained = fixture.snapshot()?;
-            let _ = invoke(&fixture, Entry::Resume, &fixture.opts, &mut supplied);
+            invoke(&fixture, Entry::Resume, &fixture.opts, &mut supplied)?;
+            ensure!(fixture.registry.hits() == 1 && fixture.cargo_calls() == 0);
             let path = events::events_path(&fixture.state_dir);
             let log = events::EventLog::read_from_file(&path)?;
             let mut prefix = events::EventLog::new();
@@ -293,17 +290,8 @@ fn historical_count_survives_an_interrupted_precheck() -> Result<()> {
             fixture.restore(&retained)?;
             fs::write(&path, [])?;
             prefix.write_to_file(&path)?;
-            let retry = matches!(
-                prior,
-                PackageState::Failed {
-                    class: ErrorClass::Retryable,
-                    ..
-                }
-            );
             fixture.opts.max_attempts = 2;
-            fixture
-                .registry
-                .respond_with(if retry { &[404, 200] } else { &[200] });
+            fixture.registry.respond_with(&[200]);
             let receipt = fixture
                 .with_cargo("0", || {
                     run_resume(
@@ -314,8 +302,58 @@ fn historical_count_survives_an_interrupted_precheck() -> Result<()> {
                 })
                 .with_context(|| format!("resume after PackageStarted for {prior:?}"))?;
             ensure!(receipt.execution_result == ExecutionResult::Success);
-            ensure!(receipt.packages[0].attempts == 1 + u32::from(retry));
-            ensure!(fixture.cargo_calls() == usize::from(retry));
+            ensure!(receipt.packages[0].attempts == 1);
+            ensure!(fixture.registry.hits() == 2 && fixture.cargo_calls() == 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn failed_count_requires_a_numbered_attempt_before_another_precheck() -> Result<()> {
+    for parallel in [false, true] {
+        for class in [ErrorClass::Retryable, ErrorClass::Permanent] {
+            let mut fixture = Fixture::new(parallel, false);
+            fixture.opts.max_attempts = 2;
+            let mut supplied = init_state(&fixture.ws, &fixture.state_dir)?;
+            let progress = supplied.packages.get_mut("demo@0.1.0").context("demo")?;
+            progress.state = PackageState::Failed {
+                class,
+                message: "prior failure".into(),
+            };
+            progress.attempts = 1;
+            state::save_state(&fixture.state_dir, &supplied)?;
+            fixture.registry.respond_with(&[200]);
+            for started in [false, true] {
+                if started {
+                    let mut prefix = events::EventLog::new();
+                    prefix.record(PublishEvent {
+                        timestamp: Utc::now(),
+                        package: "demo@0.1.0".into(),
+                        event_type: EventType::PackageStarted {
+                            name: "demo".into(),
+                            version: "0.1.0".into(),
+                        },
+                    });
+                    prefix.write_to_file(&events::events_path(&fixture.state_dir))?;
+                }
+                let retained = fixture.snapshot()?;
+                for entry in [Entry::Publish, Entry::Resume, Entry::DirectParallel] {
+                    let result = invoke(&fixture, entry, &fixture.opts, &mut supplied);
+                    ensure!(
+                        fixture.registry.hits() == 0 && fixture.cargo_calls() == 0,
+                        "unproved failed count reached registry or Cargo via {entry:?}: {result:?}"
+                    );
+                    ensure!(fixture.snapshot()? == retained);
+                    let error = result.expect_err("a failed attempt needs numbered evidence");
+                    ensure!(is_publish_admission_error(&error), "{error:#}");
+                    ensure!(
+                        format!("{error:#}").contains("attempt count drift"),
+                        "{error:#}"
+                    );
+                }
+            }
         }
     }
     Ok(())

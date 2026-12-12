@@ -987,6 +987,21 @@ fn verify_attempt_counts(
     log: &EventLog,
 ) -> Result<()> {
     for (key, live) in &state.packages {
+        if live.attempts > 0
+            && matches!(
+                live.state,
+                PackageState::Failed {
+                    class: ErrorClass::Retryable | ErrorClass::Permanent,
+                    ..
+                }
+            )
+            && rebuilt.packages.get(key).is_none_or(|p| p.attempts == 0)
+        {
+            bail!(
+                "{key} attempt count drift: failed state records {} attempts without numbered evidence",
+                live.attempts
+            );
+        }
         if live.state == PackageState::Pending
             && live.attempts > 0
             && !rebuilt.packages.contains_key(key)
@@ -1040,12 +1055,16 @@ fn retained_count_predates_journal(
     key: &str,
     state: &PackageState,
 ) -> bool {
-    // A legacy failure can be interrupted before its first observation.
+    // Legacy reconciliation can be interrupted before its first observation.
     // A package start alone says nothing about earlier attempts. Never
     // infer a positive counter for Pending from this prefix.
     if matches!(
         state,
-        PackageState::Ambiguous { .. } | PackageState::Failed { .. }
+        PackageState::Ambiguous { .. }
+            | PackageState::Failed {
+                class: ErrorClass::Ambiguous,
+                ..
+            }
     ) && events
         .iter()
         .filter(|event| event.package == key)

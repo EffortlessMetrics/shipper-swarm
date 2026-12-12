@@ -234,7 +234,7 @@ fn migrate_receipt_encrypted(
 
     let receipt = match receipt_version.as_str() {
         "shipper.receipt.v1" => migrate_v1_to_v2(value)?,
-        "shipper.receipt.v2" => serde_json::from_value(value)
+        "shipper.receipt.v2" => decode_receipt(content.as_bytes())
             .with_context(|| format!("failed to deserialize receipt v2 from {}", path.display()))?,
         _ => serde_json::from_value(value).with_context(|| {
             format!(
@@ -275,7 +275,7 @@ pub fn migrate_receipt(path: &Path) -> Result<Receipt> {
     // Apply migrations based on version
     let receipt = match receipt_version.as_str() {
         "shipper.receipt.v1" => migrate_v1_to_v2(value)?,
-        "shipper.receipt.v2" => serde_json::from_value(value)
+        "shipper.receipt.v2" => decode_receipt(content.as_bytes())
             .with_context(|| format!("failed to deserialize receipt v2 from {}", path.display()))?,
         _ => {
             // Unknown version - try to deserialize anyway (may fail on unknown fields)

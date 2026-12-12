@@ -82,12 +82,28 @@ pub(super) fn rebuild_state_from_prefix(
     let created_at = events.first().map(|event| event.timestamp).unwrap_or(now);
     let updated_at = events.last().map(|event| event.timestamp).unwrap_or(now);
     let mut plan_id = options.fallback_plan_id;
-    let mut packages = BTreeMap::new();
+    let mut packages = BTreeMap::<String, PackageProgress>::new();
     let mut attempt_history = Vec::new();
     let mut active_attempts: BTreeMap<String, RebuildAttemptDetail> = BTreeMap::new();
 
     let mut upload_witnesses = BTreeMap::<&str, UploadWitness>::new();
     for event in events {
+        // A resume skip can document an otherwise unknown terminal state,
+        // but it cannot reverse an independently established disposition.
+        if let EventType::PackageSkipped { reason } = &event.event_type
+            && reason.starts_with("resume: state already ")
+            && let Some(prior) = packages.get(&event.package)
+            && matches!(
+                prior.state,
+                PackageState::Published | PackageState::Skipped { .. }
+            )
+            && !super::consistency::trusted_resume_skip(&prior.state, reason)
+        {
+            bail!(
+                "{} state drift: resume skip conflicts with the earlier terminal disposition",
+                event.package
+            );
+        }
         let witness = upload_witnesses.entry(&event.package).or_default();
         let previous = *witness;
         *witness = witness.observe(&event.event_type);
@@ -125,6 +141,9 @@ pub(super) fn rebuild_state_from_prefix(
 /// This low-level writer requires an offline state directory or exclusive
 /// caller ownership of the same publication key for the whole call. It does
 /// not acquire an invocation lock: this API has no workspace/ownership input.
+/// Preserve the original files first. A journal that starts after an old
+/// upload cannot reconstruct that earlier count. Replacing the state alone
+/// can leave the retained receipt inconsistent with the resulting zero.
 /// Concurrent publication, cleanup, or arbitrary embedding writes are not
 /// supported. Under that precondition, an already-retained projection-only
 /// cleanup hold cannot be erased by rebuilding an older event prefix.
@@ -1692,6 +1711,8 @@ mod tests {
 
     #[test]
     fn rebuild_counts_only_complete_legacy_visibility_retries() -> Result<()> {
+        const TIMEOUT: &str =
+            "published locally, but version not observed on registry within timeout";
         let key = "demo@0.1.0";
         let started = EventType::ReadinessStarted {
             method: ReadinessMethod::Api,
@@ -1712,7 +1733,7 @@ mod tests {
                 attempt: 1,
                 max_attempts: 3,
                 reason: ErrorClass::Ambiguous,
-                message: "visibility".into(),
+                message: TIMEOUT.into(),
                 delay_ms: 1,
                 next_attempt_at: ts(7),
             },
@@ -1725,7 +1746,7 @@ mod tests {
                 attempt: 1,
                 max_attempts: 3,
                 reason: ErrorClass::Ambiguous,
-                message: "visibility".into(),
+                message: TIMEOUT.into(),
                 delay_ms: 1,
                 next_attempt_at: ts(7),
             },
@@ -1752,6 +1773,35 @@ mod tests {
             assert_eq!(replay(&interrupted)?, 1, "missing event {missing}");
         }
         let original = history.clone();
+        // The old parallel single probe could fail instead of timing out.
+        // In that case only the two matching error records justify a pass.
+        history.remove(3);
+        if let EventType::RetryScheduled { message, .. } = &mut history[3] {
+            *message = "readiness check failed".into();
+        }
+        assert_eq!(replay(&history)?, 1);
+        if let EventType::RetryBackoffStarted { message, .. } = &mut history[5] {
+            *message = "readiness check failed".into();
+        }
+        assert_eq!(replay(&history)?, 2);
+        if let EventType::PublishWaiting { until, .. } = &mut history[4] {
+            *until = ts(8);
+        }
+        assert_eq!(replay(&history)?, 1);
+        history.clone_from(&original);
+        history.insert(
+            3,
+            EventType::PackageStarted {
+                name: "demo".into(),
+                version: "0.1.0".into(),
+            },
+        );
+        assert_eq!(
+            replay(&history)?,
+            1,
+            "a new invocation cannot spend the old retry"
+        );
+        history.clone_from(&original);
         if let EventType::RetryBackoffStarted { attempt, .. } = &mut history[6] {
             *attempt = 2;
         }
@@ -1771,6 +1821,43 @@ mod tests {
             1,
             "modern visibility polls never spend retries"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rebuild_refuses_opposite_resume_dispositions() -> Result<()> {
+        let key = "demo@0.1.0";
+        for (prior, reason) in [
+            (
+                EventType::PackagePublished { duration_ms: 2 },
+                "resume: state already skipped",
+            ),
+            (
+                EventType::PackageSkipped {
+                    reason: "already published".into(),
+                },
+                "resume: state already published",
+            ),
+        ] {
+            let events = [
+                event(1, key, prior),
+                event(2, "all", EventType::ExecutionStarted),
+                event(
+                    3,
+                    key,
+                    EventType::PackageSkipped {
+                        reason: reason.into(),
+                    },
+                ),
+            ];
+            let error = rebuild_state_from_prefix(
+                Path::new("events.jsonl"),
+                &events,
+                options().with_fallback_plan_id("plan"),
+            )
+            .expect_err("conflicting terminal skip");
+            anyhow::ensure!(error.to_string().contains("resume skip"), "{error:#}");
+        }
         Ok(())
     }
 

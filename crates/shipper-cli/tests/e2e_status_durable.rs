@@ -114,7 +114,7 @@ fn pending_state(plan: &ReleasePlan, state: PackageState) -> ExecutionState {
             PackageProgress {
                 name: "demo".into(),
                 version: "0.1.0".into(),
-                attempts: 1,
+                attempts: u32::from(state != PackageState::Pending),
                 state,
                 last_updated_at: now,
             },
@@ -561,6 +561,24 @@ fn durable_status_process_matrix_is_fail_closed_and_side_effect_free() -> Result
         "resumable-state",
         "interrupted",
         "resume",
+        &plan.plan_id,
+        None,
+    )?;
+
+    // A real execution header with no package events admits Pending/0 only.
+    let mut altered = pending_state(&plan, PackageState::Pending);
+    altered
+        .packages
+        .get_mut("demo@0.1.0")
+        .context("demo")?
+        .attempts = 1;
+    save_state(&resumable, &altered)?;
+    assert_pair(
+        td.path(),
+        &base_url,
+        "resumable-state",
+        "evidence_disagreement",
+        "stop_and_investigate",
         &plan.plan_id,
         None,
     )?;

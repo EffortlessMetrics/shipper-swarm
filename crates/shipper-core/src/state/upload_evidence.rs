@@ -24,58 +24,102 @@ pub(crate) enum UploadWitness {
     Terminal,
 }
 
-// In v0.4.0 another pass through the loop after a readiness timeout
-// advanced the saved counter but never ran Cargo. Recognize only that
-// writer's per-package sequence. A modern probe or a new invocation
-// cannot advance the legacy counter.
+// v0.4.0 charged visibility-only retries to the saved counter. Only a
+// matching old schedule, wait, backoff and the next readiness start prove
+// another loop. They never establish an additional Cargo invocation.
 #[derive(Clone, Copy)]
 pub(crate) enum LegacyRetry {
-    Idle,
+    Checking,
     Timeout,
-    Scheduled(u32),
-    Waiting(u32),
+    Scheduled(LegacyWait),
+    Waiting(LegacyWait),
     Backoff,
     Closed,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LegacyWait {
+    limit: u32,
+    delay_ms: u64,
+    until: chrono::DateTime<chrono::Utc>,
+    message: &'static str,
+}
+
 impl LegacyRetry {
     fn observe(self, number: u32, event: &EventType) -> (u32, Self) {
+        const TIMEOUT: &str =
+            "published locally, but version not observed on registry within timeout";
+        const PROBE_ERROR: &str = "readiness check failed";
         let next = match (self, event) {
-            (Self::Closed, _)
-            | (_, EventType::PackageStarted { .. } | EventType::PackageAttempted { .. }) => {
-                Self::Closed
-            }
-            (_, EventType::ReadinessTimeout { .. }) => Self::Timeout,
             (
-                Self::Timeout,
+                Self::Checking,
+                EventType::ReadinessPoll { .. } | EventType::ReadinessPollScheduled { .. },
+            ) => Self::Checking,
+            (Self::Checking, EventType::ReadinessTimeout { .. }) => Self::Timeout,
+            (
+                Self::Checking | Self::Timeout,
                 EventType::RetryScheduled {
                     attempt,
                     max_attempts,
                     reason: ErrorClass::Ambiguous,
-                    ..
+                    delay_ms,
+                    next_attempt_at,
+                    message,
                 },
-            ) if *attempt == number && *attempt > 0 && attempt < max_attempts => {
-                Self::Scheduled(*max_attempts)
-            }
-            (Self::Scheduled(limit), EventType::PublishWaiting { reason, .. })
-                if reason == "retry backoff" =>
-            {
-                Self::Waiting(limit)
+            ) if *attempt == number && number > 0 && attempt < max_attempts => {
+                // The parallel single probe reported errors without writing
+                // ReadinessTimeout. A missing timeout on its own is not proof.
+                let expected = if matches!(self, Self::Timeout) {
+                    TIMEOUT
+                } else {
+                    PROBE_ERROR
+                };
+                if message != expected {
+                    return (number, Self::Closed);
+                }
+                Self::Scheduled(LegacyWait {
+                    limit: *max_attempts,
+                    delay_ms: *delay_ms,
+                    until: *next_attempt_at,
+                    message: expected,
+                })
             }
             (
-                Self::Waiting(limit),
+                Self::Scheduled(wait),
+                EventType::PublishWaiting {
+                    reason,
+                    delay_ms,
+                    until,
+                },
+            ) if reason == "retry backoff"
+                && wait.delay_ms == *delay_ms
+                && wait.until == *until =>
+            {
+                Self::Waiting(wait)
+            }
+            (
+                Self::Waiting(wait),
                 EventType::RetryBackoffStarted {
                     attempt,
                     max_attempts,
                     reason: ErrorClass::Ambiguous,
-                    ..
+                    delay_ms,
+                    next_attempt_at,
+                    message,
                 },
-            ) if *attempt == number && *max_attempts == limit => Self::Backoff,
+            ) if *attempt == number
+                && *max_attempts == wait.limit
+                && wait.delay_ms == *delay_ms
+                && wait.until == *next_attempt_at
+                && message == wait.message =>
+            {
+                Self::Backoff
+            }
             (Self::Backoff, EventType::ReadinessStarted { .. }) => {
                 // The matching schedule proved number < max_attempts.
-                return (number + 1, Self::Idle);
+                return (number + 1, Self::Checking);
             }
-            _ => Self::Idle,
+            _ => Self::Closed,
         };
         (number, next)
     }
@@ -145,7 +189,7 @@ impl UploadWitness {
                 EventType::ReadinessStarted { .. },
             ) => Self::LegacyUploaded {
                 number,
-                retry: LegacyRetry::Idle,
+                retry: LegacyRetry::Checking,
             },
             (
                 _,
