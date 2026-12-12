@@ -591,6 +591,17 @@ created = "2026-05-12"
 review_after = "2026-08-12"
 
 [[file]]
+path = "scripts/release/verify_crate.py"
+kind = "release_crate_verifier"
+surface = "release"
+classification = "script"
+owner = "release/ci"
+reason = "Require the exact approved crate and unyanked version in the public registry response before creating the GitHub Release."
+covered_by = [".github/workflows/release.yml", "cargo test -p xtask --test release_identity_workflow"]
+created = "2026-12-12"
+review_after = "2027-03-12"
+
+[[file]]
 path = "scripts/release/verify_binary.py"
 kind = "release_binary_verifier"
 surface = "release"

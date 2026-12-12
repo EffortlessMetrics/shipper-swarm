@@ -124,15 +124,19 @@ cargo nextest run --workspace --all-targets --all-features --locked --profile ci
 cargo test --workspace --doc --locked
 cargo test -p xtask --all-targets --locked
 
+# Generate the advisory summary first so it cannot overwrite the blocking reports.
+cargo xtask policy-report
 cargo xtask package-surface
 cargo xtask check-lint-policy
 cargo xtask no-panic check --mode blocking
 cargo xtask check-file-policy --mode blocking-allowlist
+cargo xtask check-generated --mode blocking-allowlist
+cargo xtask check-executable-files --mode blocking-allowlist
+cargo xtask check-dependency-surfaces --mode blocking-allowlist
+cargo xtask check-workflow-surfaces --mode blocking-allowlist
 cargo xtask check-process-policy --mode blocking-allowlist
 cargo xtask check-network-policy --mode blocking-allowlist
-cargo xtask check-workflow-surfaces --mode blocking-allowlist
 cargo xtask check-doc-contracts --mode advisory
-cargo xtask policy-report
 
 PACKAGE_TARGET_DIR=$(mktemp -d)
 trap 'rm -rf "$PACKAGE_TARGET_DIR"' EXIT

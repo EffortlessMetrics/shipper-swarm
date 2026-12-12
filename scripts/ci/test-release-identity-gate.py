@@ -1,4 +1,4 @@
-"""Exercise release approval, authentication and preflight steps offline.
+"""Exercise release approval, policy, authentication, preflight and public verification steps offline.
 
 The cases exercise the actual workflow scripts and xtask validators. Git is
 real. The GitHub API, CLI reports and Cargo metadata have bounded fixtures.
@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -610,6 +611,47 @@ shipper() {
     print("Passed configuration, token, cumulative ceiling and invocation checks for publish and resume.")
 
 
+def test_release_policy(workflow):
+    # Reuse the CI policy contract and bounded Actions layout reader. The
+    # advisory report rewrites individual files, so run it before enforcement.
+    ci = runpy.run_path(str(Path(__file__).with_name("check-full-ci-hosted.py")))
+    sections = ci["sections"]
+    jobs = sections(sections(workflow, 0)["jobs"], 2)
+    steps = ci["job_steps"](jobs, "release-proof-gate")
+    proof, upload = steps[-2:]
+    assert set(proof) == {"name", "env", "run"} and proof["run"].startswith("|\n")
+    assert "continue-on-error" not in sections(jobs["release-proof-gate"], 4)
+    assert upload["if"] == "always()" and upload["uses"].startswith("actions/upload-artifact@")
+    artifact = sections(upload["with"], 10)
+    assert artifact["path"] == "target/policy/" and artifact["if-no-files-found"] == "error"
+    policy = [
+        "cargo xtask policy-report",
+        "cargo xtask package-surface",
+        "cargo xtask check-lint-policy",
+        "cargo xtask no-panic check --mode blocking",
+        *(line for line in ci["POLICY_CHECKS"] if line.startswith("cargo xtask ")),
+    ]
+    package = "cargo package --workspace --locked --exclude xtask"
+    script = r'''
+cargo() {
+    printf '%s\n' "cargo $*"
+    if [[ "cargo $*" == "$FAIL" ]]; then return 42; fi
+}
+''' + proof["run"].split("\n", 1)[1]
+    with tempfile.TemporaryDirectory(prefix="shipper-policy-") as temp:
+        for failure in ["", *policy]:
+            result = subprocess.run([shutil.which("bash"), "-c", script], cwd=temp,
+                                    env=dict(PATH=temp, FAIL=failure), text=True, capture_output=True, timeout=5)
+            calls = [line for line in result.stdout.splitlines() if line.startswith(("cargo xtask ", "cargo package "))]
+            expected = policy[:policy.index(failure) + 1] if failure else [*policy, package]
+            assert result.returncode == (42 if failure else 0) and calls == expected, (failure, result)
+    for path in ("docs/release-runbook.md", "docs/release/release-preparation-checklist.md"):
+        blocks = re.findall(r"```bash\n(.*?)\n```", Path(path).read_text(encoding="utf-8"), re.S)
+        block, = [block for block in blocks if package in block]
+        assert [line for line in block.splitlines() if line.startswith("cargo xtask ")] == policy, path
+    print("Passed reversible policy commands, failure propagation and both release recipes.")
+
+
 def test_installed_facade(workflow):
     for job_name in ("publish-crates-io", "release-rehearse", "release-resume"):
         job = re.search(r"(?ms)^  " + job_name + r":\n(.*?)(?=^  [\w-]+:|\Z)", workflow)[1]
@@ -633,7 +675,7 @@ def test_installed_facade(workflow):
 
 
 def test_public_versions(workflow):
-    """Run the post-publish step with real jq and no network or Cargo on PATH."""
+    """Run the post-publish step with the real verifier and no network or Cargo on PATH."""
     job = workflow.split("  publish-crates-io:\n", 1)[1].split("\n  create-release:", 1)[0]
     step = job.split("      - name: Verify crates on crates.io\n", 1)[1].split("\n      - ", 1)[0]
     before, body = step.split("        run: |\n", 1)
@@ -669,6 +711,9 @@ cargo() {
         ("fallback", "", other + "\n" + row, True),
         ("unavailable", "", "", False),
         ("malformed-api", "{", row, False),
+        ("duplicate-key-api", api.replace('"crate"', '"crate":"peer","crate"'), row, False),
+        ("duplicate-yanked-api", api.replace('"yanked"', '"yanked":true,"yanked"'), row, False),
+        ("non-json-api", api.replace('{"version"', '{"bad":NaN,"version"'), row, False),
         ("multiple-api", api + "\n" + api, row, False),
         ("wrong-api-crate", api.replace("CRATE", "peer"), row, False),
         ("wrong-api-version", api.replace("0.5.0", "0.4.0"), row, False),
@@ -681,13 +726,18 @@ cargo() {
         ("yanked-index", "", row.replace("false", "true"), False),
         ("untyped-index", "", row.replace("false", "0"), False),
         ("missing-yanked-index", "", row.replace(',"yanked":false', ''), False),
+        ("duplicate-key-index", "", row.replace('"yanked"', '"yanked":true,"yanked"'), False),
+        ("adjacent-index", "", other + row, False),
         ("duplicate-index", "", row + "\n" + row, False),
         ("conflicting-index", "", row + "\n" + row.replace("false", "true"), False),
         ("malformed-index", "", row + "\n{", False),
     ]
     with tempfile.TemporaryDirectory(prefix="shipper-public-versions-") as temp:
         root = Path(temp)
-        (root / "jq").symlink_to(shutil.which("jq"))
+        (root / "python").symlink_to(sys.executable)
+        (root / "scripts/release").mkdir(parents=True)
+        for name in ("verify_binary.py", "verify_crate.py"):
+            shutil.copyfile(Path("scripts/release") / name, root / "scripts/release" / name)
         binary = root / "shipper-public-install/bin/shipper"
         binary.parent.mkdir(parents=True)
         write_executable(binary, '#!/bin/sh\n[ "$*" != "--version" ] || echo shipper 0.5.0\n')
@@ -696,7 +746,7 @@ cargo() {
             requests.write_text("")
             result = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-c", shims + script],
                                     env=dict(PATH=temp, RUNNER_TEMP=temp, API=response, INDEX=fallback),
-                                    cwd=root, text=True, capture_output=True, timeout=10)
+                                    cwd=root, text=True, capture_output=True, timeout=30)
             calls = requests.read_text().splitlines()
             assert (result.returncode == 0) == success, (case, calls, result)
             if success:
@@ -705,7 +755,7 @@ cargo() {
                     expected += [f"https://index.crates.io/sh/ip/{c}" for c in PACKAGES]
                 assert calls[-1] == "install" and sorted(calls[:-1]) == sorted(expected), (case, calls)
             else:
-                assert "install" not in calls and "::error::" in result.stdout, (case, result)
+                assert "install" not in calls and "::error::" in result.stdout + result.stderr, (case, result)
                 assert len(calls) == (1 if response else 2), (case, calls)
     print(f"Passed {len(cases)} post-publish version and install gate checks.")
 
@@ -720,6 +770,7 @@ def main():
     workflow = args.workflow.read_text(encoding="utf-8")
     test_auth_evidence(workflow)
     if args.xtask is not None:
+        test_release_policy(workflow)
         test_installed_facade(workflow)
         test_execution_config_drift(workflow)
         test_public_versions(workflow)

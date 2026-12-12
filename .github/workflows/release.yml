@@ -643,15 +643,19 @@ jobs:
           cargo nextest run --workspace --all-targets --all-features --locked --profile ci
           cargo test --workspace --doc --locked
           cargo test -p xtask --all-targets --locked
+          # Generate the advisory summary first so it cannot overwrite the blocking reports.
+          cargo xtask policy-report
           cargo xtask package-surface
           cargo xtask check-lint-policy
           cargo xtask no-panic check --mode blocking
           cargo xtask check-file-policy --mode blocking-allowlist
+          cargo xtask check-generated --mode blocking-allowlist
+          cargo xtask check-executable-files --mode blocking-allowlist
+          cargo xtask check-dependency-surfaces --mode blocking-allowlist
+          cargo xtask check-workflow-surfaces --mode blocking-allowlist
           cargo xtask check-process-policy --mode blocking-allowlist
           cargo xtask check-network-policy --mode blocking-allowlist
-          cargo xtask check-workflow-surfaces --mode blocking-allowlist
           cargo xtask check-doc-contracts --mode advisory
-          cargo xtask policy-report
           cargo package --workspace --locked --exclude xtask
 
       - name: Retain reversible proof reports
@@ -1044,33 +1048,23 @@ jobs:
             api_url="https://crates.io/api/v1/crates/$c/$version"
             # Only a failed request permits fallback. A contradictory or
             # unreadable success response must stop release creation.
-            if api_json="$(curl --fail --location --silent --show-error --retry 3 \
-              --user-agent "shipper-release (https://github.com/EffortlessMetrics/shipper)" "$api_url")"; then
-              jq -se --arg c "$c" --arg version "$version" '
-                length == 1 and (.[0].version |
-                  .crate == $c and .num == $version and .yanked == false)
-              ' <<<"$api_json" >/dev/null || {
-                echo "::error::crates.io API did not confirm the exact unyanked version: $c@$version"
-                exit 1
-              }
-              echo "verified through crates.io API: $c@$version"
+            response="$RUNNER_TEMP/shipper-registry-response"
+            if curl --fail --location --silent --show-error --retry 3 \
+              --user-agent "shipper-release (https://github.com/EffortlessMetrics/shipper)" \
+              "$api_url" > "$response"; then
+              source=api
             else
               # All approved packages are lowercase and at least four characters.
               index_path="${c:0:2}/${c:2:2}/$c"
-              index_jsonl="$(curl --fail --location --silent --show-error --retry 3 \
-                "https://index.crates.io/$index_path")" || {
+              curl --fail --location --silent --show-error --retry 3 \
+                "https://index.crates.io/$index_path" > "$response" || {
                 echo "::error::crates.io API and sparse-index lookup failed: $c@$version"
                 exit 1
               }
-              jq -se --arg c "$c" --arg version "$version" '
-                all(.[]; .name == $c and (.vers | type == "string") and (.yanked | type == "boolean"))
-                and ([.[] | select(.vers == $version)] | length == 1 and .[0].yanked == false)
-              ' <<<"$index_jsonl" >/dev/null || {
-                echo "::error::sparse index did not confirm one exact unyanked version: $c@$version"
-                exit 1
-              }
-              echo "verified through sparse index: $c@$version"
+              source=index
             fi
+            python -IB scripts/release/verify_crate.py "$source" "$c" "$version" < "$response"
+            echo "verified through $source: $c@$version"
             echo "::endgroup::"
           done
 
