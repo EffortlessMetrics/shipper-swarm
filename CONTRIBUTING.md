@@ -141,8 +141,9 @@ See [Node.js binary requirements](https://github.com/nodejs/node/blob/v26.x/BUIL
 Install CMake if a native dependency selects its CMake build, for example
 an AWS-LC build with assembly disabled. A standard x64 Linux build can use
 the C compiler directly. For tests in a container, use an init that reaps
-orphan processes or run the suite under `tini -s --` as described in the
-[testing guide](docs/testing.md).
+orphan processes. If the container is already running and Tini is installed,
+run `tini -s -- cargo test --workspace --all-features --locked`. See the
+[testing guide](docs/testing.md) for focused test commands.
 
 Rustup manages both the moving `stable` channel for general tools and the
 checkout's pinned toolchain for Shipper. For 0.5, `rust-toolchain.toml` pins
