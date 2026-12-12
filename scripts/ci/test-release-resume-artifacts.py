@@ -38,7 +38,7 @@ def selector(workflow):
     assert inputs == {
         "artifact-ids": "${{ steps.prior-state.outputs.artifact_id }}",
         "path": ".shipper/", "run-id": "${{ github.event.inputs.artifact_run_id }}",
-        "github-token": "${{ secrets.GITHUB_TOKEN }}",
+        "github-token": "${{ secrets.GITHUB_TOKEN }}", "digest-mismatch": "error",
     }, inputs
     return script
 
@@ -51,13 +51,13 @@ def artifact(**changes):
 def run(script, pages, run_id="17", api_failure=False):
     with tempfile.TemporaryDirectory(prefix="shipper-artifact-selector-") as temp:
         root = Path(temp)
-        (root / "response").write_text(pages if isinstance(pages, str) else json.dumps(pages))
+        (root / "response").write_text(pages if isinstance(pages, str) else "\n".join(map(json.dumps, pages)))
         gh = root / "gh"
         gh.write_text("#!" + sys.executable + "\n" + '''
 import os, pathlib, sys
 root = pathlib.Path(os.environ["FIXTURE_ROOT"])
 (root / "called").write_text("called")
-assert sys.argv[1:] == ["api", "--paginate", "--slurp", "repos/EffortlessMetrics/shipper/actions/runs/17/artifacts?per_page=100"]
+assert sys.argv[1:] == ["api", "--paginate", "repos/EffortlessMetrics/shipper/actions/runs/17/artifacts?per_page=100"]
 assert os.environ.get("GH_TOKEN") == "fixture-actions-read"
 if os.environ["API_FAILURE"] == "true":
     print("fixture HTTP 403", file=sys.stderr)
@@ -79,7 +79,7 @@ print((root / "response").read_text())
 
 def test(workflow):
     script = selector(workflow)
-    # Include an unrelated first page: --paginate --slurp must feed every page.
+    # Include an unrelated first page. jq must consume every paginated response.
     valid = [{"artifacts": [artifact(id=99, name="unrelated")]}, {"artifacts": [artifact()]}]
     result, output, summary, called = run(script, valid)
     assert result.returncode == 0 and output == "artifact_id=123\n", result.stderr
@@ -106,6 +106,157 @@ def test(workflow):
     assert result.returncode != 0 and "HTTP 403" in result.stderr
     assert not output and not summary
     print("Passed 14 actual-selector cases: paginated valid predecessor and 13 refusal controls.")
+
+
+def test_approved_predecessor(workflow):
+    """Exercise the production handoff with a synthetic release record and GitHub responses."""
+    publish = workflow.split("  publish-crates-io:\n", 1)[1].split("  create-release:\n", 1)[0]
+    resume = workflow.split("  release-resume:\n", 1)[1]
+    names = ["Select prior .shipper/ state artifact", "Bind approved recovery predecessor",
+             "Download prior .shipper/ state", "Recheck predecessor after transfer",
+             "Install shipper facade crate", "Inspect recovered state",
+             "Mint crates.io token (Trusted Publishing)", "shipper resume"]
+    order = [resume.index("      - name: " + name + "\n") for name in names]
+    assert order == sorted(order)
+    assert "cargo " not in resume[:order[3]]
+    assert "environment: release" in resume[:order[0]]
+    assert "actions: read" in resume[:order[0]]
+    for job in (publish, resume):
+        assert "    concurrency:\n      group: shipper-crates-io-publication\n      cancel-in-progress: false" in job
+
+    def body(job, name):
+        before, script = step(job, name).split("        run: |\n", 1)
+        assert "continue-on-error" not in before
+        return "\n".join(line[10:] for line in script.splitlines() if line.startswith("          "))
+
+    binding = step(resume, names[1])
+    for line in ["id: predecessor", "GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+                 "APPROVED_PREDECESSOR: ${{ vars.SHIPPER_APPROVED_RESUME_PREDECESSOR }}",
+                 "APPROVED_SHA: ${{ needs.release-identity-gate.outputs.approved_sha }}",
+                 "ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}",
+                 "ARTIFACT_ID: ${{ steps.prior-state.outputs.artifact_id }}"]:
+        assert line in binding, line
+    assert "APPROVED_ATTEMPT: ${{ steps.predecessor.outputs.attempt }}" in step(resume, names[3])
+    assert "ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}" in step(resume, names[3])
+    assert "GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}" in step(resume, names[3])
+    assert all("if:" not in step(resume, title) for title in names[:4])
+
+    repo = "EffortlessMetrics/shipper"
+    sha = "a" * 40
+    digest = "sha256:" + "b" * 64
+    record = "18:2:124:" + digest
+    run = dict(id=18, run_attempt=2, status="completed", conclusion="failure", event="workflow_dispatch",
+               path=".github/workflows/release.yml", head_sha=sha,
+               repository=dict(full_name=repo), head_repository=dict(full_name=repo))
+    meta = artifact(id=124, workflow_run={"id": 18, "head_sha": sha}, digest=digest)
+    selected = dict(meta, created_at="2026-10-29T01:00:00Z")
+    older = dict(selected, id=123, created_at="2026-10-29T00:00:00Z", workflow_run=dict(id=17, head_sha=sha))
+    newer = dict(selected, id=125, created_at="2026-10-29T01:20:00Z", workflow_run=dict(id=19, head_sha=sha))
+
+    def listing(*artifacts):
+        return "\n".join(json.dumps(dict(total_count=len(artifacts), artifacts=[item])) for item in artifacts)
+
+    # No network calls. Fail on any request besides the approved metadata.
+    api = r'''
+gh() {
+    case "$*" in
+      "api repos/EffortlessMetrics/shipper/actions/runs/18") printf '%s\n' "$RUN" ;;
+      "api --paginate repos/EffortlessMetrics/shipper/actions/artifacts?name=shipper-state-final&per_page=100") printf '%s\n' "$LIST" ;;
+      "api repos/EffortlessMetrics/shipper/actions/artifacts/124") printf '%s\n' "$META" ;;
+      *) exit 91 ;;
+    esac
+}
+'''
+
+    def check(command, *, success=False, metadata=meta, producer=run, after=False,
+              state=False, missing=None, **overrides):
+        with tempfile.TemporaryDirectory(prefix="shipper-predecessor-") as temp:
+            root = Path(temp)
+            env = dict(PATH=os.environ["PATH"], ARTIFACT_RUN_ID="18", ARTIFACT_ID="124",
+                       GITHUB_RUN_ID="19", GITHUB_RUN_ATTEMPT="1", GITHUB_REPOSITORY=repo,
+                       GITHUB_OUTPUT=str(root / "outputs"), GITHUB_STEP_SUMMARY=str(root / "summary"),
+                       APPROVED_SHA=sha, APPROVED_PREDECESSOR=record, APPROVED_ATTEMPT="2",
+                       RUN=json.dumps(producer), META=json.dumps(metadata), LIST=listing(older, selected))
+            env.update(overrides)
+            if after or state:
+                (root / ".shipper").mkdir()
+                for name in ("state.json", "events.jsonl", "release-identity.json"):
+                    if name != missing:
+                        (root / ".shipper" / name).write_text("retained")
+            result = subprocess.run(["bash", "-c", api + command], cwd=root, env=env,
+                                    text=True, capture_output=True, timeout=5)
+            assert (result.returncode == 0) == success and result.returncode != 91, result
+            if success and not after:
+                assert (root / "outputs").read_text() == "attempt=2\n"
+                assert record in (root / "summary").read_text()
+            else:
+                assert not (root / "outputs").exists() and not (root / "summary").exists()
+            assert (root / ".shipper").exists() == (after or state)
+
+    guard = body(resume, names[1])
+    check(guard, success=True)
+    check(guard, producer={**run, "event": "push"}, success=True)
+    # A real, same-source older seed must fail even though selection by run succeeds.
+    check(guard, ARTIFACT_RUN_ID="17", ARTIFACT_ID="123")
+    check(guard, ARTIFACT_ID="123")
+    check(guard, GITHUB_RUN_ID="18")
+    check(guard, GITHUB_RUN_ATTEMPT="2")
+    # Even an unchanged approval must be refused after a subsequent retry.
+    check(guard, LIST=listing(selected, newer))
+    check(guard, LIST=listing(newer, older, selected))
+    check(guard, LIST=listing(selected, dict(newer, expired=True)))
+    check(guard, LIST=listing(selected, dict(newer, created_at=selected["created_at"])))
+    check(guard, LIST=listing(selected, dict(newer, workflow_run={})))
+    check(guard, LIST=listing(selected, dict(newer, workflow_run=dict(id=19, head_sha="c" * 40))), success=True)
+    check(guard, LIST=listing(selected), success=True)
+    check(guard, LIST=listing(older))
+    check(guard, LIST=listing(selected, selected))
+    check(guard, LIST=listing(dict(selected, created_at=None)))
+    check(guard, LIST=listing(dict(selected, digest="sha256:" + "c" * 64)))
+    check(guard, LIST=listing(dict(selected, expired=True)))
+    check(guard, LIST=listing(older, selected).splitlines()[1])
+    check(guard, state=True)
+    for invalid in ("", "18:2:124", "018:2:124:" + digest, record + "\nextra",
+                    "18:1:124:" + digest, record[:-1] + "f"):
+        check(guard, APPROVED_PREDECESSOR=invalid)
+    for key, value in [("id", 17), ("run_attempt", 3), ("status", "in_progress"),
+                       ("event", "pull_request"), ("path", "unrelated"), ("head_sha", "d" * 40),
+                       ("repository", {}), ("head_repository", {})]:
+        check(guard, producer={**run, key: value})
+    for key, value in [("id", 123), ("expired", True), ("name", "shipper-state-preflight"),
+                       ("digest", None), ("digest", "sha256:" + "c" * 64),
+                       ("workflow_run", dict(id=17, head_sha=sha)),
+                       ("workflow_run", dict(id=18, head_sha="d" * 40))]:
+        check(guard, metadata={**meta, key: value})
+    for field in ("META", "RUN", "LIST"):
+        for invalid in ("", "not-json", "{}\n{}"):
+            check(guard, **{field: invalid})
+
+    recheck = body(resume, names[3])
+    check(recheck, success=True, after=True)
+    check(recheck, producer={**run, "run_attempt": 3}, after=True)
+    check(recheck, producer={**run, "status": "queued"}, after=True)
+    for missing in ("state.json", "events.jsonl", "release-identity.json"):
+        check(recheck, missing=missing, after=True)
+
+    for job, name, operation in [(publish, "final state", "publish"), (resume, "post-resume state", "resume")]:
+        upload = step(job, "Upload .shipper/ (" + name + ")")
+        assert "id: checkpoint" in upload and "name: shipper-state-final" in upload
+        assert f"steps.{operation}.outcome == 'failure'" in upload
+        assert "hashFiles('.shipper/state.json') != ''" in upload
+        summary = step(job, "Record recovery checkpoint")
+        assert "steps.checkpoint.outputs.artifact-id" in summary
+        assert "steps.checkpoint.outputs.artifact-digest" in summary
+        for actual in (digest, digest.split(":")[1], ""):
+            with tempfile.TemporaryDirectory(prefix="shipper-checkpoint-") as temp:
+                output = Path(temp) / "summary"
+                env = dict(PATH=os.environ["PATH"], ARTIFACT_ID="124", ARTIFACT_DIGEST=actual,
+                           GITHUB_RUN_ID="18", GITHUB_RUN_ATTEMPT="2", GITHUB_STEP_SUMMARY=str(output))
+                result = subprocess.run(["bash", "-c", body(job, "Record recovery checkpoint")],
+                                        cwd=temp, env=env, capture_output=True, timeout=5)
+                assert (result.returncode == 0) == bool(actual)
+                assert (record in output.read_text()) if actual else not output.exists()
+    print("Passed approved predecessor, stale seed, source, attempt, archive digest and producer checks.")
 
 
 # This is a test harness, not a second release admission authority. The live
@@ -519,10 +670,11 @@ endpoint = args[-1]
 base = "repos/EffortlessMetrics/shipper-swarm/actions/"
 assert endpoint.startswith(base)
 endpoint = endpoint[len(base):]
-if args[1:3] == ["--paginate", "--slurp"]:
+if args[1:-1] == ["--paginate"]:
     assert endpoint == "runs/" + os.environ["ARTIFACT_RUN_ID"] + "/artifacts?per_page=100"
     metadata = json.loads((root / "metadata.json").read_text())
-    print(json.dumps([{"artifacts": []}, {"artifacts": [metadata]}]))
+    print(json.dumps({"artifacts": []}))
+    print(json.dumps({"artifacts": [metadata]}))
 else:
     assert args[1:3] == ["--method", "GET"]
     if endpoint.startswith("runs/"):
@@ -702,6 +854,7 @@ def main():
     workflow = args.workflow.read_text(encoding="utf-8")
     if args.mode == "test":
         test(workflow)
+        test_approved_predecessor(workflow)
         cross_run_tests()
         transport_tests(workflow)
         workflow_tests()

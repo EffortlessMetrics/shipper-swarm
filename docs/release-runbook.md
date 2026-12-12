@@ -525,15 +525,18 @@ Cargo output is a hint. Registry truth is the safety boundary. Never blind-retry
 Use the release record's approved version and SHA. Identify the original publish
 run, or the most recent interrupted resume run, that uploaded the last valid
 `shipper-state-final` artifact. Every publish and resume run uses this same name
-within its own run. Dispatch a new resume in `EffortlessMetrics/shipper` with that
-predecessor's run ID:
+within its own run. Follow [checkpoint approval](release/release-preparation-checklist.md#approve-the-immediate-recovery-checkpoint)
+before dispatch. Record the immediate producer's run, attempt, artifact ID and
+archive digest independently. The release authority must bind that tuple to
+`SHIPPER_APPROVED_RESUME_PREDECESSOR` in the protected release environment.
+Use the approved run ID in a new dispatch. An older artifact can share the
+same plan ID even when it lacks the most recent retry.
 
 ```bash
-VERSION=<recorded-release-version>
-RELEASE_SHA=<recorded-approved-release-sha>
-RELEASE_TREE=<recorded-approved-release-tree>
-WORKFLOW_REF=<recorded-immutable-release-workflow-ref>
-WORKFLOW_SHA=<recorded-release-workflow-definition-sha>
+set -euo pipefail
+: "${VERSION:?}" "${RELEASE_SHA:?}" "${RELEASE_TREE:?}"
+: "${WORKFLOW_REF:?}" "${WORKFLOW_SHA:?}" "${PREDECESSOR_RUN_ID:?}"
+: "${APPROVAL_RECORD_REF:?}" "${APPROVAL_RECORD_SHA:?}" "${APPROVED_AUTH_POSTURE:?}"
 
 git fetch origin --prune --tags
 test "$(git rev-parse origin/main)" = "$RELEASE_SHA"
@@ -547,7 +550,7 @@ gh workflow run release.yml \
   --ref "$WORKFLOW_REF" \
   -f mode=resume \
   -f ref="$RELEASE_SHA" \
-  -f artifact_run_id=<prior-publish-or-resume-run-id> \
+  -f artifact_run_id="$PREDECESSOR_RUN_ID" \
   -f approved_sha="$RELEASE_SHA" \
   -f approved_tree="$RELEASE_TREE" \
   -f approved_version="$VERSION" \
@@ -569,10 +572,12 @@ requested run; the download consumes its immutable artifact ID. Missing, expired
 ambiguous, or mismatched evidence stops the job without falling back to another
 run. The job summary records the selected predecessor run and artifact ID. A
 `shipper-state-preflight` artifact is not a resume input. If another interruption
-occurs, start a new resume dispatch with the just-interrupted resume run's ID;
-do not reuse the original publication artifact or rename a download manually.
-Use separate dispatches for continuation rather than rerunning the same workflow
-run, whose immutable artifact name may already have been uploaded.
+occurs, record and approve the new checkpoint before a new dispatch. Never
+reuse the original publication artifact or rename a download manually.
+The job refuses reruns and checks every page of the repository checkpoint
+listing for a newer or simultaneous artifact on this source. It never chooses
+a replacement. Publication and recovery share one concurrency group. Let each
+run finish and reconcile its evidence before dispatching the next attempt.
 
 Do not create a new tag or start a fresh publish workflow to recover an interrupted train.
 

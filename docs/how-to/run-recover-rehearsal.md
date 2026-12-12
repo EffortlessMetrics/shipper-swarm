@@ -176,13 +176,12 @@ Expected shape:
 
 ### Step 6 — trigger the resume
 
-```bash
-gh workflow run release.yml \
-  --repo EffortlessMetrics/shipper \
-  --ref <same-tag> \
-  --field mode=resume \
-  --field artifact_run_id=<run-id-from-step-3>
-```
+Follow [checkpoint approval](../release/release-preparation-checklist.md#approve-the-immediate-recovery-checkpoint)
+for the interrupted run. Confirm the protected recovery approval names its
+exact attempt, artifact ID and archive digest. Stop if newer work exists or
+the checkpoint is incomplete. Use the [release runbook](../release-runbook.md)
+to dispatch `mode=resume` with that run's ID and the same approved release
+source. Repeat the approval process for each later interruption.
 
 ### Step 7 — verify the resume
 

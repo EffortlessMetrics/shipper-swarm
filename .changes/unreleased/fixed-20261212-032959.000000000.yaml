@@ -1,0 +1,6 @@
+kind: fixed
+body: Bind release recovery to the approved predecessor run, attempt, artifact ID and archive digest so an older checkpoint cannot silently drop retry evidence.
+time: 2026-12-12T03:29:59Z
+custom:
+  Audience: Operators
+  Importance: Detailed

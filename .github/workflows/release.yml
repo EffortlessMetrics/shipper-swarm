@@ -67,7 +67,7 @@ on:
         required: false
         default: ''
       artifact_run_id:
-        description: 'For resume mode: the prior publish or resume run containing shipper-state-final.'
+        description: 'For resume mode: the approved immediate predecessor run containing shipper-state-final.'
         required: false
         default: ''
 
@@ -646,7 +646,7 @@ jobs:
   #     - --verify-timeout 10m and --readiness-timeout 15m allow for sparse-
   #       index propagation.
   #   If the runner times out mid-train, trigger the `resume`
-  #   workflow_dispatch with this run's ID to pick up from .shipper/state.json.
+  #   workflow_dispatch only after approving the final checkpoint below.
   # ---------------------------------------------------------------------------
   publish-crates-io:
     name: Publish to crates.io (via shipper)
@@ -663,6 +663,9 @@ jobs:
       group: em-ci-small
       labels: [self-hosted, linux, x64, em-ci, cx53, rust-large, trusted-pr]
     needs: [release-identity-gate, build-binaries, verify-binaries, release-proof-gate, msrv-gate, policy-gate]
+    concurrency:
+      group: shipper-crates-io-publication
+      cancel-in-progress: false
     environment: release
     permissions:
       contents: read
@@ -1018,13 +1021,31 @@ jobs:
 
       # --- Step 7: always persist final .shipper/ state --------------------
       - name: Upload .shipper/ (final state)
-        if: always()
+        id: checkpoint
+        if: >-
+          always() &&
+          (steps.publish.outcome == 'success' || steps.publish.outcome == 'failure' || steps.publish.outcome == 'cancelled') &&
+          hashFiles('.shipper/state.json') != ''
         uses: actions/upload-artifact@v7
         with:
           name: shipper-state-final
           path: .shipper/
           include-hidden-files: true
           retention-days: 90
+          if-no-files-found: error
+
+      - name: Record recovery checkpoint
+        if: always() && steps.checkpoint.outcome == 'success'
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.checkpoint.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.checkpoint.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          digest="${ARTIFACT_DIGEST#sha256:}"
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          printf 'Recovery checkpoint for review `%s:%s:%s:sha256:%s`\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ARTIFACT_ID" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
   # Create the GitHub Release. ONLY runs after crates.io publish succeeds.
@@ -1337,12 +1358,10 @@ jobs:
   #   mode            = "resume"
   #   artifact_run_id = the prior publish or resume workflow run ID that
   #                     uploaded shipper-state-final (never a preflight artifact)
-  #   ref             = the exact approved commit SHA (MUST match the plan ID
-  #                     in state.json or shipper will refuse to resume)
+  #   ref             = the approved release commit
   #
-  # The plan-ID check is intentional: if the workspace has changed between
-  # runs, resume aborts. This is the guardrail that keeps partial publishes
-  # from desyncing with the ledger.
+  # The release environment must identify the exact previous checkpoint.
+  # Source and plan identity alone cannot distinguish successive attempts.
   # ---------------------------------------------------------------------------
   release-resume:
     name: Release resume
@@ -1354,6 +1373,9 @@ jobs:
     runs-on:
       group: em-ci-small
       labels: [self-hosted, linux, x64, em-ci, cx53, rust-large, trusted-pr]
+    concurrency:
+      group: shipper-crates-io-publication
+      cancel-in-progress: false
     environment: release
     needs: [release-identity-gate]
     permissions:
@@ -1370,6 +1392,129 @@ jobs:
 
       - *source_python
       - *verify_worker_checkout
+
+      - name: Select prior .shipper/ state artifact
+        id: prior-state
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_RUN_ID" =~ ^[1-9][0-9]*$ ]] || {
+            echo "::error::resume requires a positive artifact_run_id from the prior publish or resume run"
+            exit 1
+          }
+          artifact_id="$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID/artifacts?per_page=100" | \
+            jq -ers --argjson run_id "$ARTIFACT_RUN_ID" '
+              [.[].artifacts[] | select(.name == "shipper-state-final")] |
+              if length != 1 then
+                error("expected exactly one shipper-state-final artifact in the selected run; missing or ambiguous evidence")
+              elif .[0].expired != false then
+                error("selected shipper-state-final artifact is expired or has unknown expiry")
+              elif .[0].workflow_run.id != $run_id then
+                error("selected artifact does not belong to the requested run")
+              elif (.[0].id | type) != "number" or .[0].id <= 0 or .[0].id != (.[0].id | floor) then
+                error("selected artifact has an invalid ID")
+              else .[0].id end')"
+          printf 'artifact_id=%s\n' "$artifact_id" >> "$GITHUB_OUTPUT"
+          printf 'Selected checkpoint, pending approval: run `%s`, artifact `%s` (`shipper-state-final`).\n' \
+            "$ARTIFACT_RUN_ID" "$artifact_id" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Bind approved recovery predecessor
+        id: predecessor
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPROVED_PREDECESSOR: ${{ vars.SHIPPER_APPROVED_RESUME_PREDECESSOR }}
+          APPROVED_SHA: ${{ needs.release-identity-gate.outputs.approved_sha }}
+          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
+          ARTIFACT_ID: ${{ steps.prior-state.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo "::error::Use a new resume dispatch with a reviewed checkpoint"
+            exit 1
+          fi
+          if [[ ! "$APPROVED_PREDECESSOR" =~ ^([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*):(sha256:[0-9a-f]{64})$ ]]; then
+            echo "::error::Missing or malformed protected recovery predecessor"
+            exit 1
+          fi
+          run_id="${BASH_REMATCH[1]}"
+          attempt="${BASH_REMATCH[2]}"
+          artifact_id="${BASH_REMATCH[3]}"
+          digest="${BASH_REMATCH[4]}"
+          [[ "$run_id" == "$ARTIFACT_RUN_ID" && "$run_id" != "$GITHUB_RUN_ID" && "$artifact_id" == "$ARTIFACT_ID" ]] || {
+            echo "::error::Selected run or artifact differs from the approved predecessor"
+            exit 1
+          }
+          [[ ! -e .shipper && ! -L .shipper ]] || {
+            echo "::error::Refusing to overlay retained evidence"
+            exit 1
+          }
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" |
+            jq -es --argjson id "$run_id" --argjson attempt "$attempt" --arg repo "$GITHUB_REPOSITORY" --arg sha "$APPROVED_SHA" '
+              length == 1 and (.[0] |
+                .id == $id and .run_attempt == $attempt and .status == "completed" and
+                .path == ".github/workflows/release.yml" and (.event == "push" or .event == "workflow_dispatch") and
+                .head_sha == $sha and .repository.full_name == $repo and .head_repository.full_name == $repo)
+            ' >/dev/null || { echo "::error::Unverified predecessor run, attempt or source"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" |
+            jq -es --argjson id "$artifact_id" --argjson run "$run_id" --arg sha "$APPROVED_SHA" --arg digest "$digest" '
+              length == 1 and (.[0] |
+                .id == $id and .name == "shipper-state-final" and .expired == false and
+                .workflow_run.id == $run and .workflow_run.head_sha == $sha and .digest == $digest)
+            ' >/dev/null || { echo "::error::Unverified predecessor artifact, source or digest"; exit 1; }
+          # The approval chooses exactly one artifact. The repository listing
+          # can veto stale evidence but must never choose a replacement.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=shipper-state-final&per_page=100" |
+            jq -es --argjson id "$artifact_id" --argjson run "$run_id" --arg sha "$APPROVED_SHA" --arg digest "$digest" '
+              [.[].artifacts[]] as $all |
+              [$all[] | select(.id == $id)] as $approved |
+              ($all | length) as $count |
+              $count > 0 and all(.[]; .total_count == $count) and
+              ([$all[].id] | unique | length) == $count and
+              ($approved | length) == 1 and
+              ($approved[0] | (.created_at | fromdateiso8601) > 0 and
+                .workflow_run.id == $run and .workflow_run.head_sha == $sha and
+                .expired == false and .digest == $digest) and
+              all($all[];
+                .name == "shipper-state-final" and
+                (.id == $id or
+                 (.created_at | fromdateiso8601) < ($approved[0].created_at | fromdateiso8601) or
+                 (.workflow_run.head_sha | test("^[0-9a-f]{40}$") and . != $sha)))
+            ' >/dev/null || { echo "::error::Newer, ambiguous or unverifiable recovery checkpoint. Review the release record."; exit 1; }
+          printf 'attempt=%s\n' "$attempt" >> "$GITHUB_OUTPUT"
+          printf 'Approved predecessor `%s`\n' "$APPROVED_PREDECESSOR" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download prior .shipper/ state
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ steps.prior-state.outputs.artifact_id }}
+          digest-mismatch: error
+          path: .shipper/
+          run-id: ${{ github.event.inputs.artifact_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Recheck predecessor after transfer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
+          APPROVED_ATTEMPT: ${{ steps.predecessor.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID" |
+            jq -es --argjson id "$ARTIFACT_RUN_ID" --argjson attempt "$APPROVED_ATTEMPT" '
+              length == 1 and (.[0] | .id == $id and .run_attempt == $attempt and .status == "completed")
+            ' >/dev/null || { echo "::error::Predecessor changed during transfer"; exit 1; }
+          for file in state.json events.jsonl release-identity.json; do
+            [[ -s ".shipper/$file" && -f ".shipper/$file" && ! -L ".shipper/$file" ]] || {
+              echo "::error::Missing or invalid recovered $file"
+              exit 1
+            }
+          done
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -1399,51 +1544,12 @@ jobs:
           installed="$(shipper --version)"
           test "$installed" = "shipper $APPROVED_VERSION"
 
-      - name: Select prior .shipper/ state artifact
-        id: prior-state
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
-        run: |
-          set -euo pipefail
-          [[ "$ARTIFACT_RUN_ID" =~ ^[1-9][0-9]*$ ]] || {
-            echo "::error::resume requires a positive artifact_run_id from the prior publish or resume run"
-            exit 1
-          }
-          artifact_id="$(gh api --paginate --slurp \
-            "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID/artifacts?per_page=100" | \
-            jq -er --argjson run_id "$ARTIFACT_RUN_ID" '
-              [.[].artifacts[] | select(.name == "shipper-state-final")] |
-              if length != 1 then
-                error("expected exactly one shipper-state-final artifact in the selected run; missing or ambiguous evidence")
-              elif .[0].expired != false then
-                error("selected shipper-state-final artifact is expired or has unknown expiry")
-              elif .[0].workflow_run.id != $run_id then
-                error("selected artifact does not belong to the requested run")
-              elif (.[0].id | type) != "number" or .[0].id <= 0 or .[0].id != (.[0].id | floor) then
-                error("selected artifact has an invalid ID")
-              else .[0].id end')"
-          printf 'artifact_id=%s\n' "$artifact_id" >> "$GITHUB_OUTPUT"
-          printf 'Resume predecessor: run `%s`, artifact `%s` (`shipper-state-final`).\n' \
-            "$ARTIFACT_RUN_ID" "$artifact_id" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Download prior .shipper/ state
-        uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ steps.prior-state.outputs.artifact_id }}
-          path: .shipper/
-          run-id: ${{ github.event.inputs.artifact_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Inspect recovered state
         env:
           APPROVAL_RECORD_REF: ${{ needs.release-identity-gate.outputs.approval_record_ref }}
           APPROVAL_RECORD_SHA: ${{ needs.release-identity-gate.outputs.approval_record_sha }}
         run: |
-          ls -la .shipper/
-          [ -f .shipper/state.json ] || { echo "::error::.shipper/state.json missing from recovered artifact"; exit 1; }
-          [ -f .shipper/release-identity.json ] || { echo "::error::.shipper/release-identity.json missing from recovered artifact"; exit 1; }
+          set -euo pipefail
           cargo xtask release-identity \
             --approved-sha "${{ needs.release-identity-gate.outputs.approved_sha }}" \
             --approved-tree "${{ needs.release-identity-gate.outputs.approved_tree }}" \
@@ -1554,6 +1660,7 @@ jobs:
           }
 
       - name: shipper resume
+        id: resume
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
         run: |
@@ -1580,7 +1687,11 @@ jobs:
             --retry-strategy exponential
 
       - name: Upload .shipper/ (post-resume state)
-        if: always()
+        id: checkpoint
+        if: >-
+          always() &&
+          (steps.resume.outcome == 'success' || steps.resume.outcome == 'failure' || steps.resume.outcome == 'cancelled') &&
+          hashFiles('.shipper/state.json') != ''
         uses: actions/upload-artifact@v7
         with:
           name: shipper-state-final
@@ -1589,3 +1700,17 @@ jobs:
             ${{ steps.auth-evidence.outcome != 'success' && '!.shipper/auth-evidence.json' || '' }}
           include-hidden-files: true
           retention-days: 90
+          if-no-files-found: error
+
+      - name: Record recovery checkpoint
+        if: always() && steps.checkpoint.outcome == 'success'
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.checkpoint.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.checkpoint.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          digest="${ARTIFACT_DIGEST#sha256:}"
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          printf 'Recovery checkpoint for review `%s:%s:%s:sha256:%s`\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ARTIFACT_ID" "$digest" >> "$GITHUB_STEP_SUMMARY"
