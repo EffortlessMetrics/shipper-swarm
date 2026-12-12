@@ -190,7 +190,7 @@ def history(chain, identity, tag, workflow):
     previous = None
     for index, item in enumerate(chain):
         files = checkpoint_files(item, workflow, tag, index == 0, index == len(chain) - 1)
-        require(decode(files["release-identity.json"]) == dict(identity, tag=tag), "wrong retained approval")
+        require(decode(files["release-identity.json"]) == identity, "wrong retained approval")
         check_auth(decode(files["auth-evidence.json"]), identity, item["workflow_run"]["id"], index == 0)
         if previous:
             require(all(files[k] == previous[k] for k in FIXED)
@@ -409,7 +409,10 @@ def verify(checkpoints, output, tag_oid, report_sha256=None, operation=None):
             "missing or changed release notes")
     approved = binary["approval"]()
     chain = checkpoint_list(sha, checkpoints)
-    evidence = history(chain, identity, tag, workflow)
+    # The approved binary set predates the release tag. Bind the exact
+    # annotated object only to the release checkpoints and final report.
+    tagged_identity = dict(identity, tag=tag, tag_object=tag_oid)
+    evidence = history(chain, tagged_identity, tag, workflow)
     stage = output / "assets"
     if report_sha256 is None:
         output.mkdir(mode=0o700, exist_ok=False)
@@ -440,7 +443,7 @@ def verify(checkpoints, output, tag_oid, report_sha256=None, operation=None):
     require(dispatch_matches(dispatch["head_branch"], workflow), "wrong binary workflow ref")
     confirm_release(release, tag, body)
     binary["verify_stage"](stage, identity, approved)
-    report = dict(schema_version="shipper.finalization.v1", identity=dict(identity, tag=tag),
+    report = dict(schema_version="shipper.finalization.v1", identity=tagged_identity,
                   tag_oid=tag_oid, workflow=workflow, plan_id=plan["plan_id"], checkpoints=checkpoints,
                   binary_approval=os.environ["APPROVED_BINARY_SET"], reviewed_assets=manifest["assets"],
                   notes_sha256=digest(notes), release=release)

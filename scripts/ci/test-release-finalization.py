@@ -116,7 +116,7 @@ class Finalization(unittest.TestCase):
         if self.identity["auth_posture"] == "fallback_secret":
             auth["auth_action"].update(outcome="failure", token_minted=False)
             auth["fallback"]["used"] = True
-        self.files = {"release-identity.json": f.encoded(dict(self.identity, tag=TAG_NAME)), "auth-evidence.json": f.encoded(auth),
+        self.files = {"release-identity.json": f.encoded(dict(self.identity, tag=TAG_NAME, tag_object=TAG)), "auth-evidence.json": f.encoded(auth),
                       "plan.txt": f.encoded(self.plan), "preflight.json": f.encoded({"plan_id": self.plan["plan_id"]}),
                       "preflight_workspace_verify.txt": b"workspace dry-run: exit_code=0\n",
                       "events.jsonl": b"{}\n" * (index + 1), "receipt.json": b"{}", "lock.guard": b"",
@@ -448,12 +448,32 @@ class Finalization(unittest.TestCase):
         self.pack()
         self.refuse("unexpected checkpoint member")
 
+    def test_each_checkpoint_requires_the_recorded_tag_object(self):
+        self.assertNotIn("tag_object", self.identity)
+        self.check()
+        for resume in (False, True):
+            if resume:
+                self.add_checkpoint()
+            original = self.files["release-identity.json"]
+            for value in (None, SHA, "d" * 40):
+                retained = f.decode(original)
+                if value is None:
+                    del retained["tag_object"]
+                else:
+                    retained["tag_object"] = value
+                self.files["release-identity.json"] = f.encoded(retained)
+                self.pack()
+                self.refuse("retained approval")
+            self.files["release-identity.json"] = original
+            self.pack()
+            self.check()
+
     def test_wrong_identity_or_auth_and_missing_receipt(self):
         self.add_checkpoint()
-        self.files["release-identity.json"] = f.encoded(dict(self.identity, tag=TAG_NAME, approved_tree="d" * 40))
+        self.files["release-identity.json"] = f.encoded(dict(self.identity, tag=TAG_NAME, tag_object=TAG, approved_tree="d" * 40))
         self.pack()
         self.refuse("retained approval")
-        self.files["release-identity.json"] = f.encoded(dict(self.identity, tag=TAG_NAME))
+        self.files["release-identity.json"] = f.encoded(dict(self.identity, tag=TAG_NAME, tag_object=TAG))
         auth = self.files["auth-evidence.json"]
         self.files["auth-evidence.json"] = auth.replace(b"trusted_publishing", b"fallback_secret")
         self.pack()
