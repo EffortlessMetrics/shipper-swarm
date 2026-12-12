@@ -739,8 +739,12 @@ mod tests {
         let publish = workflow_job("publish-crates-io");
         assert!(publish.contains("https://crates.io/api/v1/crates/"));
         assert!(publish.contains("https://index.crates.io/"));
-        assert!(publish.contains("jq -s -e"));
-        assert!(publish.contains("cargo install shipper --version"));
+        let (before_install, _) = publish
+            .split_once("cargo install shipper --version")
+            .expect("public install smoke is required");
+        assert!(before_install.contains(
+            r#"python -IB scripts/release/verify_crate.py "$source" "$c" "$version" < "$response""#
+        ));
 
         let resume = workflow_job("release-resume");
         assert!(resume.contains("artifact_run_id"));
