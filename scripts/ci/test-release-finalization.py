@@ -1,0 +1,409 @@
+"""Offline operator verification for completed push and resumed release trains."""
+
+import importlib.util
+import io
+import os
+import json
+import shutil
+import subprocess
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+module = importlib.util.spec_from_file_location("finalization", ROOT / "scripts/release/verify_finalization.py")
+f = importlib.util.module_from_spec(module)
+module.loader.exec_module(f)
+SHA, TREE, TAG = "a" * 40, "b" * 40, "c" * 40
+VERSION = "0.5.0"
+TAG_NAME = "v" + VERSION
+FUTURE = "2099-06-01T10:01:00Z"
+PAST = "2026-03-05T10:01:00Z"
+NAMES = sorted(p.parent.name for p in (ROOT / "crates").glob("shipper*/Cargo.toml"))
+CRATES = {name: f.digest(name.encode()) for name in NAMES}
+
+
+class Finalization(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.start = os.getcwd()
+        os.chdir(ROOT)
+        self.addCleanup(os.chdir, self.start)
+        self.enterContext(patch.dict(os.environ, dict(
+            APPROVED_SHA=SHA, APPROVED_TREE=TREE, APPROVED_VERSION=VERSION, APPROVAL_RECORD_REF="review-476",
+            APPROVAL_RECORD_SHA="e" * 40, APPROVED_REGISTRY="crates-io", APPROVED_AUTH_POSTURE="trusted_publishing",
+        )))
+        self.identity = f.binary["approved_identity"]()
+        self.assets = {name: name.encode() for t in f.binary["targets"] for name in f.binary["asset_names"](t)}
+        self.manifest = dict(
+            schema_version="shipper.reviewed_binaries.v1", identity=self.identity,
+            dispatch=dict(repository=f.REPO, workflow_sha=SHA, workflow_ref=f"{f.REPO}/{f.binary['WORKFLOW']}@refs/heads/main",
+                          event="workflow_dispatch", mode="binaries", run_id=20, run_attempt=1),
+            bundles={name: dict(expires_at=FUTURE) for name in (
+                f.binary["IDENTITY"], f.binary["SUMMARY"], *("shipper-" + t for t in f.binary["targets"]))},
+            assets={name: f.digest(data) for name, data in self.assets.items()})
+        self.approve()
+        self.notes = (ROOT / f"RELEASE_NOTES_{TAG_NAME}.md").read_text(encoding="utf-8")
+        self.release = dict(id=500, tag_name=TAG_NAME, target_commitish="main", prerelease=False, draft=False, body=self.notes)
+        self.rows = []
+        self.checkpoints = []
+        self.files = {}
+        self.api_data = {}
+        self.public = dict(self.assets)
+        self.plan = dict(plan_id="d" * 64, packages=[dict(name=name, version=VERSION) for name in NAMES])
+        self.outcome = dict(plan_id=self.plan["plan_id"], status="terminal", execution_result="success",
+                            publication_performed=False)
+        self.tag_sha = SHA
+        self.errors = set()
+        self.calls = []
+        self.add_checkpoint()
+        self.enterContext(patch.dict(f.binary["proof"], source_identity=lambda sha, tree: self.assertEqual((sha, tree), (SHA, TREE))))
+        self.enterContext(patch.dict(f.binary, api=self.api, select=self.select))
+        self.enterContext(patch.dict(f.binary["listing"].__globals__, api=self.api))
+        self.enterContext(patch.object(f, "run", self.command))
+        self.enterContext(patch("subprocess.run", side_effect=AssertionError("unexpected live invocation")))
+
+    def approve(self):
+        os.environ["APPROVED_BINARY_SET"] = "20:1:sha256:" + f.digest(f.encoded(self.manifest))
+
+    def select(self, path, identity, approved):
+        # The six-bundle downloader has its own provider fixture. Exercise
+        # the actual reviewed-manifest and staged-byte checks on both edges.
+        path.mkdir()
+        (path / f.binary["MANIFEST"]).write_bytes(f.encoded(self.manifest))
+        for name, data in self.assets.items():
+            (path / name).write_bytes(data)
+        f.binary["verify_stage"](path, identity, approved)
+
+    def add_checkpoint(self):
+        index = len(self.rows)
+        run_id = 51 + index
+        when = f"2026-03-0{index + 1}T10:00:00Z"
+        origin = dict(id=run_id, head_sha=SHA)
+        self.rows.append(dict(name=f.STATE, id=run_id + 10, workflow_run=origin, created_at=when, expires_at=FUTURE, expired=False))
+        self.checkpoints.append(None)
+        repository = {"full_name": f.REPO}
+        self.api_data[f"runs/{run_id}"] = dict(**origin, run_attempt=1, status="completed", repository=repository,
+                                              head_repository=repository, path=f.binary["WORKFLOW"],
+                                              event="workflow_dispatch" if index else "push", head_branch="main" if index else TAG_NAME)
+        job, verb, upload = (("Release resume", "shipper resume", "Upload .shipper/ (post-resume state)") if index else
+                             ("Publish to crates.io (via shipper)", "shipper publish", "Upload .shipper/ (final state)"))
+        steps = [dict(name=name, conclusion="success", status="completed", started_at=when, completed_at=when)
+                 for name in (verb, upload, "Record recovery checkpoint", "shipper preflight")]
+        self.api_data[f"runs/{run_id}/attempts/1/jobs?per_page=100"] = dict(total_count=1, jobs=[
+            dict(id=300 + index, name=job, steps=steps, run_id=run_id, run_attempt=1, status="completed", head_sha=SHA)])
+        auth = dict(schema_version="shipper.release_auth_evidence.v1", workflow="Release", environment="release",
+                    job="release-resume" if index else "publish-crates-io", commit=SHA, tree=TREE, run_id=str(run_id),
+                    run_attempt="1", workflow_event_commit=SHA, selected_token_source="trusted_publishing")
+        self.files = {"release-identity.json": f.encoded(dict(self.identity, tag=TAG_NAME)), "auth-evidence.json": f.encoded(auth),
+                      "plan.txt": f.encoded(self.plan), "preflight.json": f.encoded({"plan_id": self.plan["plan_id"]}),
+                      "preflight_workspace_verify.txt": b"workspace dry-run: exit_code=0\n",
+                      "events.jsonl": b"{}\n" * (index + 1), "receipt.json": b"{}", "lock.guard": b"",
+                      "cache/sh/ip/shipper.etag": b"etag",
+                      "state.json": f.encoded(dict(plan_id=self.plan["plan_id"], packages={"shipper": dict(attempts=index + 1)}))}
+        self.pack()
+
+    def pack(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name, data in self.files.items():
+                archive.writestr(name, data)
+        row = self.rows[-1]
+        data = buffer.getvalue()
+        self.api_data[f'artifacts/{row["id"]}/zip'] = data
+        row.update(digest="sha256:" + f.digest(data), size_in_bytes=len(data))
+        self.checkpoints[-1] = f'{row["workflow_run"]["id"]}:1:{row["id"]}:{row["digest"]}'
+
+    def api(self, path):
+        if path.startswith(f"artifacts?name={f.STATE}"):
+            return f.encoded(dict(total_count=len(self.rows), artifacts=list(reversed(self.rows))))
+        value = self.api_data[path]
+        return value if isinstance(value, bytes) else f.encoded(value)
+
+    def command(self, label, command, *, cwd=None, env=None, timeout=None):
+        self.calls.append(label)
+        if label in self.errors:
+            raise ValueError(label + " failed")
+        args = list(map(str, command))
+        if args[0] == "gh":
+            self.assertEqual(args[1:6], ["api", "--hostname", "github.com", "--method", "GET"])
+            if args[6] == f"repos/{f.REPO}":
+                return f.encoded(dict(full_name=f.REPO, permissions=dict(push="no drafts" not in self.errors)))
+            self.assertTrue(args[6].startswith(f"repos/{f.REPO}/"))
+            path = args[6].removeprefix(f"repos/{f.REPO}/")
+            if path in ("releases/500/assets?per_page=100", "releases/500"):
+                assets = [dict(name=name, id=i, size=len(data), state="uploaded", digest="sha256:" + f.digest(data))
+                          for i, (name, data) in enumerate(self.public.items(), 1)]
+                if path == "releases/500":
+                    return f.encoded(dict(self.release, assets=[] if "changed" in self.errors else assets))
+                return f.encoded(assets)
+            if path.startswith("releases/assets/"):
+                return list(self.public.values())[int(path.split("/")[-1]) - 1]
+            return f.encoded({
+                "git/ref/heads/main": dict(ref="refs/heads/main", object=dict(type="commit", sha=SHA)),
+                "git/ref/tags/" + TAG_NAME: dict(ref="refs/tags/" + TAG_NAME, object=dict(type="tag", sha=TAG)),
+                "git/tags/" + TAG: dict(sha=TAG, tag=TAG_NAME, object=dict(type="commit", sha=self.tag_sha)),
+                "releases?per_page=100": [self.release] if self.release else [],
+            }[path])
+        if args[0] == "curl":
+            name = args[-1].split("/")[-1]
+            if args[-1].startswith("https://index.crates.io/sh/ip/"):
+                version = "0.4.0" if name == "shipper" and "missing" in self.errors else VERSION
+                return f.encoded(dict(name=name, vers=version, yanked="yanked" in self.errors, cksum=CRATES[name])).replace(b"\n", b"")
+            self.assertEqual(args[-1], f"https://github.com/{f.REPO}/releases/download/{TAG_NAME}/{name}")
+            return self.public[name]
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertNotIn("CARGO_REGISTRY_TOKEN", env)
+        if args[0] == "git":
+            self.assertEqual(args[1:], ["show", "HEAD:RELEASE_NOTES_v0.5.0.md"])
+            return self.notes.encode()
+        if args[:2] == ["cargo", "build"]:
+            self.assertIn("--locked", args)
+        elif args[1:] == ["verify-release-preflight"]:
+            self.assertTrue((cwd / ".shipper/preflight.json").is_file())
+        elif args[1] == "status" and "--help" not in args:
+            self.assertIn("--durable", args)
+            self.assertEqual(args[-2:], ["--registry", "crates-io"])
+            return f.encoded(dict(schema_version="shipper.status.durable.v1", outcome=self.outcome))
+        elif args == ["cargo", "generate-lockfile"]:
+            manifest = f.tomllib.loads((cwd / "Cargo.toml").read_text())
+            self.assertEqual(manifest["dependencies"], {k: "=" + VERSION for k in NAMES})
+            lock = ""
+            for name, checksum in CRATES.items():
+                if name == "shipper" and "resolution" in self.errors:
+                    continue
+                lock += (f'[[package]]\nname="{name}"\nversion="{VERSION}"\nchecksum="{checksum}"\n'
+                         'source="registry+https://github.com/rust-lang/crates.io-index"\n')
+            (cwd / "Cargo.lock").write_text(lock)
+        elif args[0] == "cargo":
+            self.assertEqual(args[:-1], ["cargo", "install", "shipper", "--version", "=" + VERSION,
+                                         "--registry", "crates-io", "--locked", "--root"])
+            exe = Path(args[-1]) / "bin/shipper"
+            self.assertFalse(exe.parent.parent.exists())
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"fixture only")
+        elif args[1:] == ["--version"]:
+            return b"shipper 0.5.0"
+        else:
+            self.assertEqual(args[2:], ["--help"])
+            return f"Usage: shipper {args[1]}".encode()
+        return b""
+
+    def check(self, expected="complete"):
+        output = self.root / str(len(self.calls))
+        self.assertEqual(f.verify(self.checkpoints, output, TAG), expected)
+        return f.decode((output / "finalization.json").read_bytes())["release"]
+
+    def refuse(self, message):
+        output = self.root / str(len(self.calls))
+        with self.assertRaisesRegex(ValueError, message):
+            f.verify(self.checkpoints, output, TAG)
+        self.assertFalse((output / "finalization.json").exists())
+
+    def test_push_and_resumed_completion_repeat_without_writes(self):
+        first = self.check()
+        self.assertEqual(len(first["assets"]), 16)
+        self.add_checkpoint()
+        self.add_checkpoint()
+        self.assertEqual(self.check(), first)
+        self.assertEqual(self.check(), first)
+
+    def test_resume_can_complete_missing_steps_only(self):
+        self.add_checkpoint()
+        release = self.release
+        self.release = None
+        self.check("create_draft")
+        self.release = dict(release, draft=True)
+        name, data = self.public.popitem()
+        self.assertEqual(self.check("upload_missing")["missing"], [name])
+        self.public[name] = data
+        self.check("publish_draft")
+        self.release = release
+        self.check()
+        self.public.pop(name)
+        self.assertEqual(self.check("upload_missing")["missing"], [name])
+
+    def test_refuse_conflicts_instead_of_replacing(self):
+        with self.assertRaisesRegex(ValueError, "recorded tag object"):
+            f.verify(self.checkpoints, self.root / "bad-tag", "d" * 40)
+        self.tag_sha = "f" * 40
+        self.refuse("tag does not point")
+        self.tag_sha = SHA
+        self.release["body"] = "unreviewed"
+        self.refuse("existing release")
+        self.release["body"] = self.notes
+        self.public[next(iter(self.assets))] = b"changed"
+        self.refuse("asset differs")
+
+    def test_insufficient_visibility_or_changing_assets(self):
+        self.errors = {"no drafts"}
+        self.refuse("see drafts")
+        self.errors = {"changed"}
+        self.refuse("release changed")
+
+    def test_expired_or_substituted_approved_bytes(self):
+        self.manifest["bundles"][f.binary["SUMMARY"]]["expires_at"] = PAST
+        self.refuse("manifest differs")
+        self.approve()
+        self.refuse("expired")
+
+    def test_actual_release_state_tar_is_checked_by_contents(self):
+        def bundle():
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+                for name, data in self.files.items():
+                    member = tarfile.TarInfo(f.STATE + "/" + name)
+                    member.size = len(data)
+                    tar.addfile(member, io.BytesIO(data))
+            return buffer.getvalue()
+        self.public[f.PUBLIC_STATE] = bundle()
+        self.check()
+        self.files["events.jsonl"] = b"wrong checkpoint"
+        self.public[f.PUBLIC_STATE] = bundle()
+        self.refuse("public state differs")
+
+    def test_reject_stale_missing_and_wrong_producer(self):
+        old = self.checkpoints.copy()
+        self.add_checkpoint()
+        complete = self.checkpoints
+        self.checkpoints = old
+        self.refuse("newest")
+        self.checkpoints = complete
+        self.api_data["runs/52"]["run_attempt"] = 2
+        self.refuse("producer")
+        self.api_data["runs/52"]["run_attempt"] = 1
+        self.rows[-1]["expired"] = True
+        self.refuse("expired")
+
+    def test_duplicate_and_incomplete_listings(self):
+        self.rows.append(self.rows[0])
+        self.refuse("duplicate")
+        self.rows.pop()
+        self.add_checkpoint()
+        self.rows[0]["created_at"] = self.rows[1]["created_at"]
+        self.refuse("ambiguous")
+
+    def test_checkpoint_and_history_must_match(self):
+        self.add_checkpoint()
+        self.api_data["artifacts/62/zip"] += b"altered"
+        self.refuse("checkpoint download")
+        self.files["events.jsonl"] = b"only the suffix"
+        self.pack()
+        self.refuse("resume lost")
+        self.files["events.jsonl"] = b"{}\n{}\n"
+        self.files["state.json"] = f.encoded(dict(plan_id=self.plan["plan_id"], packages={"shipper": dict(attempts=0)}))
+        self.pack()
+        self.refuse("attempts")
+        self.files["../state.json"] = b"unexpected"
+        self.pack()
+        self.refuse("unexpected checkpoint member")
+
+    def test_wrong_identity_or_auth_and_missing_receipt(self):
+        self.add_checkpoint()
+        self.files["release-identity.json"] = f.encoded(dict(self.identity, tag=TAG_NAME, approved_tree="d" * 40))
+        self.pack()
+        self.refuse("retained approval")
+        self.files["release-identity.json"] = f.encoded(dict(self.identity, tag=TAG_NAME))
+        auth = self.files["auth-evidence.json"]
+        self.files["auth-evidence.json"] = auth.replace(b"trusted_publishing", b"fallback_secret")
+        self.pack()
+        self.refuse("authentication")
+        self.files["auth-evidence.json"] = auth
+        self.files.pop("receipt.json")
+        self.pack()
+        self.refuse("no final receipt")
+
+    def test_no_release_without_full_plan_success(self):
+        for change in (dict(status="interrupted"), dict(status="evidence_disagreement"),
+                       dict(plan_id="a" * 64), dict(execution_result="partial_failure")):
+            with patch.dict(self.outcome, change):
+                self.refuse("full-plan")
+        self.assertNotIn("public download", self.calls)
+        self.api_data["runs/51/attempts/1/jobs?per_page=100"]["jobs"][0]["steps"][0]["conclusion"] = "failure"
+        self.refuse("invocation")
+
+    def test_missing_yanked_and_resolution_errors_stop_before_install(self):
+        for error in ("missing", "yanked", "resolution"):
+            self.errors = {error}
+            self.refuse("missing or yanked|dependency resolution")
+            self.assertNotIn("clean public install", self.calls)
+
+    def test_failed_preflight_install_or_help_never_reaches_assets(self):
+        for label in ("retained release preflight", "clean public install", "installed resume help"):
+            self.errors = {label}
+            self.refuse(label)
+        self.assertNotIn("public version", self.calls[:self.calls.index("clean public install")])
+
+    def test_check_producer_step_contract(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        self.add_checkpoint()
+        for key, page in self.api_data.items():
+            if "/jobs?" in key:
+                job = page["jobs"][0]
+                for item in [job, *job["steps"]]:
+                    self.assertIn("name: " + item["name"] + "\n", workflow)
+
+
+class Runbook(unittest.TestCase):
+    def test_reviewed_operation_only(self):
+        text = (ROOT / "docs/release-runbook.md").read_text().split("### Complete only the missing operation")[1]
+        block = text.split("```bash\n", 1)[1].split("```", 1)[0]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # Only fixture programs and these local text utilities are in PATH.
+            bash = shutil.which("bash")
+            for tool in ("jq", "cut", "sha256sum"):
+                if tool == "sha256sum" and not shutil.which(tool):
+                    (root / tool).write_text(f"#!{bash}\nexec {shutil.which('shasum')} -a 256 \"$@\"\n")
+                    (root / tool).chmod(0o700)
+                else:
+                    (root / tool).symlink_to(shutil.which(tool))
+            (root / "gh").write_text(f'#!{bash}\nprintf "%s\\n" "$*" >> "$CALLS"\n')
+            (root / "gh").chmod(0o700)
+            calls = root / "calls"
+            report = root / "report"
+            name = "shipper-test.tar.gz"
+            asset = root / "result/assets" / name
+            asset.parent.mkdir(parents=True)
+            asset.write_bytes(b"fixture")
+            notes = (ROOT / f"RELEASE_NOTES_{TAG_NAME}.md").read_bytes()
+            for operation, expected in (("create_draft", "release create"), ("upload_missing", "release upload"),
+                                        ("publish_draft", "release edit"), ("complete", ""), ("unexpected", "")):
+                report.write_text(json.dumps(dict(release=dict(operation=operation, missing=[name]), tag_oid=TAG,
+                                                  identity=dict(approved_sha=SHA), notes_sha256=f.digest(notes),
+                                                  reviewed_assets={name: f.digest(b"fixture")})))
+                env = dict(PATH=temp, CALLS=str(calls), APPROVED_VERSION=VERSION, APPROVED_SHA=SHA,
+                           REVIEWED_OPERATION=operation, RELEASE_TAG_OID=TAG, report=str(report))
+                env["pass"] = temp
+                for conflict in (False, True):
+                    calls.write_text("")
+                    env["REVIEWED_OPERATION"] = "wrong" if conflict else operation
+                    result = subprocess.run([bash, "--noprofile", "--norc", "-c", block], cwd=ROOT, env=env, capture_output=True)
+                    actual = calls.read_text()
+                    if conflict or operation == "unexpected":
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse(actual)
+                        continue
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    if not expected:
+                        self.assertFalse(actual)
+                        continue
+                    self.assertEqual(len(actual.splitlines()), 1)
+                    self.assertTrue(actual.startswith(f"{expected} {TAG_NAME} --repo {f.REPO} "))
+                    self.assertNotIn("--clobber", actual)
+                    if operation == "create_draft":
+                        self.assertIn("--verify-tag --draft", actual)
+                    elif operation == "upload_missing":
+                        self.assertTrue(actual.rstrip().endswith(str(asset)))
+                    else:
+                        self.assertIn("--draft=false", actual)
+
+
+if __name__ == "__main__":
+    unittest.main()

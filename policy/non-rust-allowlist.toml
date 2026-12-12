@@ -623,6 +623,28 @@ covered_by = ["cargo test -p xtask --test release_binary_workflow"]
 created = "2026-10-28"
 review_after = "2027-01-28"
 
+[[file]]
+path = "scripts/release/verify_finalization.py"
+kind = "release_binary_verifier"
+surface = "release"
+classification = "script"
+owner = "release/ci"
+reason = "Check the approved checkpoint history, public packages and reviewed release assets after a successful publish or resume. Report only missing operator steps."
+covered_by = ["docs/release-runbook.md", "cargo test -p xtask --test release_finalization"]
+created = "2026-12-12"
+review_after = "2027-03-12"
+
+[[file]]
+path = "scripts/ci/test-release-finalization.py"
+kind = "ci_policy_script"
+surface = "ci"
+classification = "script"
+owner = "release/ci"
+reason = "Exercise release completion, missing steps, stale checkpoints and conflicting public evidence using offline fixtures."
+covered_by = ["cargo test -p xtask --test release_finalization"]
+created = "2026-12-12"
+review_after = "2027-03-12"
+
 # ─── Per-crate agent docs and per-crate README ──────────────────────────────
 
 [[glob]]
