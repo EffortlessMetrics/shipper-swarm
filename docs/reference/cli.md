@@ -171,7 +171,8 @@ DNS, resolved-address, account, namespace, or administrative isolation.
   `--registries` and `--registry` when using this flag. For plan, preflight,
   status, doctor, publish and resume, use either a catalog selector or
   single-target options (`--registry`, `--api-base`). Mixing the two fails
-  even when the flags appear on opposite sides of the command.
+  even when the flags appear on opposite sides of the command. Specify each
+  destination option only once, including `--rehearsal-registry`.
 - `--state-dir <path>` — directory for `.shipper/` state
 - `--format <text|json>` — output format for structured commands
 - `--verbose`, `-q/--quiet` — verbosity controls

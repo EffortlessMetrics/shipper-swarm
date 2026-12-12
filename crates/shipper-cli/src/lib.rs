@@ -397,6 +397,30 @@ fn uses_catalog_targets(cli: &Cli) -> bool {
     )
 }
 
+// Clap has already validated option syntax, but a repeated global option on
+// the other side of the command replaces its earlier value in ArgMatches.
+// Reject this ambiguity before interpreting the surviving destination.
+fn validate_destination_occurrences(
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> std::result::Result<(), clap::Error> {
+    let mut seen = BTreeSet::new();
+    for arg in args.take_while(|arg| arg != "--") {
+        let Some(value) = arg.to_str() else { continue };
+        let flag = value.split_once('=').map_or(value, |(flag, _)| flag);
+        if matches!(
+            flag,
+            "--registry" | "--registries" | "--api-base" | "--rehearsal-registry"
+        ) && !seen.insert(flag.to_owned())
+        {
+            return Err(cli_command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("{flag} cannot be used multiple times"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_cli_combinations(cli: &Cli) -> std::result::Result<(), clap::Error> {
     // Global flags can appear on opposite sides of a subcommand. Check the
     // combined values as well as clap's per-command conflict rules.
@@ -471,7 +495,12 @@ fn validate_cli_combinations(cli: &Cli) -> std::result::Result<(), clap::Error> 
 
 // Preserve the configured index when the caller repeats the same API. A
 // different explicit API must not carry the previous target's sparse URL.
-fn apply_single_registry_config(target: &mut Registry, cli: &Cli, config: &ShipperConfig) {
+fn apply_single_registry_config(
+    target: &mut Registry,
+    cli: &Cli,
+    config: &ShipperConfig,
+    opts: &RuntimeOptions,
+) {
     if let Some(registry) = &config.registry {
         if cli.registry.is_none() {
             target.name.clone_from(&registry.name);
@@ -481,8 +510,7 @@ fn apply_single_registry_config(target: &mut Registry, cli: &Cli, config: &Shipp
             target.index_base.clone_from(&registry.index_base);
             return;
         }
-        if registry.name == target.name && same_configured_api(registry, target, cli.allow_loopback)
-        {
+        if registry.name == target.name && same_configured_api(registry, target, opts) {
             target.index_base.clone_from(&registry.index_base);
             return;
         }
@@ -500,16 +528,14 @@ fn apply_single_registry_config(target: &mut Registry, cli: &Cli, config: &Shipp
 fn same_configured_api(
     configured: &shipper_config::RegistryConfig,
     target: &Registry,
-    allow_loopback: bool,
+    opts: &RuntimeOptions,
 ) -> bool {
     if configured.api_base.trim_end_matches('/') == target.api_base.trim_end_matches('/') {
         return true;
     }
     // Compare parsed endpoints without DNS or requests. Preserve path case
     // and never normalize the API spelling used in the historical plan hash.
-    let policy = RegistryPolicy::secure()
-        .with_private(configured.allow_private)
-        .with_loopback(allow_loopback);
+    let policy = registry_policy(opts, &target.name);
     let parsed = |api_base: &str| {
         ValidatedRegistry::new(
             Registry {
@@ -1954,7 +1980,9 @@ pub fn run() -> Result<std::process::ExitCode> {
         return Ok(std::process::ExitCode::SUCCESS);
     }
 
-    if let Err(error) = validate_cli_combinations(&cli) {
+    if let Err(error) = validate_destination_occurrences(std::env::args_os().skip(1))
+        .and_then(|()| validate_cli_combinations(&cli))
+    {
         error.exit();
     }
 
@@ -2116,7 +2144,6 @@ pub fn run() -> Result<std::process::ExitCode> {
     }
 
     let config_for_merge = config.unwrap_or_default();
-    apply_single_registry_config(&mut spec.registry, &cli, &config_for_merge);
     let registries = selected_catalog_names(&cli, &config_for_merge)?;
 
     // Build CLI overrides
@@ -2194,6 +2221,7 @@ pub fn run() -> Result<std::process::ExitCode> {
 
     // Merge CLI overrides with config (or defaults if no config)
     let opts: RuntimeOptions = config_for_merge.build_runtime_options(cli_overrides);
+    apply_single_registry_config(&mut spec.registry, &cli, &config_for_merge, &opts);
 
     check_execution_encryption(&cli, opts.encryption.enabled)?;
 
@@ -5612,16 +5640,20 @@ struct StatusPackageReport {
     exists: bool,
 }
 
+fn registry_policy(opts: &RuntimeOptions, name: &str) -> RegistryPolicy {
+    let trust = opts.registry_policies.get(name);
+    RegistryPolicy::secure()
+        .with_private(trust.is_some_and(|policy| policy.allow_private))
+        .with_loopback(trust.is_some_and(|policy| policy.allow_loopback))
+}
+
 fn build_status_registry_report(
     ws: &plan::PlannedWorkspace,
     reporter: &mut dyn Reporter,
     opts: &RuntimeOptions,
 ) -> Result<StatusRegistryReport> {
     reporter.info("initializing registry client...");
-    let trust = opts.registry_policies.get(&ws.plan.registry.name);
-    let policy = shipper_core::registry::RegistryPolicy::secure()
-        .with_private(trust.is_some_and(|policy| policy.allow_private))
-        .with_loopback(trust.is_some_and(|policy| policy.allow_loopback));
+    let policy = registry_policy(opts, &ws.plan.registry.name);
     let reg =
         shipper_core::registry::RegistryClient::with_policy(ws.plan.registry.clone(), policy)?;
 
@@ -7420,6 +7452,18 @@ mod tests {
         assert_eq!(cli.verify_mode.as_deref(), Some("package"));
         assert_eq!(cli.policy.as_deref(), Some("safe"));
         assert_eq!(cli.format, "json");
+    }
+
+    #[test]
+    fn destination_occurrences_ignore_attached_values_and_positional_text() {
+        let args = [
+            "--package=--registry",
+            "--registry",
+            "private",
+            "--",
+            "--registry=other",
+        ];
+        assert!(validate_destination_occurrences(args.into_iter().map(Into::into)).is_ok());
     }
 
     #[test]
