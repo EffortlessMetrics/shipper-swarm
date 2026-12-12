@@ -129,7 +129,7 @@ fn run_clean_later_registry_hold_preserves_all_selected_evidence() {
 
 #[test]
 #[serial_test::serial]
-fn run_clean_later_registry_owner_preserves_all_selected_evidence() {
+fn run_clean_later_registry_owner_from_other_workspace_preserves_all_selected_evidence() {
     for missing_metadata in [false, true] {
         for force in [false, true] {
             for keep_receipt in [false, true] {
@@ -137,9 +137,10 @@ fn run_clean_later_registry_owner_preserves_all_selected_evidence() {
                 let state_dir = directory.path().join(".shipper");
                 let (directories, mut retained) = multi_directory_artifacts(&state_dir);
                 let held_dir = &directories[2];
-                let owner = shipper_core::lock::LockFile::acquire(held_dir, Some(directory.path()))
+                let other_workspace = directory.path().join("another-workspace");
+                let owner = shipper_core::lock::LockFile::acquire(held_dir, Some(&other_workspace))
                     .unwrap();
-                let lock_path = shipper_core::lock::lock_path(held_dir, Some(directory.path()));
+                let lock_path = shipper_core::lock::lock_path(held_dir, Some(&other_workspace));
                 if missing_metadata {
                     fs::remove_file(&lock_path).unwrap();
                 } else {
