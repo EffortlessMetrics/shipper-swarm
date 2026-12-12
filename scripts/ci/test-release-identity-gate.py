@@ -270,6 +270,29 @@ print('{"fixture_plan": true}')
         })
         env.update(step_environment)
         env.update(FIXTURE_TAG_OBJECT=tag_object, APPROVED_TAG_OBJECT=tag_object)
+        if drift in ("changed_annotation", "changed_oid", "changed_date_ref"):
+            assert validator_only and consumer == "gate"
+            # Two objects on the same commit and date. Simulate the name
+            # changing between the live read, local lookup and annotation.
+            checked([git, "tag", "-a", "other", "-m", "different tag"], root, env)
+            other_oid = checked([git, "rev-parse", "refs/tags/other"], root, env)
+            if drift != "changed_date_ref":
+                env["FIXTURE_TAG_OBJECT"] = other_oid
+            if drift != "changed_oid":
+                env.update(SHIM_GIT=git, OTHER_OID=other_oid, TAG_DRIFT=drift)
+                write_executable(shims / "git", "#!" + sys.executable + "\n" + """
+import os, sys
+cmd = sys.argv[1:]
+if os.environ["TAG_DRIFT"] == "changed_annotation" and cmd[-2:] == ["--verify", "refs/tags/v0.5.0"]:
+    print(os.environ["OTHER_OID"])
+elif "for-each-ref" in cmd:
+    # Match the first lookup for the annotation-only case. Reading the
+    # annotation by name would now let every other check succeed.
+    cmd[-1] = "refs/tags/other"
+    os.execv(os.environ["SHIM_GIT"], ["git", *cmd])
+else:
+    os.execv(os.environ["SHIM_GIT"], ["git", *cmd])
+""")
         if consumer == "before_resume":
             env.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF_NAME="main")
         if consumer == "resume":
@@ -323,7 +346,7 @@ print('{"fixture_plan": true}')
             # shell cannot hide a missing check in the standalone Rust validator.
             invocation = 'check_live_refs "$APPROVED_VERSION" "$APPROVED_SHA"'
             assert consumer == "gate" and invocation in script
-            script = script.replace(invocation, 'tag=v0.5.0; tag_date=2026-10-28; main_sha="$APPROVED_SHA"')
+            script = script.replace(invocation, 'tag=v0.5.0; tag_object="$FIXTURE_TAG_OBJECT"; tag_date=2026-10-28; main_sha="$APPROVED_SHA"')
         else:
             source = workflow.split("      - name: Check source before running the validator\n", 1)[1]
             source = source.split("        run: &check_release_source |\n", 1)[1].split("\n      - ", 1)[0]
@@ -351,6 +374,10 @@ def test(workflow, xtask):
         else:
             assert result.returncode != 0 and "annotated release tag" in result.stderr, result.stderr
             assert not identity and not outputs and len(calls["cargo"]) == 1
+    for drift in ("changed_annotation", "changed_oid", "changed_date_ref"):
+        result, identity, outputs, calls, _ = run_case(workflow, xtask, drift=drift, validator_only=True)
+        assert result.returncode != 0 and not identity and not outputs, (drift, result.stderr)
+        assert len(calls["cargo"]) == 1 and not calls["gh"] and not calls["shipper"]
     for drift in ("foreign", "unstaged", "staged", "hidden", "assumed"):
         result, identity, outputs, calls, _ = run_case(workflow, xtask, drift=drift, validator_only=True)
         assert result.returncode != 0 and not identity and not outputs and not calls["shipper"]
@@ -379,6 +406,8 @@ def test(workflow, xtask):
             if consumer == "resume":
                 assert outputs == f'tag_object={identity["tag_object"]}\n'
             assert "--main-sha" in calls["cargo"][0] and "--tag-date" in calls["cargo"][0]
+            args = calls["cargo"][0]
+            assert args[args.index("--tag-object") + 1] == identity["tag_object"]
         for drift in ("wrong_tag", "retagged", "missing_object"):
             if consumer == "gate" and drift != "wrong_tag":
                 continue

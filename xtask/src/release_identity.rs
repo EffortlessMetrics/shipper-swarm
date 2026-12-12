@@ -53,6 +53,10 @@ pub struct ReleaseIdentityArgs {
     #[arg(long)]
     pub tag: Option<String>,
 
+    /// Exact annotated object returned by the live release ref read.
+    #[arg(long, requires = "tag")]
+    pub tag_object: Option<String>,
+
     /// Date recorded by the tag ref, used to bind CHANGELOG.md to the tag.
     #[arg(long)]
     pub tag_date: Option<String>,
@@ -140,14 +144,17 @@ pub fn validate(args: ReleaseIdentityArgs) -> Result<()> {
     }
 
     if let Some(tag) = &args.tag {
-        identity.tag_object = Some(git_output([
-            "rev-parse",
-            "--verify",
-            &format!("refs/tags/{tag}"),
-        ])?);
-        // Read the immediate target. A peeled nested tag can also resolve
-        // to the right commit but would fail the finalization check.
-        let annotation = git_output(["cat-file", "-p", &format!("refs/tags/{tag}")])?;
+        let reference = format!("refs/tags/{tag}");
+        let tag_object = git_output(["rev-parse", "--verify", &reference])?;
+        require_equal(
+            "live tag object",
+            &tag_object,
+            args.tag_object.as_deref().context("missing tag object")?,
+        )?;
+        // Resolve the name once. Validate the annotation on the exact object
+        // that will be retained, even if the local ref changes during the read.
+        let annotation = git_output(["cat-file", "tag", &tag_object])
+            .context("expected an annotated release tag")?;
         let header = format!("object {}\ntype commit\ntag {tag}\n", args.approved_sha);
         if !annotation.starts_with(&header) {
             bail!("expected the named annotated release tag directly on the approved commit");
@@ -155,11 +162,16 @@ pub fn validate(args: ReleaseIdentityArgs) -> Result<()> {
         if let Some(date) = &args.tag_date {
             let actual = git_output([
                 "for-each-ref",
-                "--format=%(creatordate:short)",
-                &format!("refs/tags/{tag}"),
+                "--format=%(objectname) %(creatordate:short)",
+                &reference,
             ])?;
-            require_equal("tag date", &actual, date)?;
+            require_equal(
+                "tag object and date",
+                &actual,
+                &format!("{tag_object} {date}"),
+            )?;
         }
+        identity.tag_object = Some(tag_object);
     }
 
     validate_workspace(&args.approved_version, args.tag_date.as_deref())?;
@@ -218,6 +230,12 @@ fn validate_inputs(args: &ReleaseIdentityArgs) -> Result<ReleaseIdentity> {
     }
     if args.tag.is_some() && args.main_sha.is_none() {
         bail!("tag-triggered validation requires --main-sha");
+    }
+    if args.tag.is_some() != args.tag_object.is_some() {
+        bail!("tag-triggered validation requires --tag-object with --tag");
+    }
+    if let Some(oid) = &args.tag_object {
+        validate_hex("tag object", oid)?;
     }
     if args.artifact.is_some() && args.tag.is_none() {
         bail!("release recovery requires a freshly verified --tag");
@@ -479,6 +497,7 @@ mod tests {
             approved_version: "0.5.0".to_string(),
             tag: None,
             tag_date: None,
+            tag_object: None,
             main_sha: None,
             approval_record_ref: "shipper#477".to_string(),
             approval_record_sha: "record-2026-08-04".to_string(),
@@ -560,6 +579,13 @@ mod tests {
         args.tag_date = Some("2026-10-28".to_string());
         let error = validate_inputs(&args).expect_err("tag without current main must fail");
         assert!(error.to_string().contains("requires --main-sha"));
+        args.main_sha = Some(args.approved_sha.clone());
+        let error = validate_inputs(&args).expect_err("tag without a live object must fail");
+        assert!(error.to_string().contains("requires --tag-object"));
+        args.tag_object = Some("invalid".to_owned());
+        validate_inputs(&args).expect_err("malformed object ID");
+        args.tag_object = Some("d".repeat(40));
+        validate_inputs(&args)?;
 
         let mut args = fixture_args();
         args.artifact = Some(PathBuf::from(".shipper/release-identity.json"));

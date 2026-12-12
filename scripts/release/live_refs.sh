@@ -55,5 +55,11 @@ check_live_refs() {
         echo "::error::Tag object changed since release approval" >&2
         exit 1
     fi
-    tag_date="$(release_ref_git for-each-ref --format='%(creatordate:short)' "refs/tags/$tag")"
+    local observed
+    observed="$(release_ref_git for-each-ref --format='%(objectname) %(creatordate:short)' "refs/tags/$tag")"
+    tag_date="${observed#* }"
+    [[ "$observed" == "$fetched $tag_date" && "$tag_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || {
+        echo "::error::Tag object changed while reading its date" >&2
+        exit 1
+    }
 }

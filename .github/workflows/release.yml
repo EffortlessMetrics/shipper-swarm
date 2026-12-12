@@ -200,7 +200,7 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
             source scripts/release/live_refs.sh
             check_live_refs "$APPROVED_VERSION" "$APPROVED_SHA"
-            args+=(--tag "$tag" --tag-date "$tag_date" --main-sha "$main_sha")
+            args+=(--tag "$tag" --tag-object "$tag_object" --tag-date "$tag_date" --main-sha "$main_sha")
           fi
           unset GH_TOKEN
           cargo xtask release-identity "${args[@]}"
@@ -798,6 +798,7 @@ jobs:
             --approved-tree "${{ needs.release-identity-gate.outputs.approved_tree }}" \
             --approved-version "${{ needs.release-identity-gate.outputs.approved_version }}" \
             --tag "$tag" \
+            --tag-object "$tag_object" \
             --tag-date "$tag_date" \
             --main-sha "$main_sha" \
             --approval-record-ref "$APPROVAL_RECORD_REF" \
@@ -1691,7 +1692,7 @@ jobs:
             --approved-sha "${{ needs.release-identity-gate.outputs.approved_sha }}" \
             --approved-tree "${{ needs.release-identity-gate.outputs.approved_tree }}" \
             --approved-version "${{ needs.release-identity-gate.outputs.approved_version }}" \
-            --tag "$tag" --tag-date "$tag_date" --main-sha "$main_sha" \
+            --tag "$tag" --tag-object "$tag_object" --tag-date "$tag_date" --main-sha "$main_sha" \
             --approval-record-ref "$APPROVAL_RECORD_REF" \
             --approval-record-sha "$APPROVAL_RECORD_SHA" \
             --registry "${{ needs.release-identity-gate.outputs.approved_registry }}" \
