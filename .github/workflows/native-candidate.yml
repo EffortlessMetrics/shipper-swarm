@@ -75,7 +75,8 @@ jobs:
           # Actions expression equality ignores case. Require the exact
           # branch spelling before any candidate build or artifact upload.
           if [[ "$GITHUB_JOB" = windows-diagnostic ]]; then
-            [[ "$GITHUB_REF" = refs/heads/* ]]
+            # Bash 3.2 can continue after a false standalone [[ ... ]] under -e.
+            [[ "$GITHUB_REF" = refs/heads/* ]] || exit 1
             test "$GITHUB_REF" != refs/heads/main
             test "$TARGET" = x86_64-pc-windows-msvc
           else

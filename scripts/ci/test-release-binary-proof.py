@@ -295,7 +295,7 @@ class BinaryProof(unittest.TestCase):
         self.assert_pass(self.candidate_step(check, GITHUB_REF="refs/heads/topic", **diagnostic))
         for ref in ("refs/heads/Main", "refs/heads/topic", "refs/tags/main"):
             self.assertNotEqual(self.candidate_step(check, GITHUB_REF=ref).returncode, 0)
-        for ref in ("refs/heads/main", "refs/tags/topic"):
+        for ref in ("refs/heads/main", "refs/tags/topic", "refs/pull/1/merge", "refs/Heads/topic"):
             self.assertNotEqual(self.candidate_step(check, GITHUB_REF=ref, **diagnostic).returncode, 0)
         self.assertNotEqual(self.candidate_step(check, GITHUB_REF="refs/heads/topic",
                                                GITHUB_JOB="windows-diagnostic", TARGET="aarch64-apple-darwin").returncode, 0)
