@@ -156,6 +156,10 @@ DNS, resolved-address, account, namespace, or administrative isolation.
 
 - `--config <path>` — path to a custom `.shipper.toml`
 - `--manifest-path <path>` — path to the workspace `Cargo.toml`
+- `--package <name>` — repeat to select multiple packages and their
+  publishable workspace dependencies. For example, `shipper --package a
+  plan --package b` selects the same graph as `shipper plan --package a
+  --package b`. Shipper validates every name before execution.
 - `--registry <name>` — Cargo registry name (default `crates-io`). Shipper passes
   the selected name explicitly to Cargo for publishing, dry runs, rehearsal
   installs and yanks. Neither `registry.default` nor `CARGO_REGISTRY_DEFAULT`
@@ -173,7 +177,10 @@ DNS, resolved-address, account, namespace, or administrative isolation.
   single-target options (`--registry`, `--api-base`). Mixing the two fails
   even when the flags appear on opposite sides of the command. Specify each
   destination option only once, including `--rehearsal-registry`.
-- `--state-dir <path>` — directory for `.shipper/` state
+- `--state-dir <path>` — directory for `.shipper/` state. Specify each of
+  `--manifest-path`, `--config`, `--state-dir` and `--resume-from` at most
+  once across the entire command line. Repeating one on opposite sides
+  of the command is a usage error (exit `2`).
 - `--format <text|json>` — output format for structured commands
 - `--verbose`, `-q/--quiet` — verbosity controls
 

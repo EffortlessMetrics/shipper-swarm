@@ -595,6 +595,85 @@ allow_loopback = true
 
 #[test]
 #[serial_test::serial]
+fn package_selection_spans_both_sides_of_the_command() {
+    let fixture = Fixture::new();
+    // Neither selected crate should pull in the other as a dependency.
+    write(
+        &fixture.root().join("private-only/Cargo.toml"),
+        "[package]\nname = \"private-only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let registry = LocalRegistry::new(&fixture, "private-reg");
+    fixture.config(&registry.api);
+    let expected = json(fixture.command().args([
+        "--allow-loopback",
+        "plan",
+        "--package",
+        "common",
+        "--package",
+        "private-only",
+    ]));
+    assert_eq!(package_names(&expected), ["common", "private-only"]);
+    for flags in [
+        ["--package=private-only", "plan", "--package", "common"],
+        ["--package", "private-only", "plan", "--package=common"],
+        ["--package=common", "plan", "--package", "private-only"],
+    ] {
+        assert_eq!(
+            json(fixture.command().arg("--allow-loopback").args(flags)),
+            expected
+        );
+    }
+    fixture.assert_no_execution();
+    registry.assert_no_requests();
+
+    for command in ["preflight", "publish", "resume"] {
+        let report = json(fixture.command().args([
+            "--allow-loopback",
+            "--verify-mode",
+            "package",
+            "--no-readiness",
+            "--package",
+            "private-only",
+            command,
+            "--package=common",
+        ]));
+        assert_eq!(report["plan_id"], expected["plan_id"], "{command}");
+    }
+    let log = fs::read_to_string(fixture.root().join("cargo.log")).expect("Cargo log");
+    let uploads: Vec<_> = log
+        .lines()
+        .filter(|line| line.starts_with("publish ") && !line.contains("--dry-run"))
+        .collect();
+    assert_eq!(uploads.len(), 2, "{log}");
+    assert!(uploads[0].contains("-p common"), "{log}");
+    assert!(uploads[1].contains("-p private-only"), "{log}");
+}
+
+#[test]
+#[serial_test::serial]
+fn unknown_package_before_the_command_cannot_be_overridden() {
+    let fixture = Fixture::new();
+    let registry = LocalRegistry::new(&fixture, "private-reg");
+    fixture.config(&registry.api);
+    for command in ["plan", "preflight", "publish", "resume", "status"] {
+        fixture
+            .command()
+            .args([
+                "--allow-loopback",
+                "--package=missing",
+                command,
+                "--package",
+                "common",
+            ])
+            .assert()
+            .failure();
+        registry.assert_no_requests();
+        fixture.assert_no_execution();
+    }
+}
+
+#[test]
+#[serial_test::serial]
 fn repeated_global_destinations_are_rejected_across_subcommands() {
     let fixture = Fixture::new();
     for (flag, first, second) in [
@@ -602,26 +681,27 @@ fn repeated_global_destinations_are_rejected_across_subcommands() {
         ("--registry", "private-reg", "crates-io"),
         ("--api-base", "https://one.example", "https://two.example"),
         ("--rehearsal-registry", "staging", "other"),
+        ("--manifest-path", "a/Cargo.toml", "b/Cargo.toml"),
+        ("--config", "first.toml", "second.toml"),
+        ("--state-dir", "candidate", "production"),
+        ("--resume-from", "common", "private-only"),
     ] {
         for command in ["plan", "publish", "resume"] {
             for (a, b) in [(first, second), (second, first)] {
-                fixture
-                    .command()
-                    .args([
-                        "--manifest-path",
-                        "missing/Cargo.toml",
-                        flag,
-                        a,
-                        command,
-                        flag,
-                        b,
-                    ])
+                // Even a missing manifest must not obscure a usage error.
+                let invocation = || {
+                    let mut invocation = fixture.command();
+                    if flag != "--manifest-path" {
+                        invocation.args(["--manifest-path", "missing/Cargo.toml"]);
+                    }
+                    invocation
+                };
+                invocation()
+                    .args([flag, a, command, flag, b])
                     .assert()
                     .code(2)
                     .stderr(predicates::str::contains(flag));
-                fixture
-                    .command()
-                    .args(["--manifest-path", "missing/Cargo.toml"])
+                invocation()
                     .arg(format!("{flag}={a}"))
                     .arg(command)
                     .arg(format!("{flag}={b}"))
@@ -637,6 +717,23 @@ fn repeated_global_destinations_are_rejected_across_subcommands() {
         "--api-base=https://private.example",
     ]));
     assert_eq!(plan["registry"]["name"], "private-reg");
+    fixture.assert_no_execution();
+}
+
+#[test]
+#[cfg(unix)]
+#[serial_test::serial]
+fn repeated_state_dir_with_non_utf8_path_is_a_usage_error() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = Fixture::new();
+    fixture
+        .command()
+        .arg(std::ffi::OsStr::from_bytes(b"--state-dir=dir-\xff"))
+        .args(["plan", "--state-dir", "other"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--state-dir"));
     fixture.assert_no_execution();
 }
 

@@ -1,0 +1,6 @@
+kind: fixed
+body: Keep all --package selections across the command name. Reject repeated --manifest-path, --config, --state-dir and --resume-from options before workspace discovery.
+time: 2026-12-12T19:55:11Z
+custom:
+  Audience: Operators
+  Importance: Detailed

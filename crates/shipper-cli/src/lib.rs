@@ -368,7 +368,22 @@ fn cli_command() -> Command {
             }
         });
     }
+    keep_package_occurrences(command)
+}
+
+// build() has made --package available at every command level. Keep each
+// level's own matches: clap's global propagation would replace the parent's
+// entire list with the child's, even for an Append argument.
+fn keep_package_occurrences(command: Command) -> Command {
     command
+        .mut_args(|arg| {
+            if arg.get_id() == "packages" {
+                arg.global(false)
+            } else {
+                arg
+            }
+        })
+        .mut_subcommands(keep_package_occurrences)
 }
 
 fn hide_args_from_help(command: Command, hidden_ids: &[&str]) -> Command {
@@ -405,11 +420,21 @@ fn validate_destination_occurrences(
 ) -> std::result::Result<(), clap::Error> {
     let mut seen = BTreeSet::new();
     for arg in args.take_while(|arg| arg != "--") {
-        let Some(value) = arg.to_str() else { continue };
-        let flag = value.split_once('=').map_or(value, |(flag, _)| flag);
+        // A path attached with '=' may contain non-UTF-8 bytes.
+        let value = arg.to_string_lossy();
+        let flag = value
+            .split_once('=')
+            .map_or(value.as_ref(), |(flag, _)| flag);
         if matches!(
             flag,
-            "--registry" | "--registries" | "--api-base" | "--rehearsal-registry"
+            "--registry"
+                | "--registries"
+                | "--api-base"
+                | "--rehearsal-registry"
+                | "--manifest-path"
+                | "--config"
+                | "--state-dir"
+                | "--resume-from"
         ) && !seen.insert(flag.to_owned())
         {
             return Err(cli_command().error(
@@ -1978,7 +2003,14 @@ pub fn run() -> Result<std::process::ExitCode> {
     // that derive-only Cli::parse() cannot express. Return ExitCode (PR #417:
     // exit-code vocabulary) so the process can exit 2 on PartialFailure.
     let matches = cli_command().get_matches();
-    let cli = Cli::from_arg_matches(&matches)?;
+    let mut cli = Cli::from_arg_matches(&matches)?;
+    let mut level = &matches;
+    while let Some((_, child)) = level.subcommand() {
+        if let Some(packages) = child.get_many::<String>("packages") {
+            cli.packages.extend(packages.cloned());
+        }
+        level = child;
+    }
 
     if cli.version {
         print_version(cli.verbose);
