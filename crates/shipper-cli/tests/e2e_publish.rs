@@ -1067,7 +1067,18 @@ fn publish_unreachable_registry_emits_typed_json_error() {
     let td = tempdir().expect("tempdir");
     create_single_crate_workspace(td.path());
     let state_dir = td.path().join("state-unreachable");
+    // API-only prechecks warn on transport errors and may still call
+    // Cargo. Never delegate that path to a real registry client.
+    let (path, real, fake) = setup_fake_cargo(td.path());
+    let log = td.path().join("cargo.log");
     let output = loopback_shipper_cmd()
+        .env("PATH", path)
+        .env("REAL_CARGO", real)
+        .env("SHIPPER_CARGO_BIN", fake)
+        .env("SHIPPER_FAKE_PUBLISH_LOG", &log)
+        .env("SHIPPER_FAKE_PUBLISH_EXIT", "1")
+        .env("SHIPPER_FAKE_PUBLISH_STDERR", "connection refused")
+        .args(["--max-attempts", "1", "--readiness-timeout", "0ms"])
         .timeout(Duration::from_secs(20))
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
@@ -1092,6 +1103,7 @@ fn publish_unreachable_registry_emits_typed_json_error() {
         report["next_action"]["kind"].as_str(),
         Some("stop_and_investigate")
     );
+    assert_eq!(read_publish_log(&log).len(), 1);
     assert!(!state_dir.join("receipt.json").exists());
 }
 

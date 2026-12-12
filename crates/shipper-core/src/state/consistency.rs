@@ -156,7 +156,57 @@ pub(crate) fn verify_controlled_stop_consistency(
     else {
         bail!("authoritative event tail is not a controlled NotPublished stop");
     };
-    let Some(progress) = state.packages.get(&last.package) else {
+    verify_controlled_stop_packages(state, reconciliation_report, &last.package)
+}
+
+/// An admitted run may stop at a precheck before spending any additional
+/// attempts. Identify a real exhausted attempt that still owns the stop,
+/// including a peer that exhausted its budget in this parallel wave.
+/// A failed probe alone cannot establish NotPublished or justify a marker.
+pub(crate) fn unresolved_exhausted_stop(
+    events_path: &Path,
+    state: &ExecutionState,
+    report: Option<&ReconciliationReport>,
+) -> Result<Option<String>> {
+    // Select the candidate independently of its report. A pending worker
+    // in ordinary backoff can mask the run-wide event predicate, but cannot
+    // excuse lost evidence for a different, exhausted package.
+    let log = EventLog::read_from_file(events_path)?;
+    let postures = recovery_postures(&log);
+    let Some((package, _)) = state.packages.iter().find(|(package, progress)| {
+        matches!(
+            postures.get(package.as_str()),
+            Some(Posture::RetryableAbsent)
+        ) && matches!(
+            progress.state,
+            PackageState::Failed {
+                class: ErrorClass::Retryable,
+                ..
+            }
+        ) && state.attempt_history.iter().any(|detail| {
+            detail.package == progress.name
+                && detail.version == progress.version
+                && detail.attempt == progress.attempts
+                && detail.max_attempts > 0
+                && detail.attempt == detail.max_attempts
+                && detail.next_attempt_at.is_none()
+        })
+    }) else {
+        return Ok(None);
+    };
+    let report = report.context("an exhausted stop requires retained reconciliation")?;
+    verify_reconciliation_record_identities(report)?;
+    verify_unfinished_consistency(events_path, state, Some(report))?;
+    verify_controlled_stop_packages(state, Some(report), package)?;
+    Ok(Some(package.clone()))
+}
+
+fn verify_controlled_stop_packages(
+    state: &ExecutionState,
+    reconciliation_report: Option<&ReconciliationReport>,
+    package: &str,
+) -> Result<()> {
+    let Some(progress) = state.packages.get(package) else {
         bail!("controlled-stop package is absent from state");
     };
     if !matches!(
@@ -182,7 +232,7 @@ pub(crate) fn verify_controlled_stop_consistency(
         bail!("controlled stop retains a latest StillUnknown reconciliation outcome");
     }
     let latest_retry_allowed = |package: &str| latest_retry_allowed(report, package);
-    if !latest_retry_allowed(&last.package) {
+    if !latest_retry_allowed(package) {
         bail!("controlled-stop package lacks latest NotPublished retry evidence");
     }
     for (package, package_progress) in &state.packages {
@@ -265,25 +315,17 @@ pub(crate) fn has_not_published_retryable_posture(
     saw_retryable
 }
 
-/// Recognize a possible controlled stop independently of derived state/report
-/// identities. This only selects the full consistency validator; it never
-/// authorizes a retry or manufactures reconciliation evidence.
-///
-/// The pair must belong to the same package's latest unresolved attempt.
-/// Informational run/package starts preserve it; actual attempts and outcomes
-/// supersede it, and a finished execution retires history. Other unresolved
-/// failure or upload postures retain their existing recovery owner, matching
-/// parallel aggregation where ordinary blockers and StillUnknown outrank this
-/// stop.
-pub(crate) fn has_current_not_published_retryable_failure(events_path: &Path) -> Result<bool> {
-    #[derive(Clone, Copy)]
-    enum Posture {
-        ReconciledAbsent,
-        RetryableAbsent,
-        OtherRecovery,
-    }
+#[derive(Clone, Copy)]
+enum Posture {
+    ReconciledAbsent,
+    RetryableAbsent,
+    OtherRecovery,
+}
 
-    let log = EventLog::read_from_file(events_path)?;
+// Track each package separately. A peer with an ordinary retry in backoff
+// can be Pending in the verified projection while its last failure still
+// counts as OtherRecovery for event-only admission.
+fn recovery_postures(log: &EventLog) -> BTreeMap<&str, Posture> {
     let mut packages = BTreeMap::new();
     for event in log.all_events() {
         let key = event.package.as_str();
@@ -325,6 +367,22 @@ pub(crate) fn has_current_not_published_retryable_failure(events_path: &Path) ->
             _ => {}
         }
     }
+    packages
+}
+
+/// Recognize a possible controlled stop independently of derived state/report
+/// identities. This only selects the full consistency validator; it never
+/// authorizes a retry or manufactures reconciliation evidence.
+///
+/// The pair must belong to the same package's latest unresolved attempt.
+/// Informational run/package starts preserve it; actual attempts and outcomes
+/// supersede it, and a finished execution retires history. Other unresolved
+/// failure or upload postures retain their existing recovery owner, matching
+/// parallel aggregation where ordinary blockers and StillUnknown outrank this
+/// stop.
+pub(crate) fn has_current_not_published_retryable_failure(events_path: &Path) -> Result<bool> {
+    let log = EventLog::read_from_file(events_path)?;
+    let packages = recovery_postures(&log);
     Ok(packages
         .values()
         .any(|posture| matches!(posture, Posture::RetryableAbsent))

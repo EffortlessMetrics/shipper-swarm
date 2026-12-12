@@ -162,7 +162,7 @@ struct Cli {
     #[arg(long, global = true)]
     verify_poll: Option<String>,
 
-    /// Readiness check method: api (default, fast), index (slower, more accurate), both (slowest, most reliable)
+    /// Check visibility with api (default), index, or both. With both, either can confirm a version and both must confirm absence
     #[arg(long, global = true)]
     readiness_method: Option<String>,
 
@@ -1359,7 +1359,7 @@ fn mark_recoverable_publish_stop(
                 ActionKind::InspectEvents
             },
             if evidence_consistent {
-                "resume only with the same plan, registry, workspace, and state directory"
+                "resume only with the same plan, registry, workspace, state directory and readiness settings"
             } else {
                 "inspect retained events, state, and reconciliation evidence; do not resume while evidence is missing or inconsistent"
             },
@@ -1368,6 +1368,38 @@ fn mark_recoverable_publish_stop(
     }
     .into()
 }
+
+fn precheck_method(error: &anyhow::Error) -> Option<&'static str> {
+    use shipper_core::config::ReadinessMethod;
+    let method = match engine::inconclusive_precheck_method(error)? {
+        ReadinessMethod::Index => "index",
+        ReadinessMethod::Both => "both",
+        ReadinessMethod::Api => "api",
+    };
+    Some(method)
+}
+
+fn recovery_hint(error: &anyhow::Error, guidance: &str) -> String {
+    let mut hint = guidance.to_owned();
+    if let Some(method) = precheck_method(error) {
+        hint.push_str(&format!(
+            " Registry visibility was inconclusive before upload with --readiness-method {method}."
+        ));
+    }
+    hint
+}
+
+const FAILED_STOP_RECOVERY: &str = "Stop and inspect the retained state, events and reconciliation. The stop evidence could not be verified or saved. Do not retry until the evidence is consistent.";
+
+fn inconclusive_precheck_hint(error: &anyhow::Error) -> Option<String> {
+    let method = precheck_method(error)?;
+    Some(format!(
+        "inspect retained events and restore registry and index access before retrying. \
+         Keep the same registry, state directory and readiness settings including --readiness-method {method} on resume"
+    ))
+}
+
+const INTERRUPTED_RECOVERY: &str = "Preserve and inspect retained evidence. If resumable, use a fresh invocation with the same plan, registry, workspace, state directory and readiness settings. Each ambiguous package is reconciled before retrying its upload.";
 
 fn mark_publish_engine_error(
     error: anyhow::Error,
@@ -1409,7 +1441,45 @@ fn mark_publish_engine_error(
         }
         .into();
     }
+    if engine::is_stop_evidence_failure(&error) {
+        let interrupted = matches!(
+            engine::classify_publish_stop(&error),
+            Some(engine::PublishStopClassification::Interrupted)
+        );
+        return PublishEarlyError {
+            format: format.to_string(),
+            category: if interrupted {
+                "interrupted"
+            } else {
+                "state_conflict"
+            },
+            summary: "publication stopped and recovery evidence could not be preserved",
+            rendered_error: shipper_output_sanitizer::redact_sensitive(&format_error(&error)),
+            safe_to_rerun: PublishEarlySafeRerun {
+                value: Some(false),
+                reason: "recovery evidence is unproven",
+            },
+            next_action: OperatorAction::posture(
+                ActionKind::InspectEvents,
+                recovery_hint(&error, FAILED_STOP_RECOVERY),
+            ),
+            evidence: still_unknown_evidence(evidence_state_dir, true),
+        }
+        .into();
+    }
     let Some(stop) = engine::classify_publish_stop(&error) else {
+        if let Some(hint) = inconclusive_precheck_hint(&error) {
+            return mark_publish_early_error_with_next_action(
+                error,
+                format,
+                (
+                    "registry_unreachable",
+                    "registry visibility is inconclusive before upload",
+                    ActionKind::StopAndInvestigate,
+                ),
+                &hint,
+            );
+        }
         let classification = classify_publish_early_error(&error);
         return mark_publish_early_error(
             error.context(publish_failure_hint(configured_state_dir)),
@@ -1428,8 +1498,7 @@ fn mark_publish_engine_error(
                     value: Some(false),
                     reason: "the current process is stopping; retained evidence must be preserved for a fresh invocation",
                 },
-                next_action: OperatorAction::posture(ActionKind::InspectEvents,
-                    "inspect retained evidence, then use a fresh resume invocation with the same plan, registry, workspace, and state directory; ambiguous attempts reconcile before any new upload"),
+                next_action: OperatorAction::posture(ActionKind::InspectEvents, recovery_hint(&error, INTERRUPTED_RECOVERY)),
                 evidence: still_unknown_evidence(evidence_state_dir, false),
             }.into()
         }
@@ -1489,17 +1558,25 @@ fn mark_resume_engine_error(
             evidence_state_dir,
         );
     }
+    if engine::is_stop_evidence_failure(&error) {
+        let hint = recovery_hint(&error, FAILED_STOP_RECOVERY);
+        return error.context(hint);
+    }
     if matches!(
         engine::classify_publish_stop(&error),
         Some(engine::PublishStopClassification::Interrupted)
     ) {
-        return error.context("resume was interrupted; preserve the retained evidence for a fresh invocation; ambiguous attempts reconcile before any new upload");
+        let hint = recovery_hint(&error, INTERRUPTED_RECOVERY);
+        return error.context(format!("resume was interrupted. {hint}"));
     }
     let Some(budget) = engine::classify_resume_retry_budget(&error) else {
         if engine::is_publish_admission_error(&error) {
             return error.context(
                 "resume was refused before changing retained evidence or dispatching a publish attempt; inspect the lock, state, events, and reconciliation evidence before retrying",
             );
+        }
+        if let Some(hint) = inconclusive_precheck_hint(&error) {
+            return error.context(hint);
         }
         return error.context(resume_failure_hint(configured_state_dir));
     };
@@ -1509,7 +1586,7 @@ fn mark_resume_engine_error(
             true,
             ActionKind::Resume,
             format!(
-                "retry ceilings are cumulative; rerun resume with --max-attempts {minimum} or greater while preserving the same plan, registry, workspace, and state directory"
+                "retry ceilings are cumulative; rerun resume with --max-attempts {minimum} or greater while preserving the same plan, registry, workspace, state directory and readiness settings"
             ),
         ),
         None => (
@@ -1694,10 +1771,6 @@ fn is_registry_destination_validation_error(error: &anyhow::Error) -> bool {
     })
 }
 
-/// CLI entry point. Exposed for the `shipper` crate's binary target
-/// and for the `shipper-cli` crate's own `shipper-cli` binary — both
-/// are three-line `fn main() { shipper_cli::run_process() }` wrappers over
-/// this function.
 /// Executable-only entry point with process-lifetime termination handling.
 /// Embedders should call [`run`] and retain ownership of their signal policy.
 pub fn run_process() -> Result<std::process::ExitCode> {
@@ -2893,32 +2966,18 @@ pub fn run() -> Result<std::process::ExitCode> {
 
 /// Map an [`ExecutionResult`] to a process exit code.
 ///
-/// This gives CI systems a machine-readable way to distinguish publish
-/// outcomes without parsing stderr or the JSON envelope:
+/// Finalization returns success (0) only when every planned package is
+/// published or skipped. All other finalized results are partial (2),
+/// including plans with no successful packages. The reserved complete
+/// failure (1) is currently unreachable from finalization. An operational
+/// error can still reach the executable through the error path and exit 1.
 ///
-/// | Code | Meaning |
-/// |-----:|---------|
-/// | 0 | All packages published/skipped (`Success`) |
-/// | 1 | All packages failed (`CompleteFailure`) |
-/// | 2 | Some package did not reach a successful terminal state (`PartialFailure`) |
-///
-/// The `PartialFailure → 2` mapping is the key integration improvement: a CI
-/// pipeline can check `if exit_code == 2` to trigger a `shipper resume` step
-/// rather than treating the run as a hard failure.
-///
-/// Note that finalization does not currently produce `CompleteFailure`:
-/// the shared whole-plan classifier treats every plan with a nonterminal
-/// package as `PartialFailure`, so an all-failed
-/// run also exits 2. Exit 1 reaches the process from the `Err` path in
-/// `main` instead — an error that ended the run before a receipt was
-/// finalized. Changing that classification is a behavior change for CI
-/// consumers and is deliberately not made here.
+/// Clap also uses 2 for usage errors. Before any retry, inspect the current
+/// invocation's outcome, safety fields, next action and retained evidence.
 fn exit_code_for_result(result: &ExecutionResult) -> std::process::ExitCode {
     use std::process::ExitCode;
     match result {
         ExecutionResult::Success => ExitCode::SUCCESS,
-        // Partial failure: some packages published, some didn't. Resume is
-        // the intended next step — distinguish from a hard error (exit 1).
         ExecutionResult::PartialFailure => ExitCode::from(2),
         ExecutionResult::CompleteFailure => ExitCode::FAILURE,
     }
@@ -2987,7 +3046,7 @@ fn publish_failure_hint(state_dir: &Path) -> String {
         "publish failed — next steps:\n  \
          * inspect {dir}/events.jsonl (authoritative) and {dir}/state.json (projection)\n  \
          * run `shipper status` to compare local versions to the registry\n  \
-         * run `shipper resume` after fixing the root cause to continue from the failed crate\n  \
+         * after fixing the root cause, use `shipper resume` with the same registry, state directory and readiness settings\n  \
          * run `shipper doctor` if auth / network is suspect",
         dir = state_dir.display()
     );
@@ -4707,7 +4766,7 @@ fn command_package_counts(
 
 fn resume_action(counts: &CommandJsonPackageCounts, state_dir: &Path) -> OperatorAction {
     let mut reason = format!(
-        "resume from the durable state at {} using the same workspace, manifest, configuration, and registry selection",
+        "resume from the durable state at {} using the same workspace, manifest, configuration, registry selection and readiness settings",
         state_dir.display()
     );
     if let Some(package) = &counts.first_omitted_resumable {
@@ -6997,6 +7056,7 @@ mod tests {
 
         assert!(outcome.next_action.command.is_empty());
         assert!(outcome.next_action.reason.contains("custom-state"));
+        assert!(outcome.next_action.reason.contains("readiness settings"));
     }
 
     #[test]

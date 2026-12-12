@@ -394,11 +394,19 @@ Before another Cargo attempt, Shipper checks registry visibility for pending
 packages and retained `failed` packages classified as `retryable`. A version
 already visible is recorded as `skipped` with reason `already published`, while
 its cumulative attempt count and prior event history are retained. This applies
-to sequential and parallel execution. A failed precheck is reported as a warning
-and keeps the existing retry policy for this non-ambiguous work; it is not
-recorded as proof of absence. Ambiguous and uploaded packages continue through
-their dedicated reconciliation paths. This check does not reset retry ceilings
-or change permanent-error classification.
+to sequential and parallel execution.
+
+With readiness enabled and `index` or `both` selected, Shipper checks the API and
+index before starting pending or retryable work and again after retry backoff.
+If a version appears during backoff, Shipper records the package as published
+without another attempt. If neither source sees the version and one cannot
+confirm absence, Shipper stops. Check registry availability and mirror freshness
+before resuming. The API-only precheck (also used when polling is disabled)
+warns on failure and keeps the existing retry policy for non-ambiguous work.
+A warning never establishes absence.
+
+Ambiguous and uploaded packages continue through their dedicated reconciliation
+paths. These checks preserve retry ceilings and permanent-error classification.
 
 ### Controlled-stop admission
 
@@ -415,6 +423,26 @@ validation merely because both the terminal marker and derived report identity
 are damaged. This event signal requires the complete evidence check; it never
 authorizes continuation by itself. Superseding attempts and outcomes retain
 the existing ordinary-failure, ambiguous-upload and uploaded-package recovery.
+
+If an index precheck is inconclusive while a controlled stop remains
+unresolved, the error still reports the inconclusive check. Shipper records a
+current stop marker for the exhausted attempt only after verifying its event
+history, state and reconciliation. The marker refers to that earlier attempt.
+It supplies no new observation of absence. Restore registry access and use
+the original readiness options when resuming. The attempt ceiling must
+still cover the next attempt.
+
+If Shipper observes an interruption during the probe, interruption takes
+priority. If reading, checking or saving the stop evidence also fails,
+preserve the entire state directory. Inspect the event tail, state and
+reconciliation before retrying. Restoring registry access alone cannot
+repair inconsistent evidence. The original probe method remains in the
+diagnostic when that probe was inconclusive.
+
+An abrupt exit during a probe can prevent that marker from being saved.
+A stale lock alone cannot authorize continuation. If admission reports
+missing or inconsistent evidence, preserve the run and investigate before
+attempting another upload. See the [durability limits](INVARIANTS.md).
 
 An early check provides diagnostics, then Shipper reserves local OS ownership
 and rereads the durable evidence before claiming holder metadata, recording a

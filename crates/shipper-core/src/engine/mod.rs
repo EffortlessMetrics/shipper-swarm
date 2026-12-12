@@ -114,6 +114,23 @@ pub fn is_publish_admission_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<PublishAdmissionError>().is_some()
 }
 
+/// Let the CLI retain the operator's selected method when an inconclusive
+/// precheck prevents upload. A bare resume can fall back to API-only checks.
+#[doc(hidden)]
+pub fn inconclusive_precheck_method(
+    error: &anyhow::Error,
+) -> Option<crate::types::ReadinessMethod> {
+    error
+        .downcast_ref::<execute_package::InconclusivePrecheck>()
+        .map(|check| check.method)
+}
+
+/// Let the CLI distinguish evidence loss from a plain registry refusal.
+#[doc(hidden)]
+pub fn is_stop_evidence_failure(error: &anyhow::Error) -> bool {
+    error.is::<publish::finalize::StopEvidenceFailure>()
+}
+
 #[derive(Debug)]
 struct ResumeRetryBudgetError {
     package: String,
@@ -3737,15 +3754,25 @@ mod tests {
                 ),
             ]);
             temp_env::with_vars(env_vars, || {
+                // Let the initial index precheck establish absence. Only
+                // reconciliation after the ambiguous exit should be unknown.
+                let expected = if method == crate::types::ReadinessMethod::Index {
+                    4
+                } else {
+                    3
+                };
                 let server = spawn_registry_server(
                     std::collections::BTreeMap::from([
                         (
                             "/api/v1/crates/demo/0.1.0".into(),
                             vec![(404, "{}".into()), (500, "secret-response-sentinel".into())],
                         ),
-                        ("/de/mo/demo".into(), vec![(200, index_response.into())]),
+                        (
+                            "/de/mo/demo".into(),
+                            vec![(404, String::new()), (200, index_response.into())],
+                        ),
                     ]),
-                    3,
+                    expected,
                 );
                 let ws = planned_workspace(td.path(), server.base_url.clone());
                 let state_dir = td.path().join(".shipper");
@@ -3820,7 +3847,7 @@ mod tests {
                         }
                     )));
                 }
-                assert_eq!(server.seen.lock().expect("requests").len(), 3);
+                assert_eq!(server.seen.lock().expect("requests").len(), expected);
                 server.join();
             });
         }
