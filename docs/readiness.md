@@ -16,7 +16,7 @@ Readiness checking is especially important for:
 
 | Method | After upload or during reconciliation | Before starting pending or retryable work |
 |--------|--------------------------------------|--------------------------------------------|
-| `api` (default) | Query the registry API. | Check the API. A request error warns and preserves the existing retry policy. |
+| `api` (default) | Query the registry API. | Stop before the first upload if the API gives no HTTP response. Other errors follow the policy below. |
 | `index` | Read the version entry in the sparse index. | Check the index first and keep the API safeguard. |
 | `both` | Check the API and the sparse index, in the configured order. | Check both sources in that order. |
 
@@ -47,6 +47,14 @@ Ambiguous uploads and retained successful Cargo uploads have their own
 [reconciliation rules](INVARIANTS.md#unknown-observations-cannot-authorize-another-upload).
 Disabling readiness or using a policy that disables polling preserves the
 single API precheck for pending and retryable work.
+
+For this API-only check, a pending package with an available first attempt
+stays pending if the request gets no HTTP response. Restore registry access
+and inspect the journal before resuming. No attempt is spent. A 404 permits
+the upload and a 200 skips it. Other HTTP statuses still produce a warning
+and leave the retry policy in effect. Retained retryable failures also keep
+that policy on transport errors. A zero attempt limit still produces a
+partial receipt for pending work.
 
 ```bash
 shipper publish --readiness-method both

@@ -1256,6 +1256,22 @@ pub(crate) fn publish_package_with_timeout(
             }
             Ok((false, _)) => {}
             Err(error) if indexed => return PackagePublishResult { result: Err(error) },
+            // version_exists only propagates a reqwest error when the GET
+            // received no response. An HTTP error status, a spent budget
+            // and a retained retry each keep their existing policy.
+            Err(error)
+                if progress.state == PackageState::Pending
+                    && attempt == 0
+                    && opts.max_attempts > 0
+                    && error.is::<reqwest::Error>() =>
+            {
+                return PackagePublishResult {
+                    result: Err(error.context(InconclusivePrecheck {
+                        package: pkg_label.clone(),
+                        method: readiness_config.method,
+                    })),
+                };
+            }
             Err(error) => {
                 reporter.warn(&format!(
                     "{}@{}: existing-version check failed before publish; continuing publish: {error}",
