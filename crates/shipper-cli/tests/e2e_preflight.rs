@@ -337,19 +337,40 @@ fn preflight_strict_ownership_fails_without_token() {
     create_simple_workspace(td.path());
     fs::create_dir_all(td.path().join("cargo-home")).expect("mkdir");
 
-    // --strict-ownership without a token should fail
-    loopback_shipper_cmd()
-        .arg("--manifest-path")
-        .arg(td.path().join("Cargo.toml"))
-        .arg("--allow-dirty")
-        .arg("--strict-ownership")
-        .arg("preflight")
-        .env("CARGO_HOME", td.path().join("cargo-home"))
-        .env_remove("CARGO_REGISTRY_TOKEN")
-        .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+    // A forbidden endpoint would fail policy validation if the registry
+    // client were initialized before the local strict-ownership check.
+    let strict_command = || {
+        let mut cmd = shipper_cmd();
+        cmd.arg("--manifest-path")
+            .arg(td.path().join("Cargo.toml"))
+            .args(["--api-base", "http://127.0.0.1:9"])
+            .args(["--allow-dirty", "--strict-ownership", "preflight"])
+            .env("CARGO_HOME", td.path().join("cargo-home"))
+            .env_remove("CARGO_REGISTRY_TOKEN")
+            .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN");
+        cmd
+    };
+    strict_command()
         .assert()
         .failure()
         .stderr(contains("strict ownership requested but no token found"));
+
+    let events = fs::read_to_string(td.path().join(".shipper/events.jsonl")).expect("events");
+    let events = events
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event"))
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event_type"]["type"], "preflight_started");
+    assert_eq!(events[1]["event_type"]["type"], "preflight_complete");
+    assert_eq!(events[1]["event_type"]["finishability"], "failed");
+
+    // A token still cannot bypass registry policy.
+    strict_command()
+        .env("CARGO_REGISTRY_TOKEN", "fixture-token")
+        .assert()
+        .failure()
+        .stderr(contains("must use https"));
 }
 
 // ── preflight with custom manifest path ─────────────────────────────

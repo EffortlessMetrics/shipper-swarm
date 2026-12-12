@@ -78,18 +78,8 @@ pub(in crate::engine) fn run(
         git::ensure_git_clean(workspace_root)?;
     }
 
-    reporter.info("initializing registry client...");
-    let reg = init_registry_client(ws.plan.registry.clone(), &state_dir, opts)?;
-    event_log.record(PublishEvent {
-        timestamp: Utc::now(),
-        event_type: EventType::RegistryPolicyApplied {
-            evidence: reg.policy_evidence(),
-        },
-        package: "all".to_string(),
-    });
-    flush_events(&event_log, &events_path)?;
-    event_log.clear();
-
+    // Strict ownership has a local prerequisite. A resolver or registry
+    // failure must not mask missing credentials or imply policy was applied.
     let token = auth::resolve_token(&ws.plan.registry.name)?;
     match require_strict_ownership_token(&effects, token.as_deref()) {
         Ok(()) => {}
@@ -105,6 +95,19 @@ pub(in crate::engine) fn run(
             return Err(error);
         }
     }
+
+    reporter.info("initializing registry client...");
+    let reg = init_registry_client(ws.plan.registry.clone(), &state_dir, opts)?;
+    event_log.record(PublishEvent {
+        timestamp: Utc::now(),
+        event_type: EventType::RegistryPolicyApplied {
+            evidence: reg.policy_evidence(),
+        },
+        package: "all".to_string(),
+    });
+    flush_events(&event_log, &events_path)?;
+    event_log.clear();
+
     let token_detected = token.as_ref().map(|s| !s.is_empty()).unwrap_or(false);
     let auth_type = auth::detect_auth_type_from_token(token.as_deref());
     warn_if_token_auth_overrides_oidc(&ws.plan.registry.name, &auth_type, reporter);

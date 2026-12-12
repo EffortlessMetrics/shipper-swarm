@@ -251,7 +251,9 @@ fn doctor_command_snapshot() {
     create_workspace(td.path());
     fs::create_dir_all(td.path().join("cargo-home")).expect("mkdir");
 
+    let registry = spawn_registry(vec![200], 1);
     let mut cmd = loopback_shipper_cmd();
+    cmd.arg("--api-base").arg(&registry.base_url);
     let out = cmd
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
@@ -261,20 +263,25 @@ fn doctor_command_snapshot() {
         .env("CARGO_HOME", td.path().join("cargo-home"))
         .env_remove("CARGO_REGISTRY_TOKEN")
         .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
         .assert()
         .success()
         .get_output()
         .stdout
         .clone();
 
-    let stdout = String::from_utf8(out).expect("utf8");
+    let stdout = String::from_utf8(out)
+        .expect("utf8")
+        .replace(&registry.base_url, "<REGISTRY_URL>");
+    registry.join();
     assert_snapshot!(
         normalize_output(&stdout),
         @"
     Shipper Doctor - Diagnostics Report
     ----------------------------------
     workspace_root: <WORKSPACE_ROOT>
-    registry: crates-io (https://crates.io)
+    registry: crates-io (<REGISTRY_URL>)
     auth_type: NONE FOUND (set CARGO_REGISTRY_TOKEN)
     state_dir: <STATE_DIR>
     state_dir_exists: false (prospective; write access is unverified)
@@ -283,7 +290,7 @@ fn doctor_command_snapshot() {
     git: <GIT_VERSION>
 
     registry_reachable: true
-    index_base: https://index.crates.io
+    index_base: <REGISTRY_URL>
 
     git_context: not a git repository
 
@@ -326,7 +333,9 @@ fn doctor_command_detects_trusted_publishing_auth() {
     create_workspace(td.path());
     fs::create_dir_all(td.path().join("cargo-home")).expect("mkdir");
 
+    let registry = spawn_registry(vec![200], 1);
     let mut cmd = loopback_shipper_cmd();
+    cmd.arg("--api-base").arg(&registry.base_url);
     let out = cmd
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
@@ -347,14 +356,17 @@ fn doctor_command_detects_trusted_publishing_auth() {
         .stdout
         .clone();
 
-    let stdout = String::from_utf8(out).expect("utf8");
+    let stdout = String::from_utf8(out)
+        .expect("utf8")
+        .replace(&registry.base_url, "<REGISTRY_URL>");
+    registry.join();
     assert_snapshot!(
         normalize_output(&stdout),
         @"
     Shipper Doctor - Diagnostics Report
     ----------------------------------
     workspace_root: <WORKSPACE_ROOT>
-    registry: crates-io (https://crates.io)
+    registry: crates-io (<REGISTRY_URL>)
     auth_type: trusted (detected)
     state_dir: <STATE_DIR>
     state_dir_exists: false (prospective; write access is unverified)
@@ -363,7 +375,7 @@ fn doctor_command_detects_trusted_publishing_auth() {
     git: <GIT_VERSION>
 
     registry_reachable: true
-    index_base: https://index.crates.io
+    index_base: <REGISTRY_URL>
 
     git_context: not a git repository
 
@@ -406,7 +418,9 @@ fn doctor_command_reports_partial_trusted_publishing_env() {
     create_workspace(td.path());
     fs::create_dir_all(td.path().join("cargo-home")).expect("mkdir");
 
+    let registry = spawn_registry(vec![200], 1);
     let mut cmd = loopback_shipper_cmd();
+    cmd.arg("--api-base").arg(&registry.base_url);
     let out = cmd
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
@@ -427,14 +441,17 @@ fn doctor_command_reports_partial_trusted_publishing_env() {
         .stdout
         .clone();
 
-    let stdout = String::from_utf8(out).expect("utf8");
+    let stdout = String::from_utf8(out)
+        .expect("utf8")
+        .replace(&registry.base_url, "<REGISTRY_URL>");
+    registry.join();
     assert_snapshot!(
         normalize_output(&stdout),
         @"
     Shipper Doctor - Diagnostics Report
     ----------------------------------
     workspace_root: <WORKSPACE_ROOT>
-    registry: crates-io (https://crates.io)
+    registry: crates-io (<REGISTRY_URL>)
     auth_type: unknown
     state_dir: <STATE_DIR>
     state_dir_exists: false (prospective; write access is unverified)
@@ -443,7 +460,7 @@ fn doctor_command_reports_partial_trusted_publishing_env() {
     git: <GIT_VERSION>
 
     registry_reachable: true
-    index_base: https://index.crates.io
+    index_base: <REGISTRY_URL>
 
     git_context: not a git repository
 
@@ -498,7 +515,9 @@ jobs:
 "#,
     );
 
+    let registry = spawn_registry(vec![200], 1);
     let mut cmd = loopback_shipper_cmd();
+    cmd.arg("--api-base").arg(&registry.base_url);
     let out = cmd
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
@@ -513,6 +532,7 @@ jobs:
         .stdout
         .clone();
 
+    registry.join();
     let stdout = String::from_utf8(out).expect("utf8");
     assert!(stdout.contains("auth_type: token (detected)"));
     assert!(stdout.contains(
@@ -551,7 +571,9 @@ jobs:
 "#,
     );
 
+    let registry = spawn_registry(vec![200], 1);
     let mut cmd = loopback_shipper_cmd();
+    cmd.arg("--api-base").arg(&registry.base_url);
     let out = cmd
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
@@ -566,6 +588,7 @@ jobs:
         .stdout
         .clone();
 
+    registry.join();
     let stdout = String::from_utf8(out).expect("utf8");
     assert!(stdout.contains("auth_type: token (detected)"));
     assert!(stdout.contains(

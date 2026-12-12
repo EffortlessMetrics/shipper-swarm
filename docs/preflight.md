@@ -48,17 +48,7 @@ Error: git working tree is not clean; commit/stash changes or use --allow-dirty
 
 **Skipped when:** `--allow-dirty` is set, or `[flags] allow_dirty = true` in `.shipper.toml`.
 
-### 2. Registry Reachability
-
-Initializes an HTTP client for the target registry (default: `https://crates.io`) and verifies it can connect. This is tested implicitly by the version existence checks that follow.
-
-**Error on failure:**
-
-```
-Error: registry request failed
-```
-
-### 3. Token Detection & Authentication
+### 2. Token Detection & Authentication
 
 Resolves a registry token using Cargo's standard resolution order:
 
@@ -83,10 +73,24 @@ preflight emits an advisory warning. That state is allowed while long-lived
 token fallback is still configured, but release runs should prefer the
 short-lived token minted by `rust-lang/crates-io-auth-action@v1`.
 
+When the effective policy requires strict ownership, a missing token stops
+preflight before registry client initialization, DNS resolution for registry
+checks, or a Cargo dry run. The event log records a failed preflight.
+
 **Error on failure (strict mode only):**
 
 ```
 Error: strict ownership requested but no token found (set CARGO_REGISTRY_TOKEN or run cargo login)
+```
+
+### 3. Registry Reachability
+
+Initializes an HTTP client for the target registry (default: `https://crates.io`) and verifies it can connect. This is tested implicitly by the version existence checks that follow.
+
+**Error on failure:**
+
+```
+Error: registry request failed
 ```
 
 ### 4. Dry-Run Verification

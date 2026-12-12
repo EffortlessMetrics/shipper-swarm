@@ -3576,16 +3576,11 @@ mod tests {
 
     #[test]
     fn with_cache_dir_sets_cache_directory() {
-        let registry = Registry {
-            name: "test".to_string(),
-            api_base: "https://example.com".to_string(),
-            index_base: None,
-        };
-        let cli = test_registry_client(registry)
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cli = test_registry_client(test_registry(closed_loopback_url()))
             .expect("client")
-            .with_cache_dir(std::path::PathBuf::from("/tmp/test-cache"));
-        // Verify the client can be constructed with a cache dir (smoke test)
-        assert_eq!(cli.registry().name, "test");
+            .with_cache_dir(dir.path().to_path_buf());
+        assert_eq!(cli.cache_dir.as_deref(), Some(dir.path()));
     }
 
     #[test]
@@ -5592,21 +5587,11 @@ mod tests {
         let first = tempfile::tempdir().expect("tempdir");
         let second = tempfile::tempdir().expect("tempdir");
 
-        let registry = Registry {
-            name: "test".to_string(),
-            api_base: "https://example.com".to_string(),
-            index_base: None,
-        };
-
-        // The second `with_cache_dir` call overwrites the first.
-        let cli = test_registry_client(registry)
+        let cli = test_registry_client(test_registry(closed_loopback_url()))
             .expect("client")
             .with_cache_dir(first.path().to_path_buf())
             .with_cache_dir(second.path().to_path_buf());
-
-        // Smoke test — the client is constructed and `registry()` is
-        // still accessible.
-        assert_eq!(cli.registry().name, "test");
+        assert_eq!(cli.cache_dir.as_deref(), Some(second.path()));
     }
 
     // ── Canonical readiness loop: local sparse-index reads ──────────
