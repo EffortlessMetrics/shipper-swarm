@@ -56,33 +56,33 @@ fn released_handle_cannot_mutate_or_release_its_successor() {
 }
 
 #[cfg(unix)]
+fn duplicate_guards(guards: &DirectoryGuards) -> Vec<File> {
+    guards
+        .legacy
+        .iter()
+        .chain(std::iter::once(&guards.directory))
+        .map(|guard| guard.file.as_ref().unwrap().try_clone().unwrap())
+        .collect()
+}
+
+#[cfg(unix)]
 #[test]
 #[serial_test::serial]
 fn inherited_descriptor_does_not_extend_released_or_dropped_owner() {
     for explicit_release in [false, true] {
         let directory = tempdir().unwrap();
-        let first = LockFile::acquire(directory.path(), None).unwrap();
+        let root = directory.path().join("workspace");
+        let first = LockFile::acquire(directory.path(), Some(&root)).unwrap();
         // Test-only duplication models a forked child's brief pre-exec
         // inheritance. Production never clones its OsGuard or exposes File.
-        let inherited = first
-            .owned
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .guard
-            .file
-            .as_ref()
-            .unwrap()
-            .try_clone()
-            .unwrap();
+        let inherited = duplicate_guards(&first.owned.lock().unwrap().as_ref().unwrap().guards);
         if explicit_release {
             first.release().unwrap();
         }
         drop(first);
-        let second = LockFile::acquire(directory.path(), None).unwrap();
+        let second = LockFile::acquire(directory.path(), Some(&root)).unwrap();
         second.set_plan_id("successor").unwrap();
-        let path = lock_path(directory.path(), None);
+        let path = lock_path(directory.path(), Some(&root));
         let retained = bytes(&path);
         drop(inherited);
         assert_eq!(bytes(&path), retained);
@@ -91,7 +91,7 @@ fn inherited_descriptor_does_not_extend_released_or_dropped_owner() {
                 .is_err()
         );
         second.release().unwrap();
-        drop(LockFile::acquire(directory.path(), None).unwrap());
+        drop(LockFile::acquire(directory.path(), Some(&root)).unwrap());
     }
 }
 
@@ -100,24 +100,19 @@ fn inherited_descriptor_does_not_extend_released_or_dropped_owner() {
 #[serial_test::serial]
 fn inherited_descriptor_does_not_extend_dropped_unclaimed_reservation() {
     let directory = tempdir().unwrap();
+    let root = directory.path().join("workspace");
     let reservation =
-        LockReservation::acquire(directory.path(), None, Duration::ZERO, false).unwrap();
-    let inherited = reservation
-        .guard
-        .file
-        .as_ref()
-        .unwrap()
-        .try_clone()
-        .unwrap();
+        LockReservation::acquire(directory.path(), Some(&root), Duration::ZERO, false).unwrap();
+    let inherited = duplicate_guards(&reservation.guards);
     drop(reservation);
-    let successor = LockFile::acquire(directory.path(), None).unwrap();
-    let path = lock_path(directory.path(), None);
+    let successor = LockFile::acquire(directory.path(), Some(&root)).unwrap();
+    let path = lock_path(directory.path(), Some(&root));
     let retained = bytes(&path);
     drop(inherited);
     assert_eq!(bytes(&path), retained);
     assert!(LockFile::acquire(directory.path(), None).is_err());
     successor.release().unwrap();
-    drop(LockFile::acquire(directory.path(), None).unwrap());
+    drop(LockFile::acquire(directory.path(), Some(&root)).unwrap());
 }
 
 #[test]
@@ -185,6 +180,7 @@ fn missing_metadata_reservation_still_excludes_claimers_and_force() {
     ));
     assert!(!path.exists());
     assert!(LockFile::acquire(directory.path(), None).is_err());
+    assert!(LockFile::acquire(directory.path(), Some(Path::new("another-workspace"))).is_err());
     assert!(
         LockFile::acquire_with_timeout_and_force(directory.path(), None, Duration::ZERO, true)
             .is_err()
@@ -574,7 +570,18 @@ impl Drop for Children {
 }
 
 fn spawn_contender(directory: &Path, id: usize) -> Child {
-    Command::new(std::env::current_exe().unwrap())
+    spawn_scoped_contender(directory, id, &directory.join("state"), None, false)
+}
+
+fn spawn_scoped_contender(
+    directory: &Path,
+    id: usize,
+    state_dir: &Path,
+    workspace_root: Option<&Path>,
+    legacy_guard_only: bool,
+) -> Child {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args([
             "--exact",
             "ops::lock::ownership::tests::lock_process_child",
@@ -583,11 +590,17 @@ fn spawn_contender(directory: &Path, id: usize) -> Child {
         ])
         .env("SHIPPER_LOCK_CHILD_DIRECTORY", directory)
         .env("SHIPPER_LOCK_CHILD_ID", id.to_string())
+        .env("SHIPPER_LOCK_CHILD_STATE_DIR", state_dir)
+        .env("SHIPPER_LOCK_CHILD_LEGACY", legacy_guard_only.to_string())
+        .env_remove("SHIPPER_LOCK_CHILD_WORKSPACE")
+        .current_dir(directory)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap()
+        .stderr(Stdio::inherit());
+    if let Some(workspace) = workspace_root {
+        command.env("SHIPPER_LOCK_CHILD_WORKSPACE", workspace);
+    }
+    command.spawn().unwrap()
 }
 
 #[test]
@@ -599,14 +612,322 @@ fn lock_process_child() {
     };
     let directory = PathBuf::from(directory);
     let id = std::env::var("SHIPPER_LOCK_CHILD_ID").unwrap();
+    let state_dir = PathBuf::from(std::env::var_os("SHIPPER_LOCK_CHILD_STATE_DIR").unwrap());
+    let workspace = std::env::var_os("SHIPPER_LOCK_CHILD_WORKSPACE").map(PathBuf::from);
+    fs::create_dir_all(&state_dir).unwrap();
     fs::write(directory.join(format!("ready-{id}")), b"ready").unwrap();
     wait_until(|| directory.join("go").exists());
-    let result = LockFile::acquire(&directory.join("state"), None);
+    let result = if std::env::var("SHIPPER_LOCK_CHILD_LEGACY").unwrap() == "true" {
+        // Model the old protocol: it takes only the workspace sidecar and never
+        // consults the directory guard. Do not use LockFile in this branch.
+        let path = lock_path(&state_dir, workspace.as_deref());
+        OsGuard::acquire(&guard_path(&path), &path).map(|guard| (None, Some(guard)))
+    } else {
+        LockFile::acquire(&state_dir, workspace.as_deref()).map(|owner| (Some(owner), None))
+    };
+    if result.is_ok() {
+        // The effect ledger is outside the evidence directory, so refusal cannot
+        // hide an admitted writer by preserving or deleting its state files.
+        fs::write(directory.join(format!("effect-{id}")), b"admitted writer").unwrap();
+    }
     let temporary = directory.join(format!("result-{id}.tmp"));
     fs::write(&temporary, if result.is_ok() { "owned" } else { "refused" }).unwrap();
     fs::rename(&temporary, directory.join(format!("result-{id}"))).unwrap();
     wait_until(|| directory.join("release").exists());
     drop(result);
+}
+
+fn retained_evidence(state_dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fs::create_dir_all(state_dir).unwrap();
+    [
+        "state.json",
+        "events.jsonl",
+        "receipt.json",
+        "reconciliation.json",
+        "state.json.tmp",
+    ]
+    .into_iter()
+    .map(|name| {
+        let path = state_dir.join(name);
+        let content = format!("retained {name}\n").into_bytes();
+        fs::write(&path, &content).unwrap();
+        (path, content)
+    })
+    .collect()
+}
+
+fn assert_evidence_unchanged(evidence: &[(PathBuf, Vec<u8>)]) {
+    for (path, retained) in evidence {
+        assert_eq!(bytes(path), *retained, "changed {}", path.display());
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn different_workspace_processes_have_one_writer_per_evidence_directory() {
+    for separate_directories in [false, true] {
+        let directory = tempdir().unwrap();
+        let shared = directory.path().join("state");
+        let other = if separate_directories {
+            directory.path().join("other-state")
+        } else {
+            shared.clone()
+        };
+        let mut evidence = retained_evidence(&shared);
+        if separate_directories {
+            evidence.extend(retained_evidence(&other));
+        }
+        let workspaces = [
+            directory.path().join("workspace-a"),
+            directory.path().join("workspace-b"),
+        ];
+        let mut children = Children(vec![
+            spawn_scoped_contender(directory.path(), 0, &shared, Some(&workspaces[0]), false),
+            spawn_scoped_contender(directory.path(), 1, &other, Some(&workspaces[1]), false),
+        ]);
+        wait_until(|| (0..2).all(|id| directory.path().join(format!("ready-{id}")).exists()));
+        fs::write(directory.path().join("go"), b"go").unwrap();
+        wait_until(|| (0..2).all(|id| directory.path().join(format!("result-{id}")).exists()));
+        let winners = (0..2)
+            .filter(|id| bytes(&directory.path().join(format!("result-{id}"))) == b"owned")
+            .count();
+        let expected = if separate_directories { 2 } else { 1 };
+        assert_eq!(winners, expected);
+        assert_eq!(
+            (0..2)
+                .filter(|id| directory.path().join(format!("effect-{id}")).exists())
+                .count(),
+            expected
+        );
+        assert_evidence_unchanged(&evidence);
+        fs::write(directory.path().join("release"), b"release").unwrap();
+        for child in &mut children.0 {
+            assert!(child.wait().unwrap().success());
+        }
+        assert_evidence_unchanged(&evidence);
+        drop(LockFile::acquire(&shared, Some(&workspaces[1])).unwrap());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn relative_absolute_and_symlink_aliases_share_process_ownership() {
+    let directory = tempdir().unwrap();
+    let state_dir = directory.path().join("state");
+    let evidence = retained_evidence(&state_dir);
+    std::os::unix::fs::symlink(&state_dir, directory.path().join("state-alias")).unwrap();
+    let paths = [
+        state_dir.as_path(),
+        Path::new("state"),
+        Path::new("state-alias"),
+    ];
+    let mut children = Children(
+        paths
+            .iter()
+            .enumerate()
+            .map(|(id, path)| {
+                let workspace = directory.path().join(format!("workspace-{id}"));
+                spawn_scoped_contender(directory.path(), id, path, Some(&workspace), false)
+            })
+            .collect(),
+    );
+    wait_until(|| (0..3).all(|id| directory.path().join(format!("ready-{id}")).exists()));
+    fs::write(directory.path().join("go"), b"go").unwrap();
+    wait_until(|| (0..3).all(|id| directory.path().join(format!("result-{id}")).exists()));
+    assert_eq!(
+        (0..3)
+            .filter(|id| bytes(&directory.path().join(format!("result-{id}"))) == b"owned")
+            .count(),
+        1
+    );
+    assert_eq!(
+        (0..3)
+            .filter(|id| directory.path().join(format!("effect-{id}")).exists())
+            .count(),
+        1
+    );
+    assert_evidence_unchanged(&evidence);
+    fs::write(directory.path().join("release"), b"release").unwrap();
+    for child in &mut children.0 {
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn held_legacy_workspace_guard_refuses_other_workspace_even_with_force() {
+    let directory = tempdir().unwrap();
+    let state_dir = directory.path().join("state");
+    let evidence = retained_evidence(&state_dir);
+    let legacy_workspace = directory.path().join("old-workspace");
+    let current_workspace = directory.path().join("new-workspace");
+    let legacy_metadata = lock_path(&state_dir, Some(&legacy_workspace));
+    let legacy_guard = guard_path(&legacy_metadata);
+    fs::write(&legacy_metadata, b"retained legacy metadata").unwrap();
+    fs::write(&legacy_guard, b"persistent legacy inode").unwrap();
+    let mut children = Children(vec![spawn_scoped_contender(
+        directory.path(),
+        0,
+        &state_dir,
+        Some(&legacy_workspace),
+        true,
+    )]);
+    wait_until(|| directory.path().join("ready-0").exists());
+    fs::write(directory.path().join("go"), b"go").unwrap();
+    wait_until(|| directory.path().join("result-0").exists());
+    assert_eq!(bytes(&directory.path().join("result-0")), b"owned");
+    for force in [false, true] {
+        assert!(
+            LockFile::acquire_with_timeout_and_force(
+                &state_dir,
+                Some(&current_workspace),
+                Duration::ZERO,
+                force
+            )
+            .is_err()
+        );
+        assert_evidence_unchanged(&evidence);
+        assert_eq!(bytes(&legacy_metadata), b"retained legacy metadata");
+        assert_eq!(bytes(&legacy_guard), b"persistent legacy inode");
+        assert!(!lock_path(&state_dir, Some(&current_workspace)).exists());
+    }
+    fs::write(directory.path().join("release"), b"release").unwrap();
+    assert!(children.0[0].wait().unwrap().success());
+    assert!(LockFile::acquire(&state_dir, Some(&current_workspace)).is_err());
+    let reservation =
+        LockReservation::acquire(&state_dir, Some(&current_workspace), Duration::ZERO, true)
+            .unwrap();
+    assert!(matches!(
+        reservation.prior_contents(),
+        LockContents::Corrupt
+    ));
+    drop(reservation);
+    assert_evidence_unchanged(&evidence);
+    assert_eq!(bytes(&legacy_metadata), b"retained legacy metadata");
+    assert_eq!(bytes(&legacy_guard), b"persistent legacy inode");
+}
+
+#[test]
+#[serial_test::serial]
+fn different_workspace_predecessor_is_preserved_until_admitted_claim_transfers_it() {
+    let directory = tempdir().unwrap();
+    let old_root = directory.path().join("old-checkout");
+    let new_root = directory.path().join("new-checkout");
+    let old_path = lock_path(directory.path(), Some(&old_root));
+    let new_path = lock_path(directory.path(), Some(&new_root));
+    let old_owner = LockFile::acquire(directory.path(), Some(&old_root)).unwrap();
+    old_owner.set_plan_id("portable-plan").unwrap();
+    let retained = bytes(&old_path);
+    old_owner.release().unwrap();
+    fs::write(&old_path, &retained).unwrap();
+    let temporary = old_path.with_extension("tmp");
+    fs::write(&temporary, b"uncommitted temporary metadata").unwrap();
+
+    let reservation =
+        LockReservation::acquire(directory.path(), Some(&new_root), Duration::MAX, false).unwrap();
+    assert!(
+        matches!(reservation.prior_contents(), LockContents::Present(record) if record.info.plan_id.as_deref() == Some("portable-plan"))
+    );
+    assert!(
+        matches!(read_directory_lock_contents(&new_path).unwrap(), LockContents::Present(record) if record.info.plan_id.as_deref() == Some("portable-plan"))
+    );
+    assert!(!new_path.exists());
+    assert_eq!(bytes(&old_path), retained);
+    drop(reservation);
+    assert_eq!(bytes(&old_path), retained);
+
+    let reservation =
+        LockReservation::acquire(directory.path(), Some(&new_root), Duration::MAX, false).unwrap();
+    let current = reservation.claim(Some("portable-plan")).unwrap();
+    assert!(!old_path.exists());
+    assert_eq!(
+        current.read_owned_record().unwrap().info.plan_id.as_deref(),
+        Some("portable-plan")
+    );
+    assert_eq!(bytes(&temporary), b"uncommitted temporary metadata");
+    assert!(guard_path(&old_path).exists());
+    assert!(guard_path(&new_path).exists());
+    current.release().unwrap();
+    assert!(!new_path.exists());
+    drop(LockFile::acquire(directory.path(), Some(&old_root)).unwrap());
+}
+
+#[test]
+#[serial_test::serial]
+fn multiple_workspace_records_refuse_before_claim_even_with_force() {
+    let directory = tempdir().unwrap();
+    let selected = lock_path(directory.path(), Some(Path::new("selected")));
+    let other = lock_path(directory.path(), Some(Path::new("other")));
+    fs::write(&selected, b"retained selected predecessor").unwrap();
+    fs::write(&other, b"retained conflicting predecessor").unwrap();
+    for force in [false, true] {
+        let error = LockReservation::acquire(
+            directory.path(),
+            Some(Path::new("selected")),
+            Duration::ZERO,
+            force,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("multiple retained lock records"));
+        assert_eq!(bytes(&selected), b"retained selected predecessor");
+        assert_eq!(bytes(&other), b"retained conflicting predecessor");
+        assert!(read_directory_lock_contents(&selected).is_err());
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn claim_transfer_refuses_a_changed_predecessor_before_writing_successor() {
+    let directory = tempdir().unwrap();
+    let old_root = Path::new("previous-checkout");
+    let new_root = Path::new("current-checkout");
+    let old_path = lock_path(directory.path(), Some(old_root));
+    let new_path = lock_path(directory.path(), Some(new_root));
+    fs::write(&old_path, b"prior metadata").unwrap();
+    let reservation =
+        LockReservation::acquire(directory.path(), Some(new_root), Duration::ZERO, true).unwrap();
+    fs::write(&old_path, b"changed during admission").unwrap();
+    assert!(reservation.claim(Some("p")).is_err());
+    assert_eq!(bytes(&old_path), b"changed during admission");
+    assert!(!new_path.exists());
+}
+
+#[test]
+#[serial_test::serial]
+fn directory_owner_retains_existing_legacy_workspace_guards_until_release() {
+    let directory = tempdir().unwrap();
+    let state_dir = directory.path().join("state");
+    let evidence = retained_evidence(&state_dir);
+    let legacy_workspace = directory.path().join("old-workspace");
+    let current_workspace = directory.path().join("new-workspace");
+    let legacy_guard = guard_path(&lock_path(&state_dir, Some(&legacy_workspace)));
+    fs::write(&legacy_guard, b"persistent legacy inode").unwrap();
+    let owner = LockFile::acquire(&state_dir, Some(&current_workspace)).unwrap();
+    let mut children = Children(vec![spawn_scoped_contender(
+        directory.path(),
+        0,
+        &state_dir,
+        Some(&legacy_workspace),
+        true,
+    )]);
+    wait_until(|| directory.path().join("ready-0").exists());
+    fs::write(directory.path().join("go"), b"go").unwrap();
+    wait_until(|| directory.path().join("result-0").exists());
+    assert_eq!(bytes(&directory.path().join("result-0")), b"refused");
+    assert!(!directory.path().join("effect-0").exists());
+    assert_evidence_unchanged(&evidence);
+    fs::write(directory.path().join("release"), b"release").unwrap();
+    assert!(children.0[0].wait().unwrap().success());
+    drop(owner);
+    drop(
+        OsGuard::acquire(
+            &legacy_guard,
+            &lock_path(&state_dir, Some(&legacy_workspace)),
+        )
+        .unwrap(),
+    );
+    assert_eq!(bytes(&legacy_guard), b"persistent legacy inode");
 }
 
 #[test]

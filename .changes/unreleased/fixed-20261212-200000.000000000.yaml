@@ -1,0 +1,6 @@
+kind: fixed
+body: Serialize shared evidence directories, preserve predecessor identity across checkout transfers, and retain legacy guards. Conflicting records refuse; upgrading old writers requires quiescence without binding checkpoints to an absolute path.
+time: 2026-12-12T20:00:00Z
+custom:
+  Audience: Mixed
+  Importance: Detailed
