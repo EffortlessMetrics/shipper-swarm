@@ -424,6 +424,19 @@ are damaged. This event signal requires the complete evidence check; it never
 authorizes continuation by itself. Superseding attempts and outcomes retain
 the existing ordinary-failure, ambiguous-upload and uploaded-package recovery.
 
+If a selected suffix omits a controlled retry, admission stops before any
+new attempt. Restore the plan containing that package, remove
+`--resume-from` and review the remaining attempt budget. Keep the same
+registry. Force flags cannot discard the retry.
+
+A prior partial result is retained as
+[receipt history](reference/state-files.md#receipt-history) before the
+next execution starts. If an older run already left a receipt alongside
+a controlled stop, or lost the stop marker when it finished a suffix,
+preserve the directory and compare the event tail, state, reconciliation and
+registry. Shipper does not automatically repair these conflicting records.
+Do not delete one artifact to make the others appear consistent.
+
 If an index precheck is inconclusive while a controlled stop remains
 unresolved, the error still reports the inconclusive check. Shipper records a
 current stop marker for the exhausted attempt only after verifying its event

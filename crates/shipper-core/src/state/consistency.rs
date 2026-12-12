@@ -269,7 +269,7 @@ fn latest_retry_allowed(report: &ReconciliationReport, package: &str) -> bool {
         })
 }
 
-fn verify_reconciliation_record_identities(report: &ReconciliationReport) -> Result<()> {
+pub(crate) fn verify_reconciliation_record_identities(report: &ReconciliationReport) -> Result<()> {
     for record in &report.records {
         let expected_package = format!("{}@{}", record.name, record.version);
         if record.package != expected_package {
@@ -368,6 +368,94 @@ fn recovery_postures(log: &EventLog) -> BTreeMap<&str, Posture> {
         }
     }
     packages
+}
+
+/// A mixed wave can have a retryable absence alongside an unresolved
+/// upload or an ordinary error. Neither worker can retire its peer.
+pub(crate) fn retryable_absence_keys(log: &EventLog) -> BTreeSet<&str> {
+    recovery_postures(log)
+        .into_iter()
+        .filter_map(|(key, posture)| matches!(posture, Posture::RetryableAbsent).then_some(key))
+        .collect()
+}
+
+/// A report has no attempt numbers. A later ordinary failure can
+/// supersede one package's absence while a different package still owns
+/// its confirmed absence. Never waive the marker for that peer alone.
+pub(crate) fn has_superseding_retry(
+    log: &EventLog,
+    state: &ExecutionState,
+    unresolved: &BTreeSet<&str>,
+) -> bool {
+    let mut ordinary = false;
+    for (key, progress) in &state.packages {
+        if matches!(
+            progress.state,
+            PackageState::Failed {
+                class: ErrorClass::Retryable,
+                ..
+            }
+        ) && !unresolved.contains(key.as_str())
+        {
+            if !newer_retry_failed(log, key, progress.attempts) {
+                return false;
+            }
+            ordinary = true;
+        }
+    }
+    ordinary
+}
+
+/// Require a numbered attempt, its absence, a later numbered attempt
+/// and its retryable failure. A package start alone proves nothing.
+/// Use the same no-launch witness as replay and upload admission.
+fn newer_retry_failed(log: &EventLog, key: &str, attempts: u32) -> bool {
+    use super::upload_evidence::UploadWitness;
+
+    let mut attempted = None;
+    let mut absent_at = None;
+    let mut retried = false;
+    let mut witness = UploadWitness::default();
+    for event in log.all_events().iter().filter(|event| event.package == key) {
+        let previous = witness;
+        witness = witness.observe(&event.event_type);
+        let newer = attempted == Some(attempts) && absent_at.is_some_and(|n| n < attempts);
+        match &event.event_type {
+            EventType::PackageAttempted { attempt, .. } => {
+                attempted = Some(*attempt);
+                retried = false;
+            }
+            EventType::PublishReconciled {
+                outcome: ReconciliationOutcome::NotPublished { .. },
+            } => {
+                absent_at = attempted;
+                retried = false;
+            }
+            EventType::PackageFailed {
+                class: ErrorClass::Retryable,
+                ..
+            } => retried = newer,
+            EventType::PackageNotLaunched { attempt, .. } => {
+                retried = newer
+                    && *attempt == attempts
+                    && matches!(
+                        (previous, witness),
+                        (UploadWitness::Attempted { .. }, UploadWitness::NotLaunched(number)) if number == attempts
+                    );
+            }
+            EventType::PublishReconciling { .. }
+            | EventType::PublishReconciled { .. }
+            | EventType::PackageUploaded
+            | EventType::PackageFailed { .. }
+            | EventType::PackageSkipped { .. }
+            | EventType::PackagePublished { .. } => {
+                absent_at = None;
+                retried = false;
+            }
+            _ => {}
+        }
+    }
+    retried
 }
 
 /// Recognize a possible controlled stop independently of derived state/report

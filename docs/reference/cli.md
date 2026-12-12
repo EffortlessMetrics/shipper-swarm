@@ -81,6 +81,12 @@ When `--from-receipt` is omitted, `plan-yank` and `fix-forward` read
 
 ### Containment evidence failures
 
+Direct yanks, yank-plan execution and remediation execution require exclusive
+ownership of the state directory. They hold it through the Cargo calls and
+evidence updates. A competing owner or retained lock record blocks execution
+before any yank. Check the holder and preserve its evidence. Read-only planning
+and dry runs do not require this ownership.
+
 Before starting a yank, Shipper prepares the event-log destination. A requested
 `--mark-compromised` amendment also requires a readable receipt for the selected
 registry with the matching package entry. A failed preparation returns nonzero
@@ -189,6 +195,19 @@ pending, failed, uploaded, or ambiguous, an otherwise completed invocation retur
 an earlier package does not check its registry visibility or authorize a retry.
 An earlier package with retained published or skipped evidence can contribute to
 whole-plan success without being executed again.
+
+A confirmed absence with a retained retry has an additional constraint.
+Shipper refuses a scope that would leave this recovery behind, including
+a changed plan supplied with `--force-resume`. Restore the original plan,
+remove `--resume-from` and check that the attempt limit covers the next try.
+A refused scope leaves the journal and receipt untouched.
+
+A changed plan must keep every unfinished package from the saved state.
+For a completed version removed from the plan, Shipper records a resume
+skip and keeps the earlier history. On an admitted change it updates the
+state projection and any verified reconciliation report to match. Earlier
+attempts still count. A previous receipt for unfinished work moves to
+[receipt history](state-files.md#receipt-history) before the next run starts.
 
 When pending or retryable work was omitted by `--resume-from`, publish and resume
 guidance identifies the first omitted unfinished package and tells you to remove

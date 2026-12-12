@@ -695,8 +695,8 @@ fn visibility_after_backoff_preserves_the_prior_negative_and_the_positive_receip
 #[serial]
 fn controlled_stop_survives_a_failed_precheck_until_the_registry_recovers() {
     for parallel in [false, true] {
-        // Also exercise a pending peer selected with --resume-from
-        // while the earlier exhausted package remains unresolved.
+        // Seed an exhausted suffix, then encounter an earlier pending peer
+        // while recovering the complete plan.
         for (peer, after_backoff) in [(false, false), (true, false), (true, true)] {
             let td = tempdir().expect("tempdir");
             let bin = td.path().join("bin");
@@ -731,7 +731,7 @@ fn controlled_stop_survives_a_failed_precheck_until_the_registry_recovers() {
                 }
                 let mut packages = vec![("demo", "0.1.0")];
                 if peer {
-                    packages.push(("peer", "0.1.0"));
+                    packages.insert(0, ("peer", "0.1.0"));
                 }
                 for (name, _) in &packages {
                     routes
@@ -747,7 +747,7 @@ fn controlled_stop_survives_a_failed_precheck_until_the_registry_recovers() {
                 if peer {
                     ws.plan
                         .dependencies
-                        .insert("peer".into(), vec!["demo".into()]);
+                        .insert("demo".into(), vec!["peer".into()]);
                 }
                 let dir = td.path().join(".shipper");
                 let path = events::events_path(&dir);
@@ -755,6 +755,7 @@ fn controlled_stop_survives_a_failed_precheck_until_the_registry_recovers() {
                 opts.parallel.enabled = parallel;
                 opts.readiness.max_total_wait = Duration::ZERO;
                 opts.max_attempts = 1;
+                opts.resume_from = peer.then(|| "demo".to_owned());
                 let seed = run_publish(&ws, &opts, &mut CollectingReporter::default())
                     .expect_err("ambiguous exit with conclusive absence and exhausted ceiling");
                 assert!(matches!(
@@ -768,7 +769,7 @@ fn controlled_stop_survives_a_failed_precheck_until_the_registry_recovers() {
                 let prefix = fs::read(&path).unwrap();
                 opts.max_attempts = 2;
                 opts.readiness.method = crate::types::ReadinessMethod::Both;
-                opts.resume_from = peer.then(|| "peer".to_owned());
+                opts.resume_from = None;
                 // A peer can also reach the guard with an ordinary retry pending.
                 let refusal =
                     temp_env::with_var("SHIPPER_CARGO_STDERR", Some("connection refused"), || {
@@ -838,14 +839,15 @@ fn controlled_stop_survives_a_failed_precheck_until_the_registry_recovers() {
                     }
                     fs::write(&location, &report).unwrap();
                 }
-                opts.resume_from = None;
                 let recovered = run_resume(&ws, &opts, &mut CollectingReporter::default())
                     .expect("healthy API should allow safe recovery");
-                assert_eq!(recovered.packages[0].attempts, 1);
-                assert!(matches!(
-                    recovered.packages[0].state,
-                    PackageState::Skipped { .. }
-                ));
+                let demo = recovered
+                    .packages
+                    .iter()
+                    .find(|p| p.name == "demo")
+                    .unwrap();
+                assert_eq!(demo.attempts, 1);
+                assert!(matches!(demo.state, PackageState::Skipped { .. }));
                 assert_eq!(cargo_invocations(&log), uploads);
                 assert_eq!(server.seen.lock().unwrap().len(), expected);
                 server.join();
@@ -919,4 +921,128 @@ fn parallel_refusal_keeps_a_stop_exhausted_in_the_same_wave() {
         assert_eq!(server.seen.lock().unwrap().len(), 8);
         server.join();
     });
+}
+
+#[test]
+#[serial]
+fn scope_edge_mixed_workers_must_not_orphan_a_stopped_peer() {
+    let td = tempdir().unwrap();
+    let bin = td.path().join("bin");
+    write_fake_tools(&bin);
+    let log = td.path().join("cargo.log");
+    temp_env::with_vars(retry_cargo_env(&bin, &log, ""), || {
+        let server = spawn_registry_server(
+            std::collections::BTreeMap::from([
+                (
+                    "/api/v1/crates/demo/0.1.0".to_owned(),
+                    [404, 404, 200].map(|s| (s, String::new())).to_vec(),
+                ),
+                (
+                    "/api/v1/crates/peer/0.1.0".to_owned(),
+                    [404, 503, 200].map(|s| (s, String::new())).to_vec(),
+                ),
+            ]),
+            6,
+        );
+        let ws = multi_package_workspace(
+            td.path(),
+            server.base_url.clone(),
+            vec![("demo", "0.1.0"), ("peer", "0.1.0")],
+        );
+        let dir = td.path().join(".shipper");
+        let mut opts = default_opts(dir.clone());
+        opts.parallel.enabled = true;
+        opts.parallel.max_concurrent = 2;
+        opts.readiness.max_total_wait = Duration::ZERO;
+        opts.max_attempts = 1;
+        let seed = run_publish(&ws, &opts, &mut CollectingReporter::default())
+            .expect_err("one confirmed absence and one unknown observation");
+        assert!(
+            matches!(
+                classify_publish_stop(&seed),
+                Some(PublishStopClassification::StillUnknown { .. })
+            ),
+            "{seed:#}"
+        );
+        let before = fs::read(events::events_path(&dir)).unwrap();
+        opts.parallel.enabled = false;
+        opts.max_attempts = 2;
+        opts.resume_from = Some("peer".into());
+        let refusal = run_resume(&ws, &opts, &mut CollectingReporter::default())
+            .expect_err("scope must include the unresolved absence even with another blocker");
+        assert!(is_publish_admission_error(&refusal), "{refusal:#}");
+        assert_eq!(fs::read(events::events_path(&dir)).unwrap(), before);
+        assert_eq!(server.seen.lock().unwrap().len(), 4);
+        opts.resume_from = None;
+        let receipt = run_resume(&ws, &opts, &mut CollectingReporter::default())
+            .expect("both packages now visible");
+        assert_eq!(receipt.execution_result, ExecutionResult::Success);
+        assert_eq!(cargo_invocations(&log), 2);
+        assert_eq!(server.seen.lock().unwrap().len(), 6);
+        server.join();
+    });
+}
+
+#[test]
+#[serial]
+fn scope_edge_new_retry_does_not_reuse_an_older_absence() {
+    for parallel in [false, true] {
+        let td = tempdir().unwrap();
+        let bin = td.path().join("bin");
+        write_fake_tools(&bin);
+        let log = td.path().join("cargo.log");
+        temp_env::with_vars(retry_cargo_env(&bin, &log, ""), || {
+            let server = spawn_registry_server(
+                std::collections::BTreeMap::from([(
+                    "/api/v1/crates/demo/0.1.0".to_owned(),
+                    [404, 404, 404, 404, 404, 200]
+                        .map(|s| (s, String::new()))
+                        .to_vec(),
+                )]),
+                6,
+            );
+            let ws = planned_workspace(td.path(), server.base_url.clone());
+            let dir = td.path().join(".shipper");
+            let mut opts = default_opts(dir.clone());
+            opts.parallel.enabled = parallel;
+            opts.readiness.max_total_wait = Duration::ZERO;
+            opts.max_attempts = 1;
+            run_publish(&ws, &opts, &mut CollectingReporter::default()).unwrap_err();
+            opts.max_attempts = 2;
+            let later =
+                temp_env::with_var("SHIPPER_CARGO_STDERR", Some("connection refused"), || {
+                    run_resume(&ws, &opts, &mut CollectingReporter::default())
+                });
+            let progress = state::load_state(&dir).unwrap().unwrap();
+            assert!(
+                matches!(
+                    progress.packages["demo@0.1.0"].state,
+                    PackageState::Failed {
+                        class: ErrorClass::Retryable,
+                        ..
+                    }
+                ),
+                "{later:?}"
+            );
+            assert_eq!(progress.attempt_history.len(), 2);
+            opts.max_attempts = 3;
+            let report_path = state::reconciliation_path(&dir);
+            let original = fs::read(&report_path).unwrap();
+            let mut foreign: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            foreign["registry"]["name"] = "other-target".into();
+            fs::write(&report_path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+            let before = fs::read(events::events_path(&dir)).unwrap();
+            let error = run_resume(&ws, &opts, &mut CollectingReporter::default())
+                .expect_err("a foreign report cannot establish an earlier absence");
+            assert!(is_publish_admission_error(&error), "{error:#}");
+            assert_eq!(fs::read(events::events_path(&dir)).unwrap(), before);
+            fs::write(&report_path, original).unwrap();
+            let receipt = run_resume(&ws, &opts, &mut CollectingReporter::default())
+                .expect("the latest attempt was an ordinary failure");
+            assert_eq!(receipt.execution_result, ExecutionResult::Success);
+            assert_eq!(cargo_invocations(&log), 2);
+            assert_eq!(server.seen.lock().unwrap().len(), 6);
+            server.join();
+        });
+    }
 }

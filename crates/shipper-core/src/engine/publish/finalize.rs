@@ -288,25 +288,7 @@ fn verify_execution_receipt_scope(
     parallel: bool,
     receipts: &[PackageReceipt],
 ) -> Result<()> {
-    let key = |package: &crate::types::PlannedPackage| {
-        crate::runtime::execution::pkg_key(&package.name, &package.version)
-    };
-    let expected: BTreeSet<String> = if parallel {
-        let levels = plan.group_by_levels();
-        let start = crate::engine::parallel::parallel_resume_start_level(&levels, resume_from)
-            .ok_or_else(|| anyhow::anyhow!("validated resume target has no publish level"))?;
-        levels
-            .iter()
-            .skip(start)
-            .flat_map(|level| level.packages.iter().map(key))
-            .collect()
-    } else {
-        plan.packages
-            .iter()
-            .skip_while(|package| resume_from.is_some_and(|name| package.name != name))
-            .map(key)
-            .collect()
-    };
+    let expected = super::resume::selected_package_keys(plan, resume_from, parallel)?;
     let actual: BTreeSet<String> = receipts
         .iter()
         .map(|package| crate::runtime::execution::pkg_key(&package.name, &package.version))

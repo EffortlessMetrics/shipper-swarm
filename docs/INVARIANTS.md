@@ -13,6 +13,25 @@ A serialized view of the current `ExecutionState`, rewritten after every package
 ### `receipt.json` — summary
 Written once at end-of-run. Summarizes packages, plan, registry, environment, and event log location. Intended for CI artifacts and audit consumers.
 
+A scoped invocation cannot omit an unresolved retry following confirmed
+absence. Admission and finalization use the same sequential suffix or parallel
+dependency levels. A new package start alone cannot supersede the absence.
+A later ordinary retryable failure must have a newer numbered attempt in the
+journal and a consistent projection and reconciliation report.
+
+Before starting unfinished work or changing the plan, the owner preserves
+the prior receipt bytes at `receipt.prior.<sha256>.json`. The history path
+must be new. The owner verifies both names before removing the active one.
+Only the active receipt participates in current status. This transition
+requires local hard links. Directory sync remains best effort.
+
+A forced plan change still requires the same registry. After recording the
+admitted plan and before starting workers, both engine entry points align
+the snapshot and any verified reconciliation projection with the current
+plan ID and equivalent index spelling. Attempts remain cumulative. A
+retained package outside the new plan must already be complete. Its
+resume skip records the omission without adding a receipt entry.
+
 ## Event order and wall-clock time
 
 **Append order is authoritative.** Replay reads each JSONL file in line order.
