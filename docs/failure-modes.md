@@ -401,9 +401,12 @@ index before starting pending or retryable work and again after retry backoff.
 If a version appears during backoff, Shipper records the package as published
 without another attempt. If neither source sees the version and one cannot
 confirm absence, Shipper stops. Check registry availability and mirror freshness
-before resuming. The API-only precheck (also used when polling is disabled)
-warns on failure and keeps the existing retry policy for non-ambiguous work.
-A warning never establishes absence.
+before resuming. For the API-only precheck (also used when polling is disabled),
+no HTTP response stops a pending package before its first available upload.
+Restore registry access and inspect the journal before resuming. Unexpected
+HTTP statuses and retained retryable work keep the existing warning policy.
+A warning never establishes absence. With no attempts available, pending
+work can still produce a partial receipt.
 
 Ambiguous and uploaded packages continue through their dedicated reconciliation
 paths. These checks preserve retry ceilings and permanent-error classification.
