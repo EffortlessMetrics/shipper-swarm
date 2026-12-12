@@ -1,11 +1,9 @@
-"""Exercise production release auth evidence and tag-only identity steps offline.
+"""Exercise release approval, authentication and preflight steps offline.
 
-The workflow run block and step environment are consumed directly. Git is real;
-the GitHub API and cargo metadata have bounded fixtures. The cargo shim only
-dispatches the actual release-identity binary or serves fixture metadata, and
-rejects every other command. This cannot publish or dispatch a workflow.
-Metadata includes the approved package set without dependency edges; these cases
-exercise authentication/source binding, not dependency-graph correctness.
+The cases exercise the actual workflow scripts and xtask validators. Git is
+real. The GitHub API, CLI reports and Cargo metadata have bounded fixtures.
+No command can publish or dispatch a workflow. The metadata includes the
+approved package set without dependency edges. Graph verification is separate.
 """
 
 import argparse
@@ -46,6 +44,9 @@ def gate_step(workflow, consumer):
                 key, value = match.groups()
                 if value == "${{ secrets.GITHUB_TOKEN }}":
                     environment[key] = TOKEN
+                elif key in ("APPROVAL_RECORD_REF", "APPROVAL_RECORD_SHA"):
+                    # run_case sets these to the corresponding simulated gate outputs.
+                    assert value == "${{ needs.release-identity-gate.outputs." + key.lower() + " }}"
                 else:
                     raise AssertionError(f"unrecognized gate environment input: {key}")
     for output in ["approved_sha", "approved_tree", "approved_version", "approval_record_ref", "approval_record_sha", "approved_registry", "approved_auth_posture"]:
@@ -63,7 +64,77 @@ def checked(command, cwd, env):
     return subprocess.check_output(command, cwd=cwd, env=env, text=True, timeout=10).strip()
 
 
-def run_case(workflow, xtask, *, consumer="gate", event="push", response="valid", strip_binding=False):
+def test_protected_handoff(workflow):
+    job = workflow.split("  release-identity-gate:\n", 1)[1].split("\n  build-binaries:", 1)[0]
+    env, steps = job.split("    steps:\n", 1)
+    # The release prefix is present only on the three source variables.
+    fields = dict(APPROVED_SHA="a" * 40, APPROVED_TREE="b" * 40, APPROVED_VERSION="0.5.0",
+                  APPROVAL_RECORD_REF="fixture#477", APPROVAL_RECORD_SHA="record-id",
+                  APPROVED_REGISTRY="crates-io", APPROVED_AUTH_POSTURE="trusted_publishing")
+    source_names = {"APPROVED_SHA": "APPROVED_RELEASE_SHA",
+                    "APPROVED_TREE": "APPROVED_RELEASE_TREE",
+                    "APPROVED_VERSION": "APPROVED_RELEASE_VERSION"}
+    assert "    environment: release\n" in env
+    assert dict(re.findall(r"^      ([A-Z_]+): (.+)$", env, re.M)) == {
+        key: "${{ vars.SHIPPER_" + source_names.get(key, key) + " }}" for key in fields
+    }
+    bind, checkout = steps.split("      - uses: actions/checkout@", 1)
+    assert bind.startswith("      - name: Bind workflow and request to protected approval\n")
+    assert "          ref: ${{ env.APPROVED_SHA }}\n" in checkout.split("\n      - ", 1)[0]
+    assert checkout.split("\n      - ", 3)[1].startswith("&source_python")
+    assert checkout.split("\n      - ", 3)[2].startswith("name: Check source before running the validator")
+    for consumer in ("publish-crates-io", "release-rehearse", "release-resume", "create-release"):
+        block = re.search(r"(?ms)^  " + consumer + r":\n(.*?)(?=^  [\w-]+:|\Z)", workflow)[1]
+        steps = block.split("      - uses: actions/checkout@", 1)[1].split("\n      - ")
+        assert "persist-credentials: false" in steps[0] and steps[1].strip() == "*source_python"
+        if consumer == "publish-crates-io":
+            assert steps[2].startswith("&verify_worker_checkout") and "run: *check_release_source" in steps[2]
+            assert "APPROVED_SHA: ${{ needs.release-identity-gate.outputs.approved_sha }}" in steps[2]
+            assert "APPROVED_TREE: ${{ needs.release-identity-gate.outputs.approved_tree }}" in steps[2]
+        else:
+            assert steps[2].strip() == "*verify_worker_checkout"
+    requested = {"REQUESTED_" + name.removeprefix("APPROVED_").removeprefix("APPROVAL_"): name
+                 for name in fields}
+    requested["REQUESTED_REF"] = "APPROVED_SHA"
+    bindings, script = bind.split("        run: |\n", 1)
+    assert dict(re.findall(r"^          ([A-Z_]+): (.+)$", bindings, re.M)) == {
+        key: "${{ inputs." + ("ref" if key == "REQUESTED_REF" else name.lower()) + " }}"
+        for key, name in requested.items()
+    }
+    assert "${{" not in script
+    protected = dict(fields, GITHUB_SHA=fields["APPROVED_SHA"], GITHUB_WORKFLOW_SHA=fields["APPROVED_SHA"])
+    matches = {key: protected[name] for key, name in requested.items()}
+
+    def check(values, success):
+        result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script],
+                                env=values, text=True, capture_output=True, timeout=5)
+        assert (result.returncode == 0) == success, (values, result)
+        assert "fixture-sensitive" not in result.stdout + result.stderr
+
+    check({**protected, **matches}, True)
+    check({**protected, **dict.fromkeys(requested, "")}, True)
+    for key in fields:
+        check({**protected, **matches, key: ""}, False)
+    for key in requested:
+        check({**protected, **matches, key: "fixture-sensitive"}, False)
+    for key in ["GITHUB_SHA", "GITHUB_WORKFLOW_SHA"]:
+        check({**protected, **matches, key: "c" * 40}, False)
+    for bad in [" \t", "fixture-sensitive\nextra=value", "fixture-sensitive\rline"]:
+        check({**protected, **matches, "REQUESTED_RECORD_REF": bad, "APPROVAL_RECORD_REF": bad}, False)
+
+    # The record reference and ID are opaque data. No later shell may
+    # interpolate them into script source, including on the resume path.
+    for consumer in ("publish-crates-io", "release-rehearse", "release-resume"):
+        block = re.search(r"(?ms)^  " + consumer + r":\n(.*?)(?=^  [\w-]+:|\Z)", workflow)[1]
+        for name in ("approval_record_ref", "approval_record_sha"):
+            expression = "${{ needs.release-identity-gate.outputs." + name + " }}"
+            assert block.count(expression) == 1
+            assert "          " + name.upper() + ": " + expression + "\n" in block
+            assert '--' + name.replace('_', '-') + ' "$' + name.upper() + '"' in block
+    print("Passed protected handoff, conflicting requests, missing values, source drift and record checks.")
+
+
+def run_case(workflow, xtask, *, consumer="gate", event="push", response="valid", strip_binding=False, drift=None, validator_only=False):
     script, step_environment = gate_step(workflow, consumer)
     if strip_binding:
         step_environment.pop("GH_TOKEN", None)
@@ -93,7 +164,11 @@ def run_case(workflow, xtask, *, consumer="gate", event="push", response="valid"
         checked([git, "config", "tag.gpgsign", "false"], root, env)
         (root / "CHANGELOG.md").write_text("## [0.5.0] - 2026-10-28\n", encoding="utf-8")
         (root / "RELEASE_NOTES_v0.5.0.md").write_text("Fixture release notes\n", encoding="utf-8")
-        checked([git, "add", "CHANGELOG.md", "RELEASE_NOTES_v0.5.0.md"], root, env)
+        helper = root / "scripts/release/verify_binary.py"
+        helper.parent.mkdir(parents=True)
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "release/verify_binary.py", helper)
+        (root / "Cargo.lock").write_text("version = 4\n", encoding="utf-8")
+        checked([git, "add", "CHANGELOG.md", "RELEASE_NOTES_v0.5.0.md", "Cargo.lock", "scripts"], root, env)
         checked([git, "commit", "-qm", "fixture source"], root, env)
         checked([git, "tag", "-a", "v0.5.0", "-m", "fixture tag"], root, env)
         sha = checked([git, "rev-parse", "HEAD"], root, env)
@@ -150,6 +225,28 @@ print('{"fixture_plan": true}')
             "APPROVED_REGISTRY": "crates-io", "APPROVED_AUTH_POSTURE": "trusted_publishing",
         })
         env.update(step_environment)
+        if drift in ("APPROVED_SHA", "APPROVED_TREE"):
+            env[drift] = "c" * 40
+        elif drift == "foreign":
+            # Even if all Git queries would report the expected identity,
+            # the release files and Cargo metadata are read from cwd.
+            other = root / "approved"
+            checked([git, "clone", "-q", "--local", str(root), str(other)], root, env)
+            checked([git, "commit", "--allow-empty", "-qm", "different checkout"], root, env)
+            env.update(GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other), GIT_INDEX_FILE=str(other / ".git/index"))
+        elif drift in ("staged", "unstaged", "hidden"):
+            lock = root / "Cargo.lock"
+            if drift == "hidden":
+                checked([git, "update-index", "--skip-worktree", "Cargo.lock"], root, env)
+            lock.write_text("version = 3\n", encoding="utf-8")
+            if drift == "staged":
+                checked([git, "add", "Cargo.lock"], root, env)
+                lock.write_text("version = 4\n", encoding="utf-8")
+        if not validator_only:
+            source = workflow.split("      - name: Check source before running the validator\n", 1)[1]
+            source = source.split("        run: &check_release_source |\n", 1)[1].split("\n      - ", 1)[0]
+            assert "${{" not in source
+            script = "(\n" + source + "\n)\n" + script
         result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script], cwd=root, env=env, text=True, capture_output=True, timeout=10)
         identity_path = root / CONSUMERS[consumer][2]
         identity = json.loads(identity_path.read_text()) if identity_path.exists() else None
@@ -162,6 +259,15 @@ print('{"fixture_plan": true}')
 
 
 def test(workflow, xtask):
+    test_protected_handoff(workflow)
+    for drift in ("foreign", "unstaged", "staged"):
+        result, identity, outputs, calls, _ = run_case(workflow, xtask, drift=drift, validator_only=True)
+        assert result.returncode != 0 and not identity and not outputs and not calls["shipper"]
+        assert calls["cargo"][0][:2] == ["xtask", "release-identity"]
+        assert len(calls["cargo"]) == 1, "the validator must refuse before reading package metadata"
+    for drift in ("APPROVED_SHA", "APPROVED_TREE", "foreign", "staged", "unstaged", "hidden"):
+        result, identity, outputs, calls, _ = run_case(workflow, xtask, drift=drift)
+        assert result.returncode != 0 and not identity and not outputs and not any(calls.values())
     for consumer in CONSUMERS:
         result, identity, outputs, calls, sha = run_case(workflow, xtask, consumer=consumer)
         assert result.returncode == 0, (consumer, result.stderr)
@@ -185,7 +291,7 @@ def test(workflow, xtask):
     result, identity, outputs, calls, _ = run_case(workflow, xtask, event="workflow_dispatch", strip_binding=True)
     assert result.returncode == 0 and identity["tag"] is None, result.stderr
     assert not calls["gh"] and "--main-sha" not in calls["cargo"][0]
-    print("Passed 17 actual-step cases: both authenticated tag reads, twelve failed reads, two removed bindings, non-tag dispatch.")
+    print("Passed 26 checkout, Git context, tag-read and non-tag controls, including standalone validator refusals.")
 
 
 def test_auth_evidence(workflow):
@@ -288,6 +394,156 @@ def test_auth_evidence(workflow):
     print(f"Passed {count} actual auth-emitter cases for checkout attribution, fallback and stale receipts.")
 
 
+def test_release_preflight(workflow, xtask):
+    """Execute both production steps, with an exit-zero reporting CLI and the actual validator."""
+    bash = shutil.which("bash")
+    assert bash
+    count = 0
+    for name in ("publish-crates-io", "release-rehearse"):
+        job = re.search(r"(?ms)^  " + name + r":\n(.*?)(?=^  [\w-]+:|\Z)", workflow)[1]
+
+        def script(title):
+            step = job.split("      - name: " + title + "\n", 1)[1].split("\n      - ", 1)[0]
+            before, body = step.split("        run: |\n", 1)
+            assert "continue-on-error:" not in before and "if:" not in before
+            return "\n".join(line[10:] for line in body.splitlines() if line.startswith("          "))
+
+        auth = "Enforce approved authentication posture"
+        title = "shipper preflight" + (" (dry-run)" if name == "release-rehearse" else "")
+        assert job.index("      - name: " + auth) < job.index("      - name: " + title)
+        if name == "publish-crates-io":
+            assert job.index("      - name: " + title) < job.index("      - name: shipper publish\n")
+        assert "APPROVED_AUTH_POSTURE: ${{ needs.release-identity-gate.outputs.approved_auth_posture }}" in job
+        assert "TOKEN_MINTED: ${{ steps.auth.outputs.token != '' }}" in job
+        assert "FALLBACK_CONFIGURED: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}" in job
+        step = job.split("      - name: " + title + "\n", 1)[1].split("\n      - ", 1)[0]
+        assert "CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}" in step
+
+        # Use only shell builtins plus the exact xtask under test. No real
+        # registry, token, Cargo or publication command can be reached.
+        shims = r'''
+shipper() {
+    [[ "$*" == "preflight --registry crates-io --state-dir .shipper --policy safe --strict-ownership --verify-mode workspace --preflight-only --format json" ]] || exit 81
+    [[ "$CARGO_REGISTRY_TOKEN" == "fixture" ]] || exit 82
+    printf '%s\n' "$REPORT"
+    if [[ -n "$DRY_RUN" ]]; then
+        printf '%s\n' "$DRY_RUN" > .shipper/preflight_workspace_verify.txt
+    fi
+    return "$CLI_EXIT"
+}
+cargo() {
+    [[ "$*" == "xtask verify-release-preflight" && -z "${CARGO_REGISTRY_TOKEN+x}" ]] || exit 83
+    "$XTASK" verify-release-preflight
+}
+'''
+        command = shims + script(auth) + "\n" + script(title)
+        cases = [
+            "pass", "fallback", "auth_drift", "missing_token", "blank_token", "nonzero", "malformed",
+            "empty", "trailing", "failed", "not_proven", "status", "schema", "plan_id",
+            "token", "failed_checks", "gaps", "published", "wrong_order", "wrong_version",
+            "same_duplicate", "incomplete", "wrong_registry", "missing_field", "plan_count",
+            "dry_run", "new", "owner", "missing_workspace", "failed_workspace", "stale", "retained",
+        ]
+        for case in cases:
+            with tempfile.TemporaryDirectory(prefix="shipper-preflight-") as temp:
+                state = Path(temp) / ".shipper"
+                state.mkdir()
+                identity = dict(schema_version="shipper.release_identity.v1", approved_version="0.5.0",
+                                approved_sha="a" * 40, approved_tree="b" * 40, registry="crates-io",
+                                auth_posture="trusted_publishing", approval_record_ref="record",
+                                approval_record_sha="ref")
+                packages = [dict(name=p, version="0.5.0") for p in PACKAGES]
+                plan = dict(schema_version="shipper.plan.v1", plan_id="c" * 64, packages=packages,
+                            outcome=dict(status="planned", publication_performed=False),
+                            registry=dict(name="crates-io", api_base="https://crates.io"),
+                            publishable_count=len(packages))
+                checked = [dict(**p, already_published=False, is_new_crate=False, dry_run_passed=True,
+                                ownership_verified=True) for p in packages]
+                report = dict(schema_version="shipper.preflight.v1", plan_id=plan["plan_id"],
+                              finishability="proven", token_detected=True, failed_checks=[], gaps=[],
+                              outcome=dict(status="proven", publication_performed=False), packages=checked)
+                if case in ("failed", "not_proven"):
+                    report["finishability"] = report["outcome"]["status"] = case
+                elif case == "status":
+                    report["outcome"]["status"] = "failed"
+                elif case == "schema":
+                    report["schema_version"] = "unknown"
+                elif case == "plan_id":
+                    report["plan_id"] = "1" * 64
+                elif case == "token":
+                    report["token_detected"] = False
+                elif case in ("failed_checks", "gaps"):
+                    report[case] = [{}]
+                elif case == "wrong_order":
+                    checked.reverse()
+                elif case == "wrong_version":
+                    checked[0]["version"] = packages[0]["version"] = "0.4.0"
+                elif case == "same_duplicate":
+                    checked[0] = checked[1]
+                    packages[0] = packages[1]
+                elif case == "incomplete":
+                    checked.pop()
+                elif case == "wrong_registry":
+                    plan["registry"]["name"] = "other"
+                elif case == "missing_field":
+                    del checked[0]["dry_run_passed"]
+                elif case == "plan_count":
+                    plan["publishable_count"] = 0
+                elif case in ("dry_run", "new", "owner", "published"):
+                    key = dict(dry_run="dry_run_passed", new="is_new_crate",
+                               owner="ownership_verified", published="already_published")[case]
+                    checked[-1][key] = not checked[-1][key]
+                elif case in ("stale", "retained"):
+                    path = "preflight_workspace_verify.txt" if case == "stale" else "state.json"
+                    (state / path).write_text("old")
+                if case == "fallback":
+                    identity["auth_posture"] = "fallback_secret"
+                (state / "release-identity.json").write_text(json.dumps(identity))
+                (state / "plan.txt").write_text(json.dumps(plan))
+                output = json.dumps(report)
+                dry = "workspace dry-run: exit_code="
+                selected = "  \t" if case == "blank_token" else "fixture"
+                env = dict(PATH=str(state), XTASK=str(xtask), CARGO_REGISTRY_TOKEN=selected,
+                           APPROVED_AUTH_POSTURE=identity["auth_posture"],
+                           TOKEN_MINTED=str(case not in ("auth_drift", "missing_token", "fallback")).lower(),
+                           FALLBACK_CONFIGURED=str(case != "missing_token").lower(),
+                           REPORT={"malformed": "{", "empty": "", "trailing": output + output}.get(case, output),
+                           DRY_RUN="" if case == "missing_workspace" else dry + ("1" if case == "failed_workspace" else "0"),
+                           CLI_EXIT="1" if case == "nonzero" else "0")
+                result = subprocess.run([bash, "--noprofile", "--norc", "-c", command], cwd=temp,
+                                        env=env, text=True, capture_output=True, timeout=10)
+                assert (result.returncode == 0) == (case in ("pass", "fallback")), (name, case, result)
+                assert result.returncode not in (81, 82, 83), (name, case, result)
+                if case in ("auth_drift", "missing_token", "blank_token", "stale", "retained"):
+                    assert not (state / "preflight.json").exists()
+                if case in ("stale", "retained"):
+                    assert (state / path).read_text() == "old"
+                count += 1
+    print(f"Passed {count} actual-step preflight and authentication checks.")
+
+
+def test_installed_facade(workflow):
+    for job_name in ("publish-crates-io", "release-rehearse", "release-resume"):
+        job = re.search(r"(?ms)^  " + job_name + r":\n(.*?)(?=^  [\w-]+:|\Z)", workflow)[1]
+        step = job.split("      - name: Verify installed shipper\n", 1)[1].split("\n      - ", 1)[0]
+        assert "APPROVED_VERSION: ${{ needs.release-identity-gate.outputs.approved_version }}" in step
+        script = "\n".join(line[10:] for line in step.split("        run: |\n", 1)[1].splitlines()
+                           if line.startswith("          "))
+        with tempfile.TemporaryDirectory(prefix="shipper-facade-") as temp:
+            root = Path(temp)
+            path = root / "shipper-install/bin"
+            path.mkdir(parents=True)
+            for version, exit_code, wrong_path in [("0.5.0", 0, False), ("0.4.0", 0, False),
+                                                   ("0.5.0", 1, False), ("0.5.0", 0, True)]:
+                binary = root / "shipper" if wrong_path else path / "shipper"
+                write_executable(binary, f'#!/bin/sh\n[ "$*" = "--version" ] || exit 2\necho shipper {version}\nexit {exit_code}\n')
+                env = dict(RUNNER_TEMP=temp, PATH=str(binary.parent), APPROVED_VERSION="0.5.0")
+                result = subprocess.run([shutil.which("bash"), "-c", script], cwd=root, env=env,
+                                        text=True, capture_output=True, timeout=5)
+                assert (result.returncode == 0) == (version == "0.5.0" and not exit_code and not wrong_path)
+    print("Passed installed binary selection, approved version and process outcome checks.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -298,6 +554,8 @@ def main():
     workflow = args.workflow.read_text(encoding="utf-8")
     test_auth_evidence(workflow)
     if args.xtask is not None:
+        test_installed_facade(workflow)
+        test_release_preflight(workflow, args.xtask.resolve(strict=True))
         test(workflow, args.xtask.resolve(strict=True))
 
 

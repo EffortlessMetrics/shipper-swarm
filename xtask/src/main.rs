@@ -89,6 +89,10 @@ enum Command {
     #[command(name = "release-identity")]
     ReleaseIdentity(Box<release_identity::ReleaseIdentityArgs>),
 
+    /// Require a proven preflight for the approved, unpublished release train.
+    #[command(name = "verify-release-preflight")]
+    VerifyReleasePreflight,
+
     /// Validate Clippy lint policy: MSRV alignment + workspace.lints coverage.
     #[command(name = "check-lint-policy")]
     CheckLintPolicy,
@@ -274,6 +278,9 @@ fn main() -> Result<()> {
         Command::CheckNetworkPolicy(args) => workflow_checks::check_network_policy(args.mode)?,
         Command::PolicyReport => policy_report::policy_report()?,
         Command::ReleaseIdentity(args) => release_identity::validate(*args)?,
+        Command::VerifyReleasePreflight => {
+            release_identity::preflight::verify(std::path::Path::new(".shipper"))?
+        }
         Command::CheckLintPolicy => clippy_checks::check_lint_policy()?,
         Command::CheckClippyExceptions => clippy_checks::check_clippy_exceptions()?,
         Command::CheckDocContracts(args) => doc_contracts::check(args.mode)?,

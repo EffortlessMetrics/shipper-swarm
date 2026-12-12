@@ -58,7 +58,7 @@ jobs:
       - name: Install Shipper
         env:
           SHIPPER_VERSION: ${{ inputs.shipper_version }}
-        run: cargo install shipper --version "$SHIPPER_VERSION" --locked
+        run: cargo install shipper --version "=$SHIPPER_VERSION" --registry crates-io --locked
 
       - name: Diagnose release prerequisites
         run: shipper doctor
@@ -80,7 +80,22 @@ jobs:
       - name: Preflight
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: shipper preflight --policy safe --preflight-only --state-dir "$SHIPPER_STATE_DIR"
+        shell: bash
+        run: |
+          set -euo pipefail
+          shipper preflight --policy safe --strict-ownership --verify-mode workspace \
+            --preflight-only --state-dir "$SHIPPER_STATE_DIR" --format json \
+            > "$SHIPPER_STATE_DIR/preflight.json"
+          jq -e -s --slurpfile plan "$SHIPPER_STATE_DIR/plan.txt" '
+            length == 1 and ($plan | length == 1) and
+            (.[0] | .schema_version == "shipper.preflight.v1" and
+             .plan_id == $plan[0].plan_id and .finishability == "proven" and
+             .outcome.status == "proven" and .outcome.publication_performed == false and
+             .failed_checks == [] and .gaps == [] and .token_detected == true and
+             (.packages | length > 0) and
+             ([.packages[] | [.name, .version]] == [$plan[0].packages[] | [.name, .version]]) and
+             all(.packages[]; .dry_run_passed == true and .ownership_verified == true))
+          ' "$SHIPPER_STATE_DIR/preflight.json" >/dev/null
 
       - name: Upload preflight artifact
         if: always()
@@ -124,6 +139,13 @@ jobs:
 `.shipper/` is a hidden directory. Without this flag, the artifact upload silently skips it. This bit us in rc.1 (issue #89).
 
 ### Upload state at every stage
+
+This example assumes existing crates and uses Bash and `jq` on the Ubuntu runner. A zero preflight exit can accompany a
+`failed` or `not_proven` report. Require the structured verdict before allowing
+publication. The release workflow for Shipper also checks its approved package
+set and the fresh workspace dry-run transcript with
+`cargo xtask verify-release-preflight`. Successful ownership reads alone cannot
+establish permission to publish.
 
 Upload the selected state directory after plan, after preflight, and after
 publish or failure. `if: always()` retains available evidence after a command

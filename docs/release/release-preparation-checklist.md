@@ -302,16 +302,25 @@ RELEASE_TREE=$(git rev-parse origin/main^{tree})
 Record an immutable release-workflow ref and its definition SHA in the release
 record. If the GitHub CLI accepts the approved commit as a workflow ref, use
 `RELEASE_SHA`; otherwise use a protected release-preparation tag and record its
-definition SHA before dispatching.
+definition SHA before dispatching. In both cases the workflow definition,
+event commit and approved source must resolve to the same commit. A protected
+preparation tag must point at that commit.
 
 The protected `release` environment in `EffortlessMetrics/shipper` must carry
 the approved identity handoff as `SHIPPER_APPROVED_RELEASE_VERSION`,
 `SHIPPER_APPROVED_RELEASE_SHA`, `SHIPPER_APPROVED_RELEASE_TREE`,
 `SHIPPER_APPROVAL_RECORD_REF`, `SHIPPER_APPROVAL_RECORD_SHA`,
 `SHIPPER_APPROVED_REGISTRY`, and `SHIPPER_APPROVED_AUTH_POSTURE`. These are
-release metadata, not credentials. The workflow identity gate rejects missing
-values and validates tag, version, source SHA, source tree, current main,
-13-package graph, changelog date, and reviewed release notes.
+release metadata. Each must be a single nonblank line. Manual inputs can only
+confirm those values. They cannot supply a missing approval or redirect the
+checkout. The gate checks the definition and event before checkout, verifies
+the checked-out SHA and tree, then compares the tracked files and lockfile
+with the approved Git objects before running Cargo. The identity validator
+ignores inherited Git directory and index settings. It checks the version,
+13-package graph and reviewed release notes. Tag runs also check the tag,
+its actual date, the changelog date and current main. The publication,
+rehearsal, resume and GitHub Release jobs independently recheck their own
+checkout before using it.
 
 Accept the identity-gate result only when the workflow definition and `xtask`
 validator came from the recorded immutable `WORKFLOW_REF`/`WORKFLOW_SHA` pair;
@@ -342,6 +351,7 @@ esac
 WORKFLOW_REF=<recorded-immutable-release-workflow-ref>
 WORKFLOW_SHA=<recorded-release-workflow-definition-sha>
 test "$(git rev-parse "$WORKFLOW_REF^{commit}")" = "$WORKFLOW_SHA"
+test "$WORKFLOW_SHA" = "$RELEASE_SHA"
 
 gh workflow run release.yml \
   --repo EffortlessMetrics/shipper \
@@ -372,7 +382,9 @@ gh workflow run release.yml \
 
 - [ ] The identity gate passes on the exact approved source and retains its sanitized record.
 - [ ] The reversible release proof gate passes on the same source SHA/tree.
-- [ ] Rehearsal passes on `RELEASE_SHA` and its artifacts are retained.
+- [ ] Rehearsal passes on `RELEASE_SHA` using the approved authentication posture. Retain the plan, `preflight.json` and `preflight_workspace_verify.txt`.
+- [ ] `cargo xtask verify-release-preflight` confirms a proven result for all 13 existing crates at the approved version in plan order, with successful ownership reads and a fresh workspace dry run. A completed CLI report alone is insufficient. Check trusted-publisher registration separately for each crate.
+- [ ] For a version already visible on the registry, inspect retained state and follow approved recovery. Do not start another fresh train.
 - [ ] Four-target binary matrix passes on `RELEASE_SHA` using matching operating-system runners.
 - [ ] Binary builds use `--locked` and the approved tracked source and `Cargo.lock` remain unchanged.
 - [ ] Every actual archive is extracted and its executable passes exact-version, primary-help, and offline tiny-workspace plan checks on its matching native host.
