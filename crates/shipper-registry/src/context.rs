@@ -210,19 +210,24 @@ impl RegistryClient {
 
     /// Check if a crate version is visible via the sparse index.
     ///
-    /// Returns true for a matching record and false for HTTP 404 or a valid
-    /// index lacking the version. Transport, cache and parsing failures are
-    /// unknown observations and return an error, never evidence of absence.
+    /// Returns true for a matching crate and version, and false for HTTP 404
+    /// or a valid index for that crate lacking the version. Unreadable data
+    /// and mismatched crate names cannot establish absence.
     pub fn check_index_visibility(&self, crate_name: &str, version: &str) -> Result<bool> {
         // Calculate the index path for the crate using the 2+2+N scheme
         let index_path = self.calculate_index_path(crate_name);
 
         // Fetch the index file content
         match self.fetch_index_file(&index_path, true)? {
-            IndexFile::Fresh(content) => self.parse_version_from_index(&content, version),
+            IndexFile::Fresh(content) => {
+                self.parse_version_from_index(&content, crate_name, version)
+            }
             IndexFile::Absent => Ok(false),
             IndexFile::Cached(content) => {
-                if matches!(self.parse_version_from_index(&content, version), Ok(true)) {
+                if matches!(
+                    self.parse_version_from_index(&content, crate_name, version),
+                    Ok(true)
+                ) {
                     return Ok(true);
                 }
                 // Cache bytes and validators are stored independently. A 304
@@ -230,7 +235,9 @@ impl RegistryClient {
                 // cache write. Obtain a fresh observation before claiming
                 // absence; no second conditional response is accepted.
                 match self.fetch_index_file(&index_path, false)? {
-                    IndexFile::Fresh(content) => self.parse_version_from_index(&content, version),
+                    IndexFile::Fresh(content) => {
+                        self.parse_version_from_index(&content, crate_name, version)
+                    }
                     IndexFile::Absent => Ok(false),
                     IndexFile::Cached(_) => {
                         bail!("unconditional index request returned cached data")
@@ -310,8 +317,15 @@ impl RegistryClient {
     }
 
     /// Parse the index content (line-delimited JSON) and check if the version exists.
-    fn parse_version_from_index(&self, content: &str, version: &str) -> Result<bool> {
-        shipper_sparse_index::observe_version(content, version).map_err(Into::into)
+    fn parse_version_from_index(
+        &self,
+        content: &str,
+        crate_name: &str,
+        version: &str,
+    ) -> Result<bool> {
+        shipper_sparse_index::observe_crate_version(content, crate_name, version).context(
+            "expected sparse-index records for the requested crate with valid Cargo versions",
+        )
     }
 
     /// Resolve index visibility for a readiness poll, honoring
@@ -336,7 +350,7 @@ impl RegistryClient {
                     e
                 )
             })?;
-            self.parse_version_from_index(&content, version)
+            self.parse_version_from_index(&content, crate_name, version)
         } else {
             self.check_index_visibility(crate_name, version)
         }
@@ -943,9 +957,9 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
 
-        let index_content = "{\"vers\":\"1.0.0\"}\n{\"vers\":\"1.0.1\"}\n{\"vers\":\"2.0.0\"}\n";
+        let index_content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n{\"name\":\"demo\",\"vers\":\"1.0.1\"}\n{\"name\":\"demo\",\"vers\":\"2.0.0\"}\n";
 
-        let found = cli.parse_version_from_index(index_content, "1.0.1");
+        let found = cli.parse_version_from_index(index_content, "demo", "1.0.1");
         assert!(found.is_ok());
         assert!(found.unwrap());
     }
@@ -959,9 +973,10 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
 
-        let index_content = "{\"vers\":\"1.0.0\"}\n{\"vers\":\"1.0.1\"}\n";
+        let index_content =
+            "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n{\"name\":\"demo\",\"vers\":\"1.0.1\"}\n";
 
-        let found = cli.parse_version_from_index(index_content, "2.0.0");
+        let found = cli.parse_version_from_index(index_content, "demo", "2.0.0");
         assert!(found.is_ok());
         assert!(!found.unwrap());
     }
@@ -977,13 +992,14 @@ mod tests {
 
         let invalid_json = "not valid json";
 
-        let found = cli.parse_version_from_index(invalid_json, "1.0.0");
+        let found = cli.parse_version_from_index(invalid_json, "demo", "1.0.0");
         assert!(found.is_err());
     }
 
     #[test]
     fn check_index_visibility_returns_true_for_existing_version() {
-        let index_content = "{\"vers\":\"1.0.0\"}\n{\"vers\":\"1.0.1\"}\n";
+        let index_content =
+            "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n{\"name\":\"demo\",\"vers\":\"1.0.1\"}\n";
 
         let (api_base, handle) = with_server(move |req| {
             assert_eq!(req.url(), "/de/mo/demo");
@@ -1004,7 +1020,7 @@ mod tests {
 
     #[test]
     fn check_index_visibility_returns_false_for_missing_version() {
-        let index_content = "{\"vers\":\"1.0.0\"}\n";
+        let index_content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
         let (api_base, handle) = with_server(move |req| {
             assert_eq!(req.url(), "/de/mo/demo");
@@ -1070,7 +1086,7 @@ mod tests {
 
     #[test]
     fn is_version_visible_with_backoff_uses_index_method() {
-        let index_content = "{\"vers\":\"1.0.0\"}\n";
+        let index_content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
         let (api_base, handle) = with_server(move |req| {
             assert_eq!(req.url(), "/de/mo/demo");
@@ -1106,7 +1122,7 @@ mod tests {
 
     #[test]
     fn is_version_visible_with_backoff_uses_both_method_prefer_index() {
-        let index_content = "{\"vers\":\"1.0.0\"}\n";
+        let index_content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
         let (api_base, handle) = with_server(move |req| {
             assert_eq!(req.url(), "/de/mo/demo");
@@ -1196,7 +1212,7 @@ mod tests {
 
     #[test]
     fn check_index_visibility_with_multiple_versions_finds_correct() {
-        let index_content = "{\"vers\":\"0.1.0\"}\n{\"vers\":\"0.2.0\"}\n{\"vers\":\"1.0.0\"}\n{\"vers\":\"1.1.0\"}\n";
+        let index_content = "{\"name\":\"demo\",\"vers\":\"0.1.0\"}\n{\"name\":\"demo\",\"vers\":\"0.2.0\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n{\"name\":\"demo\",\"vers\":\"1.1.0\"}\n";
 
         let (api_base, handle) = with_multi_server(
             move |req| {
@@ -1228,7 +1244,7 @@ mod tests {
     #[test]
     fn check_index_visibility_handles_malformed_json_gracefully() {
         // JSONL with one valid line and one invalid line; valid line should still be found
-        let malformed_json = "{\"vers\":\"1.0.0\"}\n{\"invalid\":\"entry\"}\n";
+        let malformed_json = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n{\"invalid\":\"entry\"}\n";
 
         let (api_base, handle) = with_server(move |req| {
             let resp = Response::from_string(malformed_json)
@@ -1612,7 +1628,8 @@ mod tests {
 
     #[test]
     fn index_mode_sparse_index_shows_version() {
-        let index_content = "{\"vers\":\"0.9.0\"}\n{\"vers\":\"1.0.0\"}\n";
+        let index_content =
+            "{\"name\":\"demo\",\"vers\":\"0.9.0\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
         let (api_base, handle) = with_server(move |req| {
             assert_eq!(req.url(), "/de/mo/demo");
@@ -1762,7 +1779,7 @@ mod tests {
 
     #[test]
     fn both_mode_index_succeeds_api_fails() {
-        let index_content = "{\"vers\":\"1.0.0\"}\n";
+        let index_content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
         // Both mode with prefer_index=false: API is checked first (fails), then index (succeeds)
         let (api_base, handle) = with_multi_server(
@@ -2164,15 +2181,24 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
 
-        let content = "{\"vers\":\"1.0.0\"}\n{\"vers\":\"1.0.10\"}\n{\"vers\":\"1.0.0-beta.1\"}\n";
+        let content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n{\"name\":\"demo\",\"vers\":\"1.0.10\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0-beta.1\"}\n";
 
         // Exact match
-        assert!(cli.parse_version_from_index(content, "1.0.0").unwrap());
-        assert!(cli.parse_version_from_index(content, "1.0.10").unwrap());
+        assert!(
+            cli.parse_version_from_index(content, "demo", "1.0.0")
+                .unwrap()
+        );
+        assert!(
+            cli.parse_version_from_index(content, "demo", "1.0.10")
+                .unwrap()
+        );
 
         // Must not match prefix: "1.0.0" should not match "1.0.0-beta.1"
         // and "1.0.1" should not match "1.0.10"
-        assert!(!cli.parse_version_from_index(content, "1.0.1").unwrap());
+        assert!(
+            !cli.parse_version_from_index(content, "demo", "1.0.1")
+                .unwrap()
+        );
     }
 
     #[test]
@@ -2184,22 +2210,28 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
 
-        let content = "{\"vers\":\"1.0.0-alpha.1\"}\n{\"vers\":\"1.0.0-beta.2\"}\n{\"vers\":\"1.0.0-rc.1\"}\n{\"vers\":\"1.0.0\"}\n";
+        let content = "{\"name\":\"demo\",\"vers\":\"1.0.0-alpha.1\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0-beta.2\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0-rc.1\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
         assert!(
-            cli.parse_version_from_index(content, "1.0.0-alpha.1")
+            cli.parse_version_from_index(content, "demo", "1.0.0-alpha.1")
                 .unwrap()
         );
         assert!(
-            cli.parse_version_from_index(content, "1.0.0-beta.2")
+            cli.parse_version_from_index(content, "demo", "1.0.0-beta.2")
                 .unwrap()
         );
-        assert!(cli.parse_version_from_index(content, "1.0.0-rc.1").unwrap());
-        assert!(cli.parse_version_from_index(content, "1.0.0").unwrap());
+        assert!(
+            cli.parse_version_from_index(content, "demo", "1.0.0-rc.1")
+                .unwrap()
+        );
+        assert!(
+            cli.parse_version_from_index(content, "demo", "1.0.0")
+                .unwrap()
+        );
 
         // Non-existent pre-release
         assert!(
-            !cli.parse_version_from_index(content, "1.0.0-alpha.2")
+            !cli.parse_version_from_index(content, "demo", "1.0.0-alpha.2")
                 .unwrap()
         );
     }
@@ -2213,8 +2245,11 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
 
-        assert!(cli.parse_version_from_index("", "1.0.0").is_err());
-        assert!(cli.parse_version_from_index("\n\n\n", "1.0.0").is_err());
+        assert!(cli.parse_version_from_index("", "demo", "1.0.0").is_err());
+        assert!(
+            cli.parse_version_from_index("\n\n\n", "demo", "1.0.0")
+                .is_err()
+        );
     }
 
     // ── Timeout handling tests ───────────────────────────────────────
@@ -2359,7 +2394,7 @@ mod tests {
 
         let call_order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let call_order_clone = call_order.clone();
-        let index_content = "{\"vers\":\"1.0.0\"}\n";
+        let index_content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
         let (api_base, handle) = with_multi_server(
             move |req| {
@@ -2827,7 +2862,7 @@ mod tests {
     fn check_index_visibility_with_large_index() {
         let mut lines = Vec::new();
         for i in 0..500 {
-            lines.push(format!(r#"{{"vers":"{}.0.0"}}"#, i));
+            lines.push(format!(r#"{{"name":"demo","vers":"{}.0.0"}}"#, i));
         }
         let index_content: String = lines.join("\n") + "\n";
 
@@ -2861,12 +2896,18 @@ mod tests {
 
         let mut lines = Vec::new();
         for i in 0..1000 {
-            lines.push(format!(r#"{{"vers":"0.{}.0"}}"#, i));
+            lines.push(format!(r#"{{"name":"demo","vers":"0.{}.0"}}"#, i));
         }
         let content = lines.join("\n") + "\n";
 
-        assert!(cli.parse_version_from_index(&content, "0.999.0").unwrap());
-        assert!(!cli.parse_version_from_index(&content, "0.1000.0").unwrap());
+        assert!(
+            cli.parse_version_from_index(&content, "demo", "0.999.0")
+                .unwrap()
+        );
+        assert!(
+            !cli.parse_version_from_index(&content, "demo", "0.1000.0")
+                .unwrap()
+        );
     }
 
     // ── Connection refused / reset tests ─────────────────────────────
@@ -2968,7 +3009,8 @@ mod tests {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let cache_path = cache_dir.path().join("de").join("mo").join("demo");
         std::fs::create_dir_all(cache_path.parent().unwrap()).expect("mkdir");
-        std::fs::write(&cache_path, "{\"vers\":\"2.0.0\"}\n").expect("write cache");
+        std::fs::write(&cache_path, "{\"name\":\"demo\",\"vers\":\"2.0.0\"}\n")
+            .expect("write cache");
         std::fs::write(cache_path.with_extension("etag"), "\"current\"").expect("validator");
 
         let (api_base, handle) = with_server(|req| {
@@ -2988,7 +3030,7 @@ mod tests {
     #[test]
     fn index_200_writes_cache_and_etag() {
         let cache_dir = tempfile::tempdir().expect("tempdir");
-        let index_content = "{\"vers\":\"3.0.0\"}\n";
+        let index_content = "{\"name\":\"demo\",\"vers\":\"3.0.0\"}\n";
 
         let (api_base, handle) = with_server(move |req| {
             let resp = Response::from_string(index_content)
@@ -3028,7 +3070,7 @@ mod tests {
         // Pre-populate cache and etag
         let cache_path = cache_dir.path().join("de").join("mo").join("demo");
         std::fs::create_dir_all(cache_path.parent().unwrap()).expect("mkdir");
-        std::fs::write(&cache_path, "{\"vers\":\"1.0.0\"}\n").expect("write");
+        std::fs::write(&cache_path, "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n").expect("write");
         std::fs::write(cache_path.with_extension("etag"), "\"etag-val\"").expect("write etag");
 
         let received_header = Arc::new(Mutex::new(None));
@@ -3294,7 +3336,10 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
         let content = "   \n  \n\t\n";
-        assert!(cli.parse_version_from_index(content, "1.0.0").is_err());
+        assert!(
+            cli.parse_version_from_index(content, "demo", "1.0.0")
+                .is_err()
+        );
     }
 
     #[test]
@@ -3305,11 +3350,20 @@ mod tests {
         });
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
-        let content = "garbage\n{\"vers\":\"1.0.0\"}\n<<invalid>>\n{\"vers\":\"2.0.0\"}\nnull\n";
+        let content = "garbage\n{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n<<invalid>>\n{\"name\":\"demo\",\"vers\":\"2.0.0\"}\nnull\n";
 
-        assert!(cli.parse_version_from_index(content, "1.0.0").unwrap());
-        assert!(cli.parse_version_from_index(content, "2.0.0").unwrap());
-        assert!(cli.parse_version_from_index(content, "3.0.0").is_err());
+        assert!(
+            cli.parse_version_from_index(content, "demo", "1.0.0")
+                .unwrap()
+        );
+        assert!(
+            cli.parse_version_from_index(content, "demo", "2.0.0")
+                .unwrap()
+        );
+        assert!(
+            cli.parse_version_from_index(content, "demo", "3.0.0")
+                .is_err()
+        );
     }
 
     #[test]
@@ -3321,8 +3375,11 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
         // A JSON array is not valid JSONL format for sparse index
-        let content = r#"[{"vers":"1.0.0"},{"vers":"2.0.0"}]"#;
-        assert!(cli.parse_version_from_index(content, "1.0.0").is_err());
+        let content = r#"[{"name":"demo","vers":"1.0.0"},{"name":"demo","vers":"2.0.0"}]"#;
+        assert!(
+            cli.parse_version_from_index(content, "demo", "1.0.0")
+                .is_err()
+        );
     }
 
     #[test]
@@ -3335,7 +3392,10 @@ mod tests {
         let cli = test_registry_client(test_registry(api_base)).expect("client");
         let content = r#"{"name":"demo","vers":"1.0.0","cksum":"abc123","deps":[],"features":{},"yanked":false}"#;
         // Even with extra fields, version should still be found
-        assert!(cli.parse_version_from_index(content, "1.0.0").unwrap());
+        assert!(
+            cli.parse_version_from_index(content, "demo", "1.0.0")
+                .unwrap()
+        );
     }
 
     // ── Backoff edge-case tests ──────────────────────────────────────
@@ -3526,7 +3586,7 @@ mod tests {
                 let n = counter_clone.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     // First request: return index without the target version
-                    let resp = Response::from_string("{\"vers\":\"0.9.0\"}\n")
+                    let resp = Response::from_string("{\"name\":\"demo\",\"vers\":\"0.9.0\"}\n")
                         .with_status_code(StatusCode(200))
                         .with_header(
                             tiny_http::Header::from_bytes("ETag", "\"v1\"").expect("header"),
@@ -3535,7 +3595,7 @@ mod tests {
                 } else {
                     // Subsequent requests: return updated content with target version
                     let resp =
-                        Response::from_string("{\"vers\":\"0.9.0\"}\n{\"vers\":\"1.0.0\"}\n")
+                        Response::from_string("{\"name\":\"demo\",\"vers\":\"0.9.0\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n")
                             .with_status_code(StatusCode(200))
                             .with_header(
                                 tiny_http::Header::from_bytes("ETag", "\"v2\"").expect("header"),
@@ -3844,21 +3904,23 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
 
-        let content =
-            "{\"vers\":\"1.0.0+build.1\"}\n{\"vers\":\"1.0.0+build.2\"}\n{\"vers\":\"1.0.0\"}\n";
+        let content = "{\"name\":\"demo\",\"vers\":\"1.0.0+build.1\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0+build.2\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
         assert!(
-            cli.parse_version_from_index(content, "1.0.0+build.1")
+            cli.parse_version_from_index(content, "demo", "1.0.0+build.1")
                 .unwrap()
         );
         assert!(
-            cli.parse_version_from_index(content, "1.0.0+build.2")
+            cli.parse_version_from_index(content, "demo", "1.0.0+build.2")
                 .unwrap()
         );
-        assert!(cli.parse_version_from_index(content, "1.0.0").unwrap());
+        assert!(
+            cli.parse_version_from_index(content, "demo", "1.0.0")
+                .unwrap()
+        );
         // Build metadata is exact match
         assert!(
-            !cli.parse_version_from_index(content, "1.0.0+build.3")
+            !cli.parse_version_from_index(content, "demo", "1.0.0+build.3")
                 .unwrap()
         );
     }
@@ -3872,9 +3934,12 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
 
-        let content = "{\"vers\":\"1.0.0\"}\n";
+        let content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
         // "v1.0.0" should NOT match "1.0.0" — exact string match
-        assert!(!cli.parse_version_from_index(content, "v1.0.0").unwrap());
+        assert!(
+            !cli.parse_version_from_index(content, "demo", "v1.0.0")
+                .unwrap()
+        );
     }
 
     #[test]
@@ -3886,11 +3951,16 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
 
-        let content =
-            "{\"vers\":\"1.0.0\",\"yanked\":true}\n{\"vers\":\"2.0.0\",\"yanked\":false}\n";
+        let content = "{\"name\":\"demo\",\"vers\":\"1.0.0\",\"yanked\":true}\n{\"name\":\"demo\",\"vers\":\"2.0.0\",\"yanked\":false}\n";
         // Both yanked and unyanked versions should be found
-        assert!(cli.parse_version_from_index(content, "1.0.0").unwrap());
-        assert!(cli.parse_version_from_index(content, "2.0.0").unwrap());
+        assert!(
+            cli.parse_version_from_index(content, "demo", "1.0.0")
+                .unwrap()
+        );
+        assert!(
+            cli.parse_version_from_index(content, "demo", "2.0.0")
+                .unwrap()
+        );
     }
 
     #[test]
@@ -3902,13 +3972,13 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
 
-        let content = "{\"vers\":\"1.0.0-alpha.1.beta.2.rc.3\"}\n";
+        let content = "{\"name\":\"demo\",\"vers\":\"1.0.0-alpha.1.beta.2.rc.3\"}\n";
         assert!(
-            cli.parse_version_from_index(content, "1.0.0-alpha.1.beta.2.rc.3")
+            cli.parse_version_from_index(content, "demo", "1.0.0-alpha.1.beta.2.rc.3")
                 .unwrap()
         );
         assert!(
-            !cli.parse_version_from_index(content, "1.0.0-alpha.1.beta.2.rc.4")
+            !cli.parse_version_from_index(content, "demo", "1.0.0-alpha.1.beta.2.rc.4")
                 .unwrap()
         );
     }
@@ -3922,9 +3992,15 @@ mod tests {
 
         let cli = test_registry_client(test_registry(api_base)).expect("client");
 
-        let content = "{\"vers\":null}\n{\"vers\":\"1.0.0\"}\n";
-        assert!(cli.parse_version_from_index(content, "1.0.0").unwrap());
-        assert!(cli.parse_version_from_index(content, "null").is_err());
+        let content = "{\"name\":\"demo\",\"vers\":null}\n{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
+        assert!(
+            cli.parse_version_from_index(content, "demo", "1.0.0")
+                .unwrap()
+        );
+        assert!(
+            cli.parse_version_from_index(content, "demo", "null")
+                .is_err()
+        );
     }
 
     #[test]
@@ -3937,9 +4013,15 @@ mod tests {
         let cli = test_registry_client(test_registry(api_base)).expect("client");
 
         // vers as a number instead of string; should not match "100"
-        let content = "{\"vers\":100}\n{\"vers\":\"2.0.0\"}\n";
-        assert!(cli.parse_version_from_index(content, "2.0.0").unwrap());
-        assert!(cli.parse_version_from_index(content, "100").is_err());
+        let content = "{\"name\":\"demo\",\"vers\":100}\n{\"name\":\"demo\",\"vers\":\"2.0.0\"}\n";
+        assert!(
+            cli.parse_version_from_index(content, "demo", "2.0.0")
+                .unwrap()
+        );
+        assert!(
+            cli.parse_version_from_index(content, "demo", "100")
+                .is_err()
+        );
     }
 
     // ── Owner verification edge cases ────────────────────────────────
@@ -4042,7 +4124,7 @@ mod tests {
     #[test]
     fn index_200_without_etag_header_still_caches_content() {
         let cache_dir = tempfile::tempdir().expect("tempdir");
-        let index_content = "{\"vers\":\"1.0.0\"}\n";
+        let index_content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
         let (api_base, handle) = with_server(move |req| {
             // 200 OK but no ETag header
@@ -4082,7 +4164,7 @@ mod tests {
                 let n = counter_clone.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     // First request: return full content with ETag
-                    let resp = Response::from_string("{\"vers\":\"1.0.0\"}\n")
+                    let resp = Response::from_string("{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n")
                         .with_status_code(StatusCode(200))
                         .with_header(
                             tiny_http::Header::from_bytes("ETag", "\"first\"").expect("header"),
@@ -4742,8 +4824,7 @@ mod tests {
 
     #[test]
     fn check_index_visibility_finds_prerelease_version() {
-        let index_content =
-            "{\"vers\":\"0.1.0-alpha.1\"}\n{\"vers\":\"0.1.0-beta.1\"}\n{\"vers\":\"0.1.0\"}\n";
+        let index_content = "{\"name\":\"demo\",\"vers\":\"0.1.0-alpha.1\"}\n{\"name\":\"demo\",\"vers\":\"0.1.0-beta.1\"}\n{\"name\":\"demo\",\"vers\":\"0.1.0\"}\n";
 
         let (api_base, handle) = with_server(move |req| {
             let resp = Response::from_string(index_content)
@@ -5145,7 +5226,7 @@ mod tests {
                     saw_inm_clone.store(true, Ordering::SeqCst);
                 }
                 // Always 200 with body and NO ETag header.
-                let resp = Response::from_string("{\"vers\":\"1.0.0\"}\n")
+                let resp = Response::from_string("{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n")
                     .with_status_code(StatusCode(200));
                 req.respond(resp).expect("respond");
             },
@@ -5251,7 +5332,7 @@ mod tests {
 
         let urls = Arc::new(Mutex::new(Vec::<String>::new()));
         let urls_clone = urls.clone();
-        let index_content = "{\"vers\":\"1.0.0\"}\n";
+        let index_content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
         let (api_base, handle) = with_multi_server(
             move |req| {
@@ -5333,7 +5414,7 @@ mod tests {
                 let n = counter_clone.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     // First request: full content WITHOUT the target version.
-                    let resp = Response::from_string("{\"vers\":\"0.5.0\"}\n")
+                    let resp = Response::from_string("{\"name\":\"demo\",\"vers\":\"0.5.0\"}\n")
                         .with_status_code(StatusCode(200))
                         .with_header(
                             tiny_http::Header::from_bytes("ETag", "\"v1\"").expect("header"),
@@ -5342,7 +5423,7 @@ mod tests {
                 } else {
                     // Subsequent requests: include the target version.
                     let resp =
-                        Response::from_string("{\"vers\":\"0.5.0\"}\n{\"vers\":\"1.0.0\"}\n")
+                        Response::from_string("{\"name\":\"demo\",\"vers\":\"0.5.0\"}\n{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n")
                             .with_status_code(StatusCode(200))
                             .with_header(
                                 tiny_http::Header::from_bytes("ETag", "\"v2\"").expect("header"),
@@ -5392,8 +5473,8 @@ mod tests {
         std::fs::create_dir_all(cache_dir.path().join("de").join("mo")).expect("mkdir");
 
         let (api_base, handle) = with_server(|req| {
-            let resp =
-                Response::from_string("{\"vers\":\"1.0.0\"}\n").with_status_code(StatusCode(200));
+            let resp = Response::from_string("{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n")
+                .with_status_code(StatusCode(200));
             req.respond(resp).expect("respond");
         });
 
@@ -5473,7 +5554,7 @@ mod tests {
     /// positively confirming publication.
     #[test]
     fn both_mode_prefer_api_with_api_500_uses_index_fallback() {
-        let index_content = "{\"vers\":\"1.0.0\"}\n";
+        let index_content = "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n";
 
         let (api_base, handle) = with_multi_server(
             move |req| {
@@ -5982,7 +6063,7 @@ mod tests {
             for statuses in [[500, 404], [404, 500], [404, 404], [500, 200]] {
                 let responses = statuses
                     .into_iter()
-                    .map(|status| (status, r#"{"vers":"1.0.0"}"#.into()))
+                    .map(|status| (status, r#"{"name":"demo","vers":"1.0.0"}"#.into()))
                     .collect();
                 let server = spawn_counting_registry(responses);
                 let cli = counting_client(&server);
@@ -6073,10 +6154,10 @@ mod tests {
     #[test]
     fn unknown_observation_invalid_semver_is_not_absence_over_http_or_local_index() {
         for content in [
-            r#"{"vers":""}"#,
-            r#"{"vers":"not-a-version"}"#,
-            "{\"vers\":\"0.9.0\"}\n{\"vers\":\"not-a-version\"}",
-            "{\"vers\":\"not-a-version\"}\n{\"vers\":\"0.9.0\"}",
+            r#"{"name":"demo","vers":""}"#,
+            r#"{"name":"demo","vers":"not-a-version"}"#,
+            "{\"name\":\"demo\",\"vers\":\"0.9.0\"}\n{\"name\":\"demo\",\"vers\":\"not-a-version\"}",
+            "{\"name\":\"demo\",\"vers\":\"not-a-version\"}\n{\"name\":\"demo\",\"vers\":\"0.9.0\"}",
         ] {
             for local in [false, true] {
                 let td = tempfile::tempdir().expect("local index");
@@ -6111,13 +6192,70 @@ mod tests {
     }
 
     #[test]
+    fn local_index_for_one_crate_cannot_prove_a_workspace_peers_status() {
+        let td = tempfile::tempdir().expect("mirror");
+        let server = spawn_counting_registry(vec![]);
+        let cli = counting_client(&server);
+        let mut cfg = readiness_config(ReadinessMethod::Index);
+        cfg.max_total_wait = Duration::ZERO;
+        cfg.index_path = Some(write_sparse_index(td.path(), &["1.0.0"]));
+        let (visible, _) = cli
+            .is_version_visible_with_backoff("demo", "1.0.0", &cfg)
+            .expect("intended crate");
+        assert!(visible);
+        for version in ["1.0.0", "2.0.0"] {
+            let error = cli
+                .is_version_visible_with_backoff("peer", version, &cfg)
+                .expect_err("a different crate proves neither presence nor absence")
+                .downcast::<ReadinessObservationError>()
+                .expect("typed error");
+            assert!(error.evidence().is_empty());
+        }
+        assert_eq!(server.request_count(), 0);
+    }
+
+    #[test]
+    fn wrong_crate_in_http_or_cached_index_cannot_authorize_a_skip_or_retry() {
+        for invalid in [
+            r#"["demo","1.0.0"]"#,
+            r#"["demo","0.9.0"]"#,
+            r#"{"name":"peer","vers":"1.0.0"}"#,
+            r#"{"name":"peer","vers":"0.9.0"}"#,
+            r#"{"vers":"1.0.0"}"#,
+        ] {
+            let server = spawn_counting_registry(vec![(200, invalid.into())]);
+            assert!(
+                counting_client(&server)
+                    .check_index_visibility("demo", "1.0.0")
+                    .is_err()
+            );
+            assert_eq!(server.request_count(), 1);
+            let td = tempfile::tempdir().expect("cache");
+            let path = td.path().join("de/mo/demo");
+            std::fs::create_dir_all(path.parent().expect("parent")).unwrap();
+            std::fs::write(&path, invalid).unwrap();
+            std::fs::write(path.with_extension("etag"), "validator").unwrap();
+            let refresh = spawn_counting_registry(vec![
+                (304, String::new()),
+                (200, r#"{"name":"demo","vers":"0.9.0"}"#.into()),
+            ]);
+            let cli = counting_client(&refresh).with_cache_dir(td.path().to_owned());
+            assert!(
+                !cli.check_index_visibility("demo", "1.0.0")
+                    .expect("fresh negative")
+            );
+            assert_eq!(refresh.request_count(), 2);
+        }
+    }
+
+    #[test]
     fn unknown_observation_invalid_semver_after_304_requires_conclusive_refresh() {
         for invalid in ["", "not-a-version"] {
-            let cached = serde_json::json!({ "vers": invalid }).to_string();
+            let cached = serde_json::json!({ "name": "demo", "vers": invalid }).to_string();
             for (fresh, expected) in [
                 (cached.clone(), None),
-                (r#"{"vers":"0.9.0"}"#.into(), Some(false)),
-                (r#"{"vers":"1.0.0"}"#.into(), Some(true)),
+                (r#"{"name":"demo","vers":"0.9.0"}"#.into(), Some(false)),
+                (r#"{"name":"demo","vers":"1.0.0"}"#.into(), Some(true)),
             ] {
                 let td = tempfile::tempdir().expect("cache");
                 let path = td.path().join("de/mo/demo");
@@ -6180,10 +6318,10 @@ mod tests {
     #[test]
     fn unknown_observation_cached_304_requires_validated_readable_records() {
         for (body, validator, known_absent) in [
-            (Some(r#"{"vers":"0.9.0"}"#), true, true),
+            (Some(r#"{"name":"demo","vers":"0.9.0"}"#), true, true),
             (Some("invalid response"), true, false),
             (None, true, false),
-            (Some(r#"{"vers":"0.9.0"}"#), false, false),
+            (Some(r#"{"name":"demo","vers":"0.9.0"}"#), false, false),
         ] {
             let td = tempfile::tempdir().expect("cache");
             let path = td.path().join("de/mo/demo");
@@ -6222,7 +6360,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("cache dir");
         // Simulate independently written cache files: old content with a newer
         // validator. A 304 must not turn those stale bytes into absence proof.
-        std::fs::write(&path, r#"{"vers":"0.9.0"}"#).expect("old cache");
+        std::fs::write(&path, r#"{"name":"demo","vers":"0.9.0"}"#).expect("old cache");
         std::fs::write(path.with_extension("etag"), "\"new-version\"").expect("new validator");
         let (base, worker) = with_multi_server(
             |request| {
@@ -6233,7 +6371,8 @@ mod tests {
                 let response = if conditional {
                     Response::from_string("").with_status_code(StatusCode(304))
                 } else {
-                    Response::from_string(r#"{"vers":"1.0.0"}"#).with_status_code(StatusCode(200))
+                    Response::from_string(r#"{"name":"demo","vers":"1.0.0"}"#)
+                        .with_status_code(StatusCode(200))
                 };
                 request.respond(response).expect("response");
             },
