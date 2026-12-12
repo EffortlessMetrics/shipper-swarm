@@ -428,6 +428,9 @@ These crates receive the most rigorous mutation coverage because they handle rea
 | `shipper-cli` | CLI dispatch, output |
 | `shipper` | Install façade |
 
+<!-- Retain the link from the 0.4.0-rc.1 changelog. -->
+<a name="routing-changes-deferred-to-follow-up-prs"></a>
+
 ## Routing Follow-Ups
 
 The current swarm posture optimizes for a reliable required PR signal first:

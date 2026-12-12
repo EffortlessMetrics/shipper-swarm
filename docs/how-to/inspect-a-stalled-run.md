@@ -24,8 +24,11 @@ derived terminal summary. When they disagree, stop and investigate.
 shipper status --durable
 ```
 
-This local mode bypasses registry access. It correlates the active event
-segment with plan, workspace, state, receipt, reconciliation, and lock
+The durable assessment skips live publication checks. Workspace discovery
+still runs Cargo metadata first. Cargo can contact registries or update
+`Cargo.lock`. For offline inspection use the matching checkout and cached
+dependencies with `CARGO_NET_OFFLINE=true`.
+The assessment correlates the active event segment with plan, workspace, state, receipt, reconciliation, and lock
 identity. Its fail-closed status distinguishes `no_evidence`,
 `identity_mismatch`, `evidence_disagreement`, and `unknown`: respectively no
 durable run, mismatched source/plan/registry/evidence identity, contradictory
@@ -115,7 +118,9 @@ normally stops before any publish attempt. Replacing Cargo cannot make an
 older ambiguous attempt safe to retry; keep its evidence and investigate.
 
 Do not use `--force-resume` as routine recovery. It overrides a plan guard and
-requires a separate operator risk decision.
+requires a separate operator risk decision. The retained registry name, API
+and effective index must still match. Leave the persistent `.guard` file in
+place. Its presence alone cannot establish whether a publisher is active.
 
 ## CI interruption
 
