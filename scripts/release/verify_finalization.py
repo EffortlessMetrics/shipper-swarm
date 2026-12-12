@@ -251,9 +251,11 @@ def public_checksums(plan, version):
         name = package["name"]
         require(re.fullmatch(r"shipper(?:-[a-z-]+)?", name) and package["version"] == version,
                 "unexpected package")
-        rows = public("https://index.crates.io/sh/ip/" + name).splitlines()
-        matches = [r for r in map(decode, rows) if r["vers"] == version]
-        require(len(matches) == 1 and matches[0]["name"] == name and matches[0]["yanked"] is False
+        rows = [decode(line) for line in public("https://index.crates.io/sh/ip/" + name).splitlines() if line.strip()]
+        require(all(row["name"] == name and isinstance(row["vers"], str)
+                    and type(row["yanked"]) is bool for row in rows), "invalid sparse index row")
+        matches = [r for r in rows if r["vers"] == version]
+        require(len(matches) == 1 and matches[0]["yanked"] is False
                 and re.fullmatch("[0-9a-f]{64}", matches[0]["cksum"]), "missing or yanked version for " + name)
         checksums[name] = matches[0]["cksum"]
     require(len(plan["packages"]) == len(checksums) == 13 and "shipper" in checksums, "incomplete release train")
@@ -316,7 +318,7 @@ def verify_public_state(blob, files):
     require(found == set(files), "public state is incomplete")
 
 
-def release_status(tag, sha, notes, expected, files):
+def lookup_release(tag):
     # Listing (including drafts) avoids treating an authorization error as
     # absence. This release has only 16 approved assets and one optional tar.
     repository = github("")
@@ -326,9 +328,13 @@ def release_status(tag, sha, notes, expected, files):
     require(len(releases) < 100, "release listing truncated")
     matches = [r for r in releases if r["tag_name"] == tag]
     require(len(matches) <= 1, "ambiguous release")
-    if not matches:
+    return matches[0] if matches else None
+
+
+def release_status(tag, sha, notes, expected, files):
+    release = lookup_release(tag)
+    if release is None:
         return dict(operation="create_draft", assets={})
-    release = matches[0]
     rid = positive(release["id"])
     draft = release["draft"]
     require(type(draft) is bool and release["prerelease"] is False
@@ -354,12 +360,28 @@ def release_status(tag, sha, notes, expected, files):
         assets[name] = dict(id=aid, sha256=actual)
     missing = sorted(set(expected) - set(assets))
     require(not (missing and release.get("immutable")), "immutable release is incomplete")
-    confirm = github(f"releases/{rid}")
-    require(all(confirm[k] == release[k] for k in ("id", "tag_name", "draft", "prerelease", "target_commitish", "body"))
-            and {(a["id"], a["name"], a["digest"]) for a in confirm["assets"]}
-            == {(a["id"], a["name"], a["digest"]) for a in rows}, "release changed during verification")
     operation = "upload_missing" if missing else "publish_draft" if draft else "complete"
-    return dict(operation=operation, release_id=rid, missing=missing, assets=assets)
+    return dict(operation=operation, release_id=rid, draft=draft, target_commitish=release["target_commitish"],
+                immutable=release.get("immutable", False), missing=missing, assets=assets)
+
+
+def confirm_release(status, tag, notes):
+    latest = lookup_release(tag)
+    if status["operation"] == "create_draft":
+        require(latest is None, "release changed during verification")
+        return
+    rid = status["release_id"]
+    confirm = github(f"releases/{rid}")
+    for row in (latest, confirm):
+        require(row and row["id"] == rid and row["tag_name"] == tag and row["draft"] is status["draft"]
+                and row["prerelease"] is False and row["target_commitish"] == status["target_commitish"]
+                and row.get("immutable", False) is status["immutable"]
+                and row["body"].replace("\r\n", "\n").removesuffix("\n") == notes.removesuffix("\n"),
+                "release changed during verification")
+    require(len(confirm["assets"]) == len(status["assets"])
+            and {(a["id"], a["name"], a["digest"], a["state"]) for a in confirm["assets"]}
+            == {(a["id"], name, "sha256:" + a["sha256"], "uploaded") for name, a in status["assets"].items()},
+            "release changed during verification")
 
 
 def verify(checkpoints, output, tag_oid, report_sha256=None, operation=None):
@@ -400,20 +422,23 @@ def verify(checkpoints, output, tag_oid, report_sha256=None, operation=None):
         # completion results to these identical, verified checkpoint bytes.
         binary["verify_stage"](stage, identity, approved)
         plan = decode(evidence["plan.txt"])
-        require(public_checksums(plan, version) == reviewed["public"]["crates"], "public versions changed")
+        registry = reviewed["public"]
     manifest = decode((stage / binary["MANIFEST"]).read_bytes())
     ref = workflow["ref"]
     definition = ref if ref == sha else "refs/tags/" + ref
     require(manifest["dispatch"]["workflow_ref"] == f'{REPO}/{binary["WORKFLOW"]}@{definition}',
             "binary workflow ref differs from the approved definition")
-    release = release_status(tag, sha, notes.decode().replace("\r\n", "\n"), manifest["assets"], evidence)
+    body = notes.decode().replace("\r\n", "\n")
+    release = release_status(tag, sha, body, manifest["assets"], evidence)
     # Fail closed on drift during the install and public downloads.
+    require(public_checksums(plan, version) == registry["crates"], "public versions changed")
     binary["proof"]["source_identity"](sha, tree)
     require(check_refs(sha, tag, tag_oid) == workflow and path.read_bytes() == notes, "workflow or notes changed")
     for index, item in enumerate(checkpoint_list(sha, checkpoints)):
         check_producer(item, workflow, tag, index == 0)
     dispatch = binary["run_info"](*approved[:2], sha)
     require(dispatch_matches(dispatch["head_branch"], workflow), "wrong binary workflow ref")
+    confirm_release(release, tag, body)
     binary["verify_stage"](stage, identity, approved)
     report = dict(schema_version="shipper.finalization.v1", identity=dict(identity, tag=tag),
                   tag_oid=tag_oid, workflow=workflow, plan_id=plan["plan_id"], checkpoints=checkpoints,

@@ -62,6 +62,7 @@ class Finalization(unittest.TestCase):
                                          event="workflow_dispatch", head_branch=PREP)}
         self.prep = dict(ref="refs/tags/" + PREP, object=dict(type="commit", sha=SHA))
         self.rerun = None
+        self.index_reads = 0
         self.public = dict(self.assets)
         self.plan = dict(schema_version="shipper.plan.v1", plan_id="d" * 64, publishable_count=13,
                          registry=dict(name="crates-io", api_base="https://crates.io"),
@@ -170,9 +171,14 @@ class Finalization(unittest.TestCase):
         if args[0] == "curl":
             name = args[-1].split("/")[-1]
             if args[-1].startswith("https://index.crates.io/sh/ip/"):
+                self.index_reads += 1
                 version = "0.4.0" if name == "shipper" and "missing" in self.errors else VERSION
-                return f.encoded(dict(name=name, vers=version, yanked="yanked" in self.errors, cksum=CRATES[name])).replace(b"\n", b"")
+                changed = name == "shipper" and "new checksum" in self.errors
+                return f.encoded(dict(name=name, vers=version, yanked="yanked" in self.errors,
+                                      cksum="0" * 64 if changed else CRATES[name])).replace(b"\n", b"")
             self.assertEqual(args[-1], f"https://github.com/{f.REPO}/releases/download/{TAG_NAME}/{name}")
+            if "yank during download" in self.errors:
+                self.errors.add("yanked")
             return self.public[name]
         self.assertNotIn("GH_TOKEN", env)
         self.assertNotIn("CARGO_REGISTRY_TOKEN", env)
@@ -202,6 +208,10 @@ class Finalization(unittest.TestCase):
                          'source="registry+https://github.com/rust-lang/crates.io-index"\n')
             (cwd / "Cargo.lock").write_text(lock)
         elif args[0] == "cargo":
+            if "yank during install" in self.errors:
+                self.errors.add("yanked")
+            if "change during install" in self.errors:
+                self.errors.add("new checksum")
             if self.rerun:
                 self.api_data[self.rerun].update(run_attempt=2, status="in_progress")
             self.assertEqual(args[:-1], ["cargo", "install", "shipper", "--version", "=" + VERSION,
@@ -319,6 +329,28 @@ class Finalization(unittest.TestCase):
         (self.output / "assets" / f.binary["MANIFEST"]).write_bytes(f.encoded(self.manifest))
         with self.assertRaisesRegex(ValueError, "expired"):
             self.recheck("upload_missing")
+
+    def test_upload_recheck_preserves_draft_visibility(self):
+        self.public.popitem()
+        for draft in (True, False):
+            self.release["draft"] = draft
+            self.check("upload_missing")
+            self.assertEqual(self.recheck("upload_missing"), "upload_missing")
+            self.release["draft"] = not draft
+            with self.assertRaisesRegex(ValueError, "release changed"):
+                self.recheck("upload_missing")
+
+    def test_late_public_drift_prevents_a_report_and_recheck(self):
+        for error in ("yank during install", "change during install", "yank during download"):
+            self.errors = {error}
+            self.refuse("missing or yanked|public versions changed")
+        self.errors.clear()
+        self.index_reads = 0
+        self.check()
+        self.assertEqual(self.index_reads, 26)
+        self.errors.add("yank during download")
+        with self.assertRaisesRegex(ValueError, "missing or yanked"):
+            self.recheck("complete")
 
     def test_recheck_binds_live_draft_reviewed_report_and_approved_files(self):
         self.release["draft"] = True

@@ -690,7 +690,8 @@ retained files. It derives the ordered packages and dependency edges again
 from the approved checkout and compares them with the retained plan. It
 checks all 13 unyanked sparse-index entries, resolves their exact versions
 together, compares the checksums and installs the locked facade into a fresh
-root. It records the version and hashes of the binary and six help outputs.
+root. It checks the versions and checksums again after the install and asset
+downloads. It records the version and hashes of the binary and six help outputs.
 Confirm the owners and registry posture against the approved record separately.
 
 ### Complete only the missing operation
@@ -701,10 +702,12 @@ notes and source against the approval. Independently record the exact
 the protected approval is still current. Run the following Bash block in
 the same shell. The read-only recheck must exit 0 with the same report,
 source, producer attempts, checkpoint bytes, unyanked versions, unexpired
-approved files and live release ID and assets. It never replaces a
-conflicting file. After each operation,
+approved files, release ID, draft visibility and assets. An upload to a
+published release is public immediately. Stop if the visibility changes
+during review. Never replace a conflicting file. After each operation,
 including a partial upload or a lost response, return to the read-only check
-above. Stop if another actor has changed the release.
+above. These reads cannot prevent a concurrent change. Keep other operators
+and workflows quiescent until the new report is complete.
 
 ```bash
 set -euo pipefail
