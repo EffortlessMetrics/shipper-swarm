@@ -119,6 +119,57 @@ fn durable_status_rejects_new_attempt_after_an_acknowledged_upload() -> Result<(
 #[test]
 #[serial_test::serial]
 fn durable_status_rejects_unresolved_peer_attempt_after_terminal_skip() -> Result<()> {
+    unresolved_peer_attempt(true, false, vec![])?;
+    unresolved_peer_attempt(true, true, vec![])
+}
+
+#[test]
+#[serial_test::serial]
+fn durable_status_rejects_resume_marker_as_only_peer_attempt_outcome() -> Result<()> {
+    unresolved_peer_attempt(false, true, vec![])
+}
+
+#[test]
+#[serial_test::serial]
+fn durable_status_rejects_resume_marker_over_provisional_peer_upload() -> Result<()> {
+    use shipper_core::types::ErrorClass;
+    let output = EventType::PackageOutput {
+        stdout_tail: String::new(),
+        stderr_tail: "interrupted".into(),
+    };
+    let provisional = EventType::PackageUploadUnconfirmed {
+        class: ErrorClass::Ambiguous,
+        message: "interrupted".into(),
+    };
+    unresolved_peer_attempt(false, true, vec![output.clone(), provisional.clone()])?;
+    unresolved_peer_attempt(
+        false,
+        true,
+        vec![
+            output.clone(),
+            provisional,
+            EventType::PackageFailed {
+                class: ErrorClass::Ambiguous,
+                message: "interrupted".into(),
+            },
+        ],
+    )?;
+    unresolved_peer_attempt(false, true, vec![output, EventType::PackageUploaded])?;
+    unresolved_peer_attempt(
+        false,
+        true,
+        vec![EventType::PackageNotLaunched {
+            attempt: 1,
+            message: "could not start Cargo".into(),
+        }],
+    )
+}
+
+fn unresolved_peer_attempt(
+    prior_skip: bool,
+    resume_marker: bool,
+    checkpoints: Vec<EventType>,
+) -> Result<()> {
     let fixture = accepted_upload(true)?;
     let path = fixture.state_dir.join("events.jsonl");
     let before: ExecutionState = serde_json::from_value(fixture.read("state.json")?)?;
@@ -134,6 +185,11 @@ fn durable_status_rejects_unresolved_peer_attempt_after_terminal_skip() -> Resul
         events.iter().any(|e| e.package == "beta@0.1.0"
             && matches!(e.event_type, EventType::PackageSkipped { .. }))
     );
+    if !prior_skip {
+        events.retain(|e| {
+            e.package != "beta@0.1.0" || !matches!(e.event_type, EventType::PackageSkipped { .. })
+        });
+    }
     events.push(PublishEvent {
         timestamp: chrono::Utc::now(),
         package: "beta@0.1.0".into(),
@@ -143,6 +199,20 @@ fn durable_status_rejects_unresolved_peer_attempt_after_terminal_skip() -> Resul
             command: "cargo publish -p beta".into(),
         },
     });
+    events.extend(checkpoints.into_iter().map(|event_type| PublishEvent {
+        timestamp: chrono::Utc::now(),
+        package: "beta@0.1.0".into(),
+        event_type,
+    }));
+    if resume_marker {
+        events.push(PublishEvent {
+            timestamp: chrono::Utc::now(),
+            package: "beta@0.1.0".into(),
+            event_type: EventType::PackageSkipped {
+                reason: "resume: state already skipped".into(),
+            },
+        });
+    }
     let mut log = shipper_core::state::events::EventLog::new();
     for event in events {
         log.record(event);
@@ -167,7 +237,7 @@ fn durable_status_rejects_unresolved_peer_attempt_after_terminal_skip() -> Resul
     ensure!(
         advice["safe_to_resume"]["value"] == false
             && advice["next_action"]["kind"] == "stop_and_investigate",
-        "a terminal peer cannot hide its later attempt: {advice}"
+        "a skip cannot resolve an attempt (prior={prior_skip}, marker={resume_marker}): {advice}"
     );
     let refused = visibility_command(&fixture, false, true)
         .arg("resume")

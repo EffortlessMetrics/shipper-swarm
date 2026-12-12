@@ -131,7 +131,7 @@ pub fn acknowledged_upload_keys(
     state: &ExecutionState,
     events: &crate::state::events::EventLog,
 ) -> std::collections::BTreeSet<String> {
-    crate::state::upload_evidence::UploadWitness::by_package(events)
+    crate::state::upload_evidence::UploadWitness::by_package(events, state)
         .into_iter()
         .filter_map(|(key, witness)| {
             let progress = state.packages.get(key)?;

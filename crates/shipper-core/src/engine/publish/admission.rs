@@ -343,13 +343,13 @@ fn ensure_upload_checkpoint_is_safe(
     state: &ExecutionState,
     log: &events::EventLog,
 ) -> Result<()> {
-    let witnesses = UploadWitness::by_package(log);
+    let witnesses = UploadWitness::by_package(log, state);
     // A conflicting call can also belong to a retained terminal package
     // no longer selected by the current plan.
     for (key, witness) in &witnesses {
         ensure!(
             !matches!(witness, UploadWitness::ConflictingAttempt),
-            "{key}: retained events show an unresolved Cargo upload after a previous completion or acceptance"
+            "{key}: retained events show an unresolved Cargo upload inconsistent with completion or acceptance"
         );
     }
 

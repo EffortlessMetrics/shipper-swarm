@@ -1,9 +1,10 @@
 //! Per-package upload evidence shared by admission, execution, and replay.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{
-    AttemptDetail, ErrorClass, EventType, PackageProgress, PackageState, ReconciliationOutcome,
+    AttemptDetail, ErrorClass, EventType, ExecutionState, PackageProgress, PackageState,
+    ReconciliationOutcome,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -25,11 +26,53 @@ pub(crate) enum UploadWitness {
 }
 
 impl UploadWitness {
-    pub(crate) fn by_package(log: &super::events::EventLog) -> BTreeMap<&str, Self> {
+    pub(crate) fn by_package<'a>(
+        log: &'a super::events::EventLog,
+        state: &ExecutionState,
+    ) -> BTreeMap<&'a str, Self> {
         let mut witnesses = BTreeMap::<&str, Self>::new();
+        // The current writer must record completion before a resume can
+        // repeat it. Keep this independent of intermediate upload outcomes
+        // (including ambiguous failures) and of legacy snapshot-only skips.
+        let mut awaiting_completion = BTreeSet::new();
         for event in log.all_events() {
-            let witness = witnesses.entry(&event.package).or_default();
+            let key = event.package.as_str();
+            let witness = witnesses.entry(key).or_default();
+            match &event.event_type {
+                EventType::PackageAttempted {
+                    max_attempts: 1.., ..
+                }
+                | EventType::PackageUploadUnconfirmed { .. }
+                | EventType::PackageUploaded
+                | EventType::PackageNotLaunched { .. } => {
+                    awaiting_completion.insert(key);
+                }
+                EventType::PackagePublished { .. }
+                | EventType::PublishReconciled {
+                    outcome: ReconciliationOutcome::Published { .. },
+                } => {
+                    awaiting_completion.remove(key);
+                }
+                EventType::PackageSkipped { reason } if reason == "already published" => {
+                    awaiting_completion.remove(key);
+                }
+                EventType::PackageSkipped { .. } if awaiting_completion.contains(key) => {
+                    *witness = Self::ConflictingAttempt;
+                    continue;
+                }
+                _ => {}
+            }
             *witness = witness.observe(&event.event_type);
+        }
+        for key in awaiting_completion {
+            if state.packages.get(key).is_some_and(|progress| {
+                matches!(
+                    progress.state,
+                    PackageState::Published | PackageState::Skipped { .. }
+                )
+            }) {
+                witnesses.insert(key, Self::ConflictingAttempt);
+            }
         }
         witnesses
     }

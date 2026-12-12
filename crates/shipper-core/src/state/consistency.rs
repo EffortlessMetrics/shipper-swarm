@@ -1159,6 +1159,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn terminal_snapshot_after_modern_attempt_needs_independent_completion() {
+        use crate::state::upload_evidence::UploadWitness;
+
+        let state = make_state(vec![pkg_progress("a", "1.0.0", PackageState::Published)]);
+        let event = |event_type| PublishEvent {
+            timestamp: Utc::now(),
+            package: "a@1.0.0".into(),
+            event_type,
+        };
+        let attempt = |max_attempts| {
+            event(EventType::PackageAttempted {
+                attempt: 1,
+                max_attempts,
+                command: "cargo publish -p a".into(),
+            })
+        };
+        let marker = || {
+            event(EventType::PackageSkipped {
+                reason: "resume: state already published".into(),
+            })
+        };
+        let witness = |log: &EventLog| UploadWitness::by_package(log, &state)["a@1.0.0"];
+        let mut legacy = EventLog::new();
+        legacy.record(attempt(0));
+        legacy.record(marker());
+        assert!(matches!(witness(&legacy), UploadWitness::Terminal));
+
+        for completion in [
+            EventType::PackagePublished { duration_ms: 20 },
+            EventType::PackageSkipped {
+                reason: "already published".into(),
+            },
+            EventType::PublishReconciled {
+                outcome: ReconciliationOutcome::Published {
+                    attempts: 1,
+                    elapsed_ms: 20,
+                },
+            },
+        ] {
+            let mut log = EventLog::new();
+            log.record(attempt(2));
+            assert!(matches!(witness(&log), UploadWitness::ConflictingAttempt));
+            log.record(event(completion));
+            log.record(marker());
+            log.record(marker());
+            assert!(matches!(witness(&log), UploadWitness::Terminal));
+        }
+    }
+
     fn write_events(dir: &Path, events: Vec<PublishEvent>) {
         let mut log = EventLog::new();
         for e in events {

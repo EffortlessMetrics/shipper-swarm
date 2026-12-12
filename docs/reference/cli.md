@@ -310,8 +310,9 @@ leaves the upload pending verification. Other packages can still need a
 first upload or a retry. Check the whole plan before resuming with the
 original manifest, registry and state directory.
 
-An `Uploaded` state alone cannot prove Cargo accepted the upload. An older
-acceptance cannot settle a newer attempt. Shipper withholds resume advice
+An `Uploaded` state alone cannot prove Cargo accepted the upload. Neither
+an older acceptance nor a resume marker that repeats a saved decision
+can settle a newer attempt. Shipper withholds resume advice
 for unfinished packages outside the plan, conflicting identities, or an
 unfinished run whose publisher may still be live. Encrypted evidence is
 available for [inspection only](state-files.md). Preserve the encrypted
