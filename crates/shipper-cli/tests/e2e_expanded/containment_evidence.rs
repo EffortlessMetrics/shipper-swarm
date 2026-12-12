@@ -428,3 +428,29 @@ fn remediation_dry_run_json_remains_machine_clean_without_yanks() {
         assert_eq!(fixture.evidence(), before);
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn containment_preserves_evidence_while_a_publisher_owns_it() {
+    for mode in MODES {
+        let fixture = Fixture::new(mode, "private", "relative");
+        let events = fs::read(fixture.state.join("events.jsonl")).unwrap();
+        let receipt = fs::read(fixture.state.join("receipt.json")).unwrap();
+        let _owner =
+            shipper_core::lock::LockFile::acquire(&fixture.state, Some(&fixture.workspace))
+                .unwrap();
+        failure(
+            fixture.command().args(["--registry", "private"]),
+            "cannot acquire exclusive containment ownership",
+        );
+        assert_no_cargo(&fixture);
+        assert_eq!(
+            fs::read(fixture.state.join("events.jsonl")).unwrap(),
+            events
+        );
+        assert_eq!(
+            fs::read(fixture.state.join("receipt.json")).unwrap(),
+            receipt
+        );
+    }
+}

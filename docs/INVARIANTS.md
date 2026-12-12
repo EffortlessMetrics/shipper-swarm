@@ -13,6 +13,25 @@ A serialized view of the current `ExecutionState`, rewritten after every package
 ### `receipt.json` — summary
 Written once at end-of-run. Summarizes packages, plan, registry, environment, and event log location. Intended for CI artifacts and audit consumers.
 
+A scoped invocation cannot omit an unresolved retry following confirmed
+absence. Admission and finalization use the same sequential suffix or parallel
+dependency levels. A new package start alone cannot supersede the absence.
+A later ordinary retryable failure must have a newer numbered attempt in the
+journal and a consistent projection and reconciliation report.
+
+Before starting unfinished work or changing the plan, the owner preserves
+the prior receipt bytes at `receipt.prior.<sha256>.json`. The history path
+must be new. The owner verifies both names before removing the active one.
+Only the active receipt participates in current status. This transition
+requires local hard links. Directory sync remains best effort.
+
+A forced plan change still requires the same registry. After recording the
+admitted plan and before starting workers, both engine entry points align
+the snapshot and any verified reconciliation projection with the current
+plan ID and equivalent index spelling. Attempts remain cumulative. A
+retained package outside the new plan must already be complete. Its
+resume skip records the omission without adding a receipt entry.
+
 ## Event order and wall-clock time
 
 **Append order is authoritative.** Replay reads each JSONL file in line order.
@@ -239,8 +258,12 @@ configured budget. An inconclusive final probe can therefore produce
 A positive API or valid sparse-index observation establishes publication.
 With readiness enabled, negative reconciliation evidence requires a successful
 final observation from every configured authority: API `404`, sparse-index `404`, or a fully readable
-index containing valid Cargo semantic versions but not the requested version. In
-`Both` mode both probes must establish absence in the same final poll;
+index containing valid Cargo semantic versions for the requested crate but
+lacking the requested version. A sparse-index record must have the exact
+crate `name` and `vers` to prove presence. Missing and mismatched names
+cannot prove absence. These rules apply to HTTP responses, cache entries
+and the local `index_path` file, including workspace peers sharing a version.
+In `Both` mode both probes must establish absence in the same final poll;
 `prefer_index` changes query order only. Either probe may still establish
 presence while the other is unavailable. Disabled readiness retains its legacy
 single API observation, irrespective of the configured polling method.
@@ -255,6 +278,16 @@ can confirm presence. A `304` with no valid positive record triggers one
 unconditional refresh before absence can be claimed: cached bytes and ETags
 are stored separately and a partial cache write must not authorize a retry.
 
+Before starting pending or retryable work with index checks enabled,
+the executor keeps the API safeguard and checks the selected index.
+It requires the same two-source absence rule, including after backoff.
+An inconclusive precheck preserves any retained retryable failure in the
+event projection. A `PackageStarted` record alone spends no attempt.
+An API-only precheck that gets no HTTP response stops pending work before
+its first available attempt. Unexpected HTTP statuses and retained retryable
+work keep the warning policy. A zero attempt limit still permits a partial
+receipt. Ambiguous and uploaded packages use their own reconciliation.
+
 The polling loop may recover from transient errors. If its final poll is
 unknown, an earlier negative poll cannot authorize `NotPublished`: the engine
 records `StillUnknown`, retains ambiguous state, and stops before another
@@ -267,8 +300,9 @@ the additive `shipper_registry::ReadinessObservationError` retains the total
 poll count and earlier conclusive evidence for consumers that downcast it.
 `check_index_visibility` now returns errors for unknown observations rather
 than collapsing them to `false`. No event or artifact schema changes are
-required. The permissive `shipper_sparse_index::contains_version` search helper
-retains its existing contract; registry observations use `observe_version`.
+required. The `shipper_sparse_index::contains_version` and `observe_version`
+helpers retain their version-only contracts. Registry readiness and
+reconciliation use `observe_crate_version` with named JSON object fields.
 
 Attempt details are appended to `state.json` through the same event-first
 transition boundary as the matching terminal, reconciliation, or retry event.

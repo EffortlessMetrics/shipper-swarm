@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod atomic_transitions_tests;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 
 use crate::ops::cargo;
@@ -35,6 +35,28 @@ use crate::engine::parallel::SendReporter;
 use crate::engine::parallel::policy::policy_effects;
 use crate::engine::parallel::webhook::{WebhookEvent, maybe_send_event};
 use crate::engine::reconcile::reconcile_ambiguous_upload;
+
+/// No Cargo attempt was started for this inconclusive visibility check.
+/// Keep this distinct from a new reconciliation outcome or budget failure.
+#[derive(Debug, thiserror::Error)]
+#[error("{package}: registry visibility is inconclusive before upload; refusing to invoke Cargo")]
+pub(in crate::engine) struct InconclusivePrecheck {
+    pub(in crate::engine) package: String,
+    pub(in crate::engine) method: ReadinessMethod,
+}
+
+/// A termination request can arrive during an HTTP poll. Preserve the
+/// refusal in the chain so finalization can still account for a prior stop.
+fn finish_visibility_probe<T>(probe: anyhow::Result<T>, interrupted: bool) -> anyhow::Result<T> {
+    if !interrupted {
+        return probe;
+    }
+    let stop = crate::ops::process::interruption::Interrupted;
+    Err(match probe {
+        Ok(_) => stop.into(),
+        Err(error) => error.context(stop),
+    })
+}
 
 /// Result of publishing a single package (for parallel execution)
 #[derive(Debug)]
@@ -839,6 +861,37 @@ pub(crate) fn publish_package_with_timeout(
         ..opts.readiness.clone()
     };
 
+    // Keep the existing API safeguard when an operator also selects an
+    // index. Ask the registry's canonical observer for one immediate poll.
+    // Either positive prevents an upload, even if the other source is stale.
+    let indexed = readiness_config.enabled
+        && matches!(
+            readiness_config.method,
+            ReadinessMethod::Both | ReadinessMethod::Index
+        );
+    let visible_before_upload = || {
+        if !indexed {
+            return reg
+                .version_exists(&p.name, &p.version)
+                .map(|visible| (visible, Vec::new()));
+        }
+        let probe = ReadinessConfig {
+            method: ReadinessMethod::Both,
+            prefer_index: readiness_config.method == ReadinessMethod::Index
+                || readiness_config.prefer_index,
+            initial_delay: Duration::ZERO,
+            max_total_wait: Duration::ZERO,
+            ..readiness_config.clone()
+        };
+        let visibility = reg
+            .is_version_visible_with_backoff(&p.name, &p.version, &probe)
+            .with_context(|| InconclusivePrecheck {
+                package: pkg_label.clone(),
+                method: readiness_config.method,
+            });
+        finish_visibility_probe(visibility, crate::ops::process::interruption::requested())
+    };
+
     // Resume-path reconciliation (#99 follow-on): if a prior run left this
     // package in PackageState::Ambiguous, reconcile against registry truth
     // BEFORE entering the retry loop so we never re-upload a crate whose
@@ -1147,8 +1200,8 @@ pub(crate) fn publish_package_with_timeout(
     }
 
     if check_existing_version {
-        match reg.version_exists(&p.name, &p.version) {
-            Ok(true) => {
+        match visible_before_upload() {
+            Ok((true, checks)) => {
                 reporter.info(&format!(
                     "{}@{}: already published (skipping)",
                     p.name, p.version
@@ -1193,7 +1246,7 @@ pub(crate) fn publish_package_with_timeout(
                         duration_ms: start_instant.elapsed().as_millis(),
                         evidence: PackageEvidence {
                             attempts: vec![],
-                            readiness_checks: vec![],
+                            readiness_checks: checks,
                         },
                         compromised_at: None,
                         compromised_by: None,
@@ -1201,7 +1254,30 @@ pub(crate) fn publish_package_with_timeout(
                     }),
                 };
             }
-            Ok(false) => {}
+            Ok((false, _)) => {}
+            Err(error) if indexed => return PackagePublishResult { result: Err(error) },
+            // version_exists only propagates a reqwest error when the GET
+            // received no response. An HTTP error status, a spent budget
+            // and a retained retry each keep their existing policy.
+            Err(error)
+                if progress.state == PackageState::Pending
+                    && attempt == 0
+                    && opts.max_attempts > 0
+                    && error
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|request| request.status().is_none()) =>
+            {
+                let refusal = error.context(InconclusivePrecheck {
+                    package: pkg_label.clone(),
+                    method: readiness_config.method,
+                });
+                return PackagePublishResult {
+                    result: finish_visibility_probe(
+                        Err(refusal),
+                        crate::ops::process::interruption::requested(),
+                    ),
+                };
+            }
             Err(error) => {
                 reporter.warn(&format!(
                     "{}@{}: existing-version check failed before publish; continuing publish: {error}",
@@ -1225,6 +1301,36 @@ pub(crate) fn publish_package_with_timeout(
     while attempt < opts.max_attempts {
         if let Err(error) = crate::ops::process::interruption::check() {
             return PackagePublishResult { result: Err(error) };
+        }
+        // The version can appear during backoff. Preserve the preceding
+        // attempt and its delay without creating another Cargo attempt.
+        if indexed && !cargo_succeeded && attempt > progress.attempts {
+            match visible_before_upload() {
+                Ok((true, checks)) => {
+                    if let Err(error) = commit_transition(
+                        st,
+                        state_dir,
+                        event_log,
+                        events_path,
+                        &key,
+                        PackageState::Published,
+                        PublishEvent {
+                            timestamp: Utc::now(),
+                            event_type: EventType::PackagePublished {
+                                duration_ms: start_instant.elapsed().as_millis() as u64,
+                            },
+                            package: pkg_label.clone(),
+                        },
+                    ) {
+                        return PackagePublishResult { result: Err(error) };
+                    }
+                    readiness_evidence.extend(checks);
+                    last_err = None;
+                    break;
+                }
+                Ok((false, _)) => {}
+                Err(error) => return PackagePublishResult { result: Err(error) },
+            }
         }
         attempt += 1;
 
@@ -2294,5 +2400,39 @@ pub(crate) fn publish_package_with_timeout(
             compromised_by: None,
             superseded_by: None,
         }),
+    }
+}
+
+#[cfg(test)]
+mod visibility_probe_tests {
+    use super::*;
+    use crate::engine::{
+        PublishStopClassification, classify_publish_stop, inconclusive_precheck_method,
+    };
+
+    #[test]
+    fn interruption_during_a_probe_precedes_both_visibility_and_refusal() {
+        for visible in [true, false] {
+            let error = finish_visibility_probe(Ok(visible), true).unwrap_err();
+            assert_eq!(
+                classify_publish_stop(&error),
+                Some(PublishStopClassification::Interrupted)
+            );
+        }
+        for method in [ReadinessMethod::Index, ReadinessMethod::Api] {
+            for interrupted in [false, true] {
+                let failure = anyhow::anyhow!("source unavailable").context(InconclusivePrecheck {
+                    package: "demo@1.0.0".into(),
+                    method,
+                });
+                let error = finish_visibility_probe::<bool>(Err(failure), interrupted).unwrap_err();
+                assert_eq!(
+                    classify_publish_stop(&error),
+                    interrupted.then_some(PublishStopClassification::Interrupted)
+                );
+                assert_eq!(inconclusive_precheck_method(&error), Some(method));
+                assert!(format!("{error:#}").contains("source unavailable"));
+            }
+        }
     }
 }

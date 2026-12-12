@@ -14,12 +14,13 @@ Use the `shipper` facade binary for the user-facing workflow:
 shipper doctor
 shipper plan
 shipper status
-shipper preflight
+shipper preflight --preflight-only
 ```
 
 `doctor` catches local setup blockers, `plan` shows what would publish,
 `status` compares local versions to the registry, and `preflight` gives the
-release-readiness verdict.
+release-readiness verdict. Check that verdict for the matching plan. In 0.5,
+`failed` and `not_proven` assessments can also exit `0`.
 
 `status` is read-only. Its help shows only controls that affect inspection;
 publish and resume controls remain accepted for command-line compatibility but
@@ -44,7 +45,7 @@ base changes the plan ID under the existing API-and-ordered-packages hash contra
 `plan` and `preflight` inspect one target at a time and each emit one JSON
 document. To inspect an entry from `[[registries.registries]]`, select it with
 `shipper plan --registries private-reg` or
-`shipper preflight --registries private-reg`. Repeat for each target before a
+`shipper preflight --preflight-only --registries private-reg`. Repeat for each target before a
 multi-registry publish. These two commands reject selectors resolving to more
 than one registry before Shipper's execution probes, verification, or state/event
 writes. Workspace discovery still runs Cargo metadata first; dependency resolution
@@ -81,6 +82,17 @@ When `--from-receipt` is omitted, `plan-yank` and `fix-forward` read
 
 ### Containment evidence failures
 
+Direct yanks, yank-plan execution and remediation execution take the same
+lock as publishing for the selected workspace and state directory. They
+hold it through the Cargo calls and evidence updates. A competing owner
+or retained lock record for that key blocks execution before any yank.
+Check the holder and preserve the evidence. Read-only plans and dry runs
+do not require this ownership.
+
+Use a separate state directory for each workspace. Different workspace
+roots can acquire separate locks even when they share an absolute
+`--state-dir` path.
+
 Before starting a yank, Shipper prepares the event-log destination. A requested
 `--mark-compromised` amendment also requires a readable receipt for the selected
 registry with the matching package entry. A failed preparation returns nonzero
@@ -111,7 +123,8 @@ execution does not define another JSON result envelope.
 | Command | What it does | Writes state? |
 |---|---|---|
 | `shipper plan` | Compute and print the deterministic publish order | No |
-| `shipper preflight` | Run safety checks without publishing | No (emits events) |
+| `shipper preflight` | Run safety checks without publishing | Appends events to the journal |
+| `shipper preflight --preflight-only` | Run a standalone assessment | Writes a separate session event log |
 | `shipper publish` | Publish missing workspace versions; skip already-published `name@version` pairs | Yes |
 | `shipper resume` | Continue from the last persisted state | Yes |
 | `shipper rehearse` | Publish the plan to an alternate registry and verify it there | Yes (`rehearsal.json`, events) |
@@ -146,7 +159,23 @@ DNS, resolved-address, account, namespace, or administrative isolation.
 
 - `--config <path>` — path to a custom `.shipper.toml`
 - `--manifest-path <path>` — path to the workspace `Cargo.toml`
-- `--registry <name>` — Cargo registry name (default `crates-io`)
+- `--registry <name>` — Cargo registry name (default `crates-io`). Shipper passes
+  the selected name explicitly to Cargo for publishing, dry runs, rehearsal
+  installs and yanks. Neither `registry.default` nor `CARGO_REGISTRY_DEFAULT`
+  can change that selection. Blank names fail during planning.
+- `--api-base <url>` — override the API used by Shipper for checks. Cargo
+  resolves the upload destination from the registry name and its own
+  configuration. Changing this URL alone cannot redirect Cargo. Repeating the
+  API for the same target preserves the configured sparse index.
+- `--registries <names>` — select a comma-separated list of distinct catalog
+  entries. Empty entries and unknown custom names fail before execution. The
+  built-in `crates-io` target is also available by name.
+- `--all-registries` — select every entry in a nonempty catalog. Omit
+  `--registries` and `--registry` when using this flag. For plan, preflight,
+  status, doctor, publish and resume, use either a catalog selector or
+  single-target options (`--registry`, `--api-base`). Mixing the two fails
+  even when the flags appear on opposite sides of the command. Specify each
+  destination option only once, including `--rehearsal-registry`.
 - `--state-dir <path>` — directory for `.shipper/` state
 - `--format <text|json>` — output format for structured commands
 - `--verbose`, `-q/--quiet` — verbosity controls
@@ -155,7 +184,7 @@ DNS, resolved-address, account, namespace, or administrative isolation.
 
 - `--policy <safe|balanced|fast>` — verification posture
 - `--verify-mode <workspace|package|none>` — dry-run granularity
-- `--readiness-method <api|index|both>` — post-publish visibility check
+- `--readiness-method <api|index|both>` — [visibility checks](../readiness.md) after upload. With readiness enabled, `index` and `both` also check the index alongside the API before pending or retryable uploads.
 - `--max-attempts <N>` — cumulative retry ceiling per crate across the initial
   publish and later resume segments (default 6). A resume whose retained
   attempt count already meets the requested ceiling is rejected before state,
@@ -167,13 +196,17 @@ DNS, resolved-address, account, namespace, or administrative isolation.
 
 ### Preflight
 
+- `--preflight-only` — record the assessment in a separate
+  `preflight-only-<session>.events.jsonl` file. Use this for a standalone
+  check before a fresh run. The generated GitHub Actions publish step
+  stops if it finds an existing `events.jsonl`.
 - `--allow-dirty` — permit a dirty git working tree
 - `--skip-ownership-check` — skip the owners preflight
 - `--strict-ownership` — fail preflight on any ownership ambiguity
 
 ### Resume
 
-- `--force-resume` — resume even if the computed plan differs from the state file (advanced; can cause duplicate publish attempts if misused)
+- `--force-resume` — allow a different plan ID on the same registry. The saved Cargo registry name, API base and effective index must still match. This override can cause duplicate publish attempts.
 - `--resume-from <crate>` — select where resume begins. Sequential mode starts
   at the named package and continues through later plan entries. Parallel mode
   selects the target's whole dependency level and later levels, so an earlier
@@ -186,6 +219,19 @@ pending, failed, uploaded, or ambiguous, an otherwise completed invocation retur
 an earlier package does not check its registry visibility or authorize a retry.
 An earlier package with retained published or skipped evidence can contribute to
 whole-plan success without being executed again.
+
+A confirmed absence with a retained retry has an additional constraint.
+Shipper refuses a scope that would leave this recovery behind, including
+a changed plan supplied with `--force-resume`. Restore the original plan,
+remove `--resume-from` and check that the attempt limit covers the next try.
+A refused scope leaves the journal and receipt untouched.
+
+A changed plan must keep every unfinished package from the saved state.
+For a completed version removed from the plan, Shipper records a resume
+skip and keeps the earlier history. On an admitted change it updates the
+state projection and any verified reconciliation report to match. Earlier
+attempts still count. A previous receipt for unfinished work moves to
+[receipt history](state-files.md#receipt-history) before the next run starts.
 
 When pending or retryable work was omitted by `--resume-from`, publish and resume
 guidance identifies the first omitted unfinished package and tells you to remove
@@ -234,7 +280,7 @@ verify the intended checkout before recovery.
 
 The three status modes have independent contracts:
 
-| Mode | Reads | Schema | Registry access |
+| Mode | Reads | Schema | Live publication-status probes |
 |---|---|---|---|
 | `shipper status` | workspace plan and registry observations | `shipper.status.v1` | yes |
 | `shipper status --watch` | local state and events | `shipper.status.watch.v1` | no |
@@ -242,7 +288,9 @@ The three status modes have independent contracts:
 
 `--watch` and `--durable` conflict. Durable mode also rejects the multi-registry
 selectors because it must not guess which segregated state directory represents
-the run; singular `--registry` remains available to select the matching plan.
+the run. Use the [matching single-registry configuration and state directory](../how-to/run-in-github-actions.md#exit-codes).
+The singular `--registry` flag changes the name without looking up endpoints
+in the multi-registry list. All three modes run Cargo metadata during discovery.
 Durable status reports one of `no_evidence`, `terminal`, `interrupted`,
 `ambiguous`, `identity_mismatch`, `live`, `unknown`, or
 `evidence_disagreement`. All but a coherent `interrupted` result are commandless
@@ -258,11 +306,16 @@ stderr) before a durable envelope can be classified.
 
 ## Policy matrix
 
-| Policy | Verify mode | Readiness | Best for |
+| Policy | Preflight dry run | Ownership checks | Readiness polling |
 |---|---|---|---|
-| `safe` (default) | `workspace` | `both` | Production releases |
-| `balanced` | `package` | `api` | Regular releases when you want speed without skipping essentials |
-| `fast` | `none` | none | Dev / sandbox registries only — not recommended for crates.io |
+| `safe` (default) | Configured verify mode | Enabled unless explicitly skipped | Configured method if enabled |
+| `balanced` | Configured verify mode | Skipped | Configured method if enabled |
+| `fast` | Skipped | Skipped | Disabled |
+
+Verification defaults to `workspace`. Readiness defaults to `api`. Choosing
+`safe` alone does not select `both` or require strict ownership. Choose
+`--readiness-method both` and `--strict-ownership` explicitly when required.
+`--no-verify` skips dry-run verification and `--no-readiness` disables polling.
 
 ## Shared operator outcome vocabulary
 
@@ -301,14 +354,16 @@ workspace publishing and recovery.
 
 | Command | Scenario | Exit |
 |---|---|---:|
+| `shipper` | No subcommand, first-run guidance only | `2` |
 | `shipper publish` | All package versions already exist | `0` |
 | `shipper publish` | Mixed skipped-existing and successful publishes | `0` |
 | `shipper publish` | Finalized permanent failure | `2` |
 | `shipper publish` | Finalized retry budget exhaustion | `2` |
+| `shipper publish` | Controlled `NotPublished` stop before finalization | `1` |
 | `shipper publish` | Ambiguous cargo result reconciled to published | `0` |
 | `shipper publish` | Ambiguous cargo result remains `StillUnknown` before receipt finalization | `1` |
 | `shipper resume` | All packages already terminal | `0` |
-| `shipper resume` | Plan/state mismatch | `1` unless forced |
+| `shipper resume` | Plan/state mismatch | `1` unless the mismatch permits an explicit override |
 | `shipper status` | Mixed registry state read succeeds | `0` |
 | `shipper status` | Registry/query failure | `1` |
 | `shipper status --durable` | Valid local evidence posture, including fail-closed classified outcomes | `0` |
@@ -334,19 +389,22 @@ packages were queried everywhere.
 
 ### The publish / resume exit vocabulary
 
-`publish` and `resume` distinguish their two failure shapes, so a CI job can
-branch without parsing output:
+Read the exit code together with the current invocation's output.
 
 | Code | Meaning | What CI should do |
 |---:|---|---|
-| `0` | Every package reached a successful terminal state (published or already present) | proceed |
-| `2` | At least one package did not — the run finalized a receipt | follow the typed `outcome.next_action`; resume only when it says `resume` |
-| `1` | The run failed before finalizing a receipt (auth, plan, lock, config) | fix the cause, rerun |
+| `0` | All targeted packages were published or skipped | Check that the intended plan and targets ran |
+| `1` | Operational error, including a controlled stop | Inspect the error, state and events before choosing any recovery action |
+| `2` | Finalized `partial_failure` or a usage error | Distinguish the two from current output and follow the evidence for each target |
 
-Exit `2` means a receipt exists and operator attention is required, *not* that
-the invocation was rejected or that a blind retry is safe. In
-`shipper.publish.v1`, the additive `outcome` field derives one next-action
-posture from the completed receipt: terminal success is `none_complete`,
+A finalized plan with any unfinished package reports `partial_failure`,
+even if every package failed. The current finalizer never emits
+`complete_failure`. Clap can return `2` for invalid arguments without
+running the engine. Bare `shipper` also returns `2` after printing first-run
+guidance. Files from an earlier invocation can still exist.
+
+In `shipper.publish.v1`, the `outcome` field reflects full-plan progress and
+receipt membership. Terminal success is `none_complete`,
 retryable unfinished work is `resume`, permanent failure is
 `resolve_blockers`, an uploaded package awaiting visibility is
 `wait_for_registry`, and an ambiguous outcome whose registry truth remains
@@ -356,16 +414,15 @@ unknown is `reconcile` without a fabricated command. Human output renders
 Exit-1 failures while building the `publish` plan or returned by the publish
 engine before receipt finalization do not emit a partial `shipper.publish.v1`
 document. With `--format json`, those two wrapped boundaries write a
-`shipper.publish.error.v1` envelope to stderr and keep stdout empty. Its stable
-category and summary do not expose the raw cause, `safe_to_rerun.value` is
-`null` because no completed receipt proves that posture, its next action is
-commandless, and its evidence list is empty. Human output retains the redacted
-error chain and renders the same Result, Safe-to-rerun, Next, and Evidence
-posture. Configuration/option validation errors outside those boundaries and
-other commands keep their existing error output.
+`shipper.publish.error.v1` envelope to stderr and emit no result on stdout
+for that target. A generic early error has a redacted category and summary,
+`safe_to_rerun.value: null`, no command and an empty evidence list.
+Admission conflicts, interruption and cleanup holds can instead report
+`false` and identify retained evidence. Human output includes the redacted
+error chain and recovery guidance. Configuration and option errors outside
+these boundaries keep their existing error output.
 
-`StillUnknown` is the evidence-backed exception to that generic early-error
-posture. Although the engine stops before finalizing a receipt, it has already
+`StillUnknown` also has an evidence-backed recovery posture. Although the engine stops before finalizing a receipt, it has already
 persisted authoritative reconciliation evidence. Structured output therefore
 emits one uncontaminated `shipper.publish.error.v1` document with category
 `ambiguous`, `safe_to_rerun.value: false`, a commandless `reconcile` action,
@@ -373,50 +430,33 @@ and the resolved `state.json`, `events.jsonl`, and `reconciliation.json` paths.
 Human output derives the same posture from that evidence. No receipt is
 claimed, and exit code `1` is unchanged.
 
-A controlled `NotPublished` retry-budget stop is the second evidence-backed
-early-error exception. It emits category `recoverable_stop`, retains the same
+A controlled `NotPublished` retry-budget stop has its own early-error
+posture. It emits category `recoverable_stop`, retains the same
 three evidence paths, and keeps `safe_to_rerun.value: false` with the reason
 `do not rerun publish; retained evidence authorizes controlled resume`.
 Only when the complete retained state, event, and reconciliation evidence is
 consistent does its commandless next action become `resume`; this does not
 authorize a direct `publish` rerun. If that evidence is missing, malformed,
 incomplete, or inconsistent, the next action is `inspect_events` and recovery
-safety remains unproven. Exit code `1`, empty stdout for JSON mode, and the
-no-receipt boundary are unchanged.
+safety remains unproven. A controlled stop exits `1` without finalizing
+a receipt for the affected registry.
 
-Note that `2` covers "all packages failed" as well as "some failed":
-finalization classifies every non-all-successful receipt as
-`PartialFailure`, so `CompleteFailure` (`1`) is not reachable from a
-finalized run today. Treat `1` as "the command errored out", not as "all
-packages failed". Read `state.json` or `events.jsonl` if you need the
-per-package breakdown.
+For completed JSON results, check `outcome.safe_to_rerun.value` (publish)
+or `outcome.safe_to_resume.value` (resume) and `outcome.next_action`. The
+legacy top-level `safe_to_resume` can be true even while an upload awaits
+visibility. Follow the typed `wait_for_registry` action in that case.
+Early error envelopes expose their own top-level guidance. Inspect the
+referenced evidence before retrying. An exit code alone cannot authorize
+another upload. Keep the same registry, state directory and readiness
+settings, including any explicit `--readiness-method`.
 
-With `--registries` / `--all-registries`, the exit code reflects the
-**worst** outcome across every targeted registry, so a partial failure on
-one registry is not masked by a success on another.
-
-**Caveat:** argument-parsing errors (unknown flag, missing subcommand,
-invalid `--format` value) also exit `2`, because that is clap's convention
-and no work is performed.
-
-The two are distinguishable by side effect: a usage error writes nothing,
-so a partial failure always leaves a `state.json` and an `events.jsonl`
-behind. Check the right directory, though — that is `<workspace_root>/.shipper/`,
-where `workspace_root` comes from `--manifest-path` (default `Cargo.toml`)
-and **not** from the current working directory, unless `--state-dir` was
-given an absolute path. A CI step that looks for `./.shipper/` after
-running Shipper from a different directory will mis-classify the exit code.
-
-**Multi-registry runs write elsewhere again.** When more than one registry
-is targeted, each run gets its own subdirectory — `<state_dir>/<registry-name>/`
-— so the root `state_dir` holds no `state.json` at all. A CI step checking
-only the root would read "no state file" and mis-classify a partial failure
-as a usage error, which is the opposite of the truth. Inspect
-`<state_dir>/<registry-name>/` for every targeted registry.
-
-If your pipeline needs the codes to be unambiguous, validate flags in a
-separate step, or pass an explicit absolute `--state-dir` and test for that
-path.
+The default state directory is `<workspace_root>/.shipper/`, relative to the
+workspace selected by `--manifest-path`. An absolute `--state-dir` selects a
+different location. With multiple registries, inspect each
+`<state_dir>/<registry-name>/` subdirectory. When all targets finalize, the exit
+code reflects the worst result. Shipper emits each registry's output as it
+finishes. A later error can exit `1` after an earlier registry has already
+produced stdout and a receipt. Check each registry before resuming.
 
 ## See also
 

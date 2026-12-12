@@ -32,6 +32,7 @@ this inventory aligned when workflows are added, removed, or retargeted.
 | `fuzz.yml` | path-scoped `push` + `pull_request`; nightly `schedule` + `workflow_dispatch` | Compile all fuzz binaries; execute selected campaigns only nightly/manually | Advisory |
 | `live-runner-interruption-rehearsal.yml` | `workflow_dispatch` + path-scoped same-repository `pull_request` | Safe two-job artifact interruption/resume proof; automatic GitHub-hosted route in swarm | Both selected jobs required when triggered |
 | `cross-run-recovery-rehearsal.yml` | Explicit swarm-only `workflow_dispatch` | Three separate seed/retry/finish runs with immediate-predecessor artifact provenance | Manual candidate evidence; not automatic PR proof |
+| `native-candidate.yml` | Manual dispatch on swarm `main`, or opt-in Windows diagnostics on a branch | Locked archive execution on four matching hosts and Cargo pipe tests | Development evidence for #417 and #460 |
 | `mutation.yml` | `schedule` + `workflow_dispatch` + `pull_request` (label-gated) | Weekly + label-gated PR | Advisory |
 | `release.yml` | `push` (tags `v*.*.*`) + `workflow_dispatch` | Tag-triggered | Required (when triggered) |
 | `ripr.yml` | `pull_request` + `workflow_dispatch` | Advisory (`continue-on-error: true`) | Advisory |
@@ -232,6 +233,52 @@ result behavior until a maintainer has reviewed the code.
 When manual full-CI proof is used as merge evidence, record the workflow run ID
 in the PR so future queue stewards can audit what was proven.
 
+## Native archive and cleanup checks
+
+After the candidate merges, fetch the current swarm main commit and tree.
+Run this once for the selected source. Use the intended version from the
+release plan.
+
+```bash
+git fetch origin main
+gh workflow run native-candidate.yml --repo EffortlessMetrics/shipper-swarm \
+  --ref main -f source_sha="$(git rev-parse FETCH_HEAD)" \
+  -f source_tree="$(git rev-parse 'FETCH_HEAD^{tree}')" -f version=0.5.0
+```
+
+Require four passing native jobs and a successful aggregate on that SHA.
+Each job builds with the locked toolchain, runs the extracted executable's
+version, help and offline plan, then exercises both schedulers with fixture
+Cargo. Require the native process supervision tests on each host. The
+Linux job sends termination signals to the optimized facade. Windows checks
+inherited pipes and exercises Ctrl+Break after a nonzero exit, during timeout,
+backoff and final visibility checks. Each Windows fixture must record exactly
+one fake upload across interruption and resume for each scheduler. A skipped
+required job or an empty test filter cannot qualify the source. Require the
+three Windows probe timings for capture, resource accounting and cleanup.
+Each stage runs in a fresh outer job with its own 25-second watchdog. The
+per-command and cleanup deadlines still apply inside the probes.
+
+For a Windows failure, review the proposed fix and dispatch a diagnostic
+on its pushed development branch before merging. Use the exact reviewed
+head, tree and planned version. This option skips the main matrix and
+aggregate. The diagnostic reuses the Windows steps through interruption
+testing, saves timings in the job log and uploads no candidate artifacts.
+Run the full matrix on merged main for candidate evidence.
+
+```bash
+gh workflow run native-candidate.yml --repo EffortlessMetrics/shipper-swarm \
+  --ref "$(git branch --show-current)" -f windows_diagnostic=true \
+  -f source_sha="$(git rev-parse HEAD)" \
+  -f source_tree="$(git rev-parse 'HEAD^{tree}')" -f version=0.5.0
+```
+
+For the merged proof, record the run and attempt. Download the four `candidate-shipper-*` bundles
+within seven days. The `native-candidate-receipts` bundle retains the per-host
+smoke reports, test output and aggregate for 90 days. These qualify development
+builds only. Release authority independently builds and verifies its own
+approved source and archives before publication.
+
 ## Policy Gates (xtask-Enforced, Inside `ci.yml`'s `policy` Job)
 
 The `policy` job runs each check in blocking-allowlist mode and uploads `target/policy/` as an artifact regardless of outcome.
@@ -294,20 +341,23 @@ A maintainer should apply the label when:
 
 ## Release Proof
 
-`release.yml` proves end-to-end publication safety. Triggers on `v*.*.*` tag push or `workflow_dispatch`.
+Only the release authority (`EffortlessMetrics/shipper`) runs the release
+jobs. A manual rehearsal, a binary dispatch and an approved recovery serve
+different purposes. See the [release runbook](../release-runbook.md).
 
 | Job (release.yml) | What it proves |
 |---|---|
-| `build-binaries` | Linux/Windows/macOS release binaries produced (one matrix leg per target). |
-| `msrv-gate` | `cargo check --workspace` on declared MSRV. |
-| `policy-gate` | `cargo xtask no-panic check --mode blocking` + `cargo xtask check-lint-policy`. Blocks publish if either ledger has drifted since the SHA the baseline was generated at. (#187) |
-| `publish-crates-io` | Dogfoods Shipper itself: `shipper plan` → `shipper preflight` → `shipper publish`. Trusted Publishing via OIDC; falls back to `CARGO_REGISTRY_TOKEN`. Idempotent — resumes from `.shipper/state.json` on rerun. |
-| `create-release` | Attaches platform binaries and `.shipper/` state to the GitHub Release. Runs only after `publish-crates-io` succeeds. |
-| `release-rehearse` | `workflow_dispatch mode=rehearse`: plan + preflight dry-run only. Useful before cutting a tag. |
-| `release-resume` | `workflow_dispatch mode=resume`: re-enters the publish train from a prior run's `shipper-state-final` artifact. Plan-ID match required. |
+| `release-identity-gate` | Binds protected approval, workflow, event and actual checkout. A tag push also requires the reviewed binary dispatch and manifest digest. |
+| `build-binaries` | Builds locked archives and exercises their packaged executables on Linux, Windows and both macOS architectures. |
+| `verify-binaries` | Checks all native receipts. On a tag it also retrieves the separately approved dispatch and stages its exact archives and sidecars by immutable artifact ID. |
+| `release-proof-gate` | Reversible source, package and policy checks on binary dispatch and tag push. |
+| `msrv-gate`, `policy-gate` | Check the declared MSRV and enforce no-panic and lint policy. |
+| `publish-crates-io` | Starts the fresh tag train only after all gates pass. Checks the approved plan, authentication posture and preflight evidence before publishing. Job reruns are refused. |
+| `create-release` | Rechecks the approved files and attaches them and final state after successful tag publication. |
+| `release-rehearse` | Runs plan and preflight with a dry run. |
+| `release-resume` | A fresh recovery dispatch needs the immediate predecessor, protected artifact approval and remaining cumulative attempt budget. Verify and finalize the release separately. |
 
-The live recover rehearsal remains a manual release-candidate procedure because
-it intentionally publishes throwaway crates.io versions and then yanks them.
+The development recovery workflows use fake Cargo and loopback registries.
 The full-CI proof is the synthetic side: `ci.yml` runs
 `cargo test -p shipper-cli --test e2e_rehearse -- --nocapture`, which exercises
 a real `shipper publish` interruption/resume sequence against fake Cargo and a
@@ -377,6 +427,9 @@ These crates receive the most rigorous mutation coverage because they handle rea
 | `shipper-registry` | Registry API interactions |
 | `shipper-cli` | CLI dispatch, output |
 | `shipper` | Install façade |
+
+<!-- Retain the link from the 0.4.0-rc.1 changelog. -->
+<a name="routing-changes-deferred-to-follow-up-prs"></a>
 
 ## Routing Follow-Ups
 

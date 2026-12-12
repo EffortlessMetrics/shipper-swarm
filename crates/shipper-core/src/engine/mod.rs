@@ -114,6 +114,23 @@ pub fn is_publish_admission_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<PublishAdmissionError>().is_some()
 }
 
+/// Let the CLI retain the operator's selected method when an inconclusive
+/// precheck prevents upload. A bare resume can fall back to API-only checks.
+#[doc(hidden)]
+pub fn inconclusive_precheck_method(
+    error: &anyhow::Error,
+) -> Option<crate::types::ReadinessMethod> {
+    error
+        .downcast_ref::<execute_package::InconclusivePrecheck>()
+        .map(|check| check.method)
+}
+
+/// Let the CLI distinguish evidence loss from a plain registry refusal.
+#[doc(hidden)]
+pub fn is_stop_evidence_failure(error: &anyhow::Error) -> bool {
+    error.is::<publish::finalize::StopEvidenceFailure>()
+}
+
 #[derive(Debug)]
 struct ResumeRetryBudgetError {
     package: String,
@@ -641,7 +658,8 @@ fn run_publish_with_state_requirement(
 ///
 /// Returns an error if:
 /// - No existing state is found in the state directory
-/// - The plan ID doesn't match (use `opts.force_resume` to override)
+/// - The saved registry name, API base or effective index differs from the current target
+/// - The plan ID doesn't match (use `opts.force_resume` to override only this check)
 /// - Lock acquisition fails
 ///
 /// # Example
@@ -3713,12 +3731,12 @@ mod tests {
             (
                 false,
                 crate::types::ReadinessMethod::Index,
-                r#"{"vers":""}"#,
+                r#"{"name":"demo","vers":""}"#,
             ),
             (
                 true,
                 crate::types::ReadinessMethod::Index,
-                r#"{"vers":"not-a-version"}"#,
+                r#"{"name":"demo","vers":"not-a-version"}"#,
             ),
         ] {
             let td = tempdir().expect("tempdir");
@@ -3736,15 +3754,25 @@ mod tests {
                 ),
             ]);
             temp_env::with_vars(env_vars, || {
+                // Let the initial index precheck establish absence. Only
+                // reconciliation after the ambiguous exit should be unknown.
+                let expected = if method == crate::types::ReadinessMethod::Index {
+                    4
+                } else {
+                    3
+                };
                 let server = spawn_registry_server(
                     std::collections::BTreeMap::from([
                         (
                             "/api/v1/crates/demo/0.1.0".into(),
                             vec![(404, "{}".into()), (500, "secret-response-sentinel".into())],
                         ),
-                        ("/de/mo/demo".into(), vec![(200, index_response.into())]),
+                        (
+                            "/de/mo/demo".into(),
+                            vec![(404, String::new()), (200, index_response.into())],
+                        ),
                     ]),
-                    3,
+                    expected,
                 );
                 let ws = planned_workspace(td.path(), server.base_url.clone());
                 let state_dir = td.path().join(".shipper");
@@ -3819,7 +3847,7 @@ mod tests {
                         }
                     )));
                 }
-                assert_eq!(server.seen.lock().expect("requests").len(), 3);
+                assert_eq!(server.seen.lock().expect("requests").len(), expected);
                 server.join();
             });
         }
@@ -9117,18 +9145,31 @@ mod tests {
             ws.plan.registry.index_base = Some("https://index.registry.example".to_string());
             let state_dir = td.path().join("evidence");
             let mut opts = default_opts(state_dir.clone());
-            opts.rehearsal_registry = Some("public-alias".to_string());
-            opts.registries = vec![Registry {
-                name: "public-alias".to_string(),
-                api_base: "https://rehearsal.crates.io:444/api".to_string(),
-                index_base: Some("https://index.rehearsal.crates.io:444/index".to_string()),
-            }];
+            for (name, api, index) in [
+                (
+                    "public-alias",
+                    "https://rehearsal.crates.io:444/api",
+                    "https://index.rehearsal.crates.io:444/index",
+                ),
+                (
+                    "crates-io",
+                    "http://127.0.0.1:18081/api",
+                    "http://127.0.0.1:18081/index",
+                ),
+            ] {
+                opts.rehearsal_registry = Some(name.to_string());
+                opts.registries = vec![Registry {
+                    name: name.to_string(),
+                    api_base: api.to_string(),
+                    index_base: Some(index.to_string()),
+                }];
 
-            let mut reporter = CollectingReporter::default();
-            let error = run_rehearsal(&ws, &opts, &mut reporter)
-                .expect_err("crates.io family alias must fail");
-            assert!(error.to_string().contains("crates.io family"));
-            assert!(!state_dir.exists());
+                let mut reporter = CollectingReporter::default();
+                let error = run_rehearsal(&ws, &opts, &mut reporter)
+                    .expect_err("crates.io family alias must fail");
+                assert!(error.to_string().contains("crates.io family"), "{error:#}");
+                assert!(!state_dir.exists());
+            }
         });
     }
 
@@ -9368,6 +9409,23 @@ mod tests {
         assert!(
             msg.contains(&ws.plan.plan_id),
             "err should reference current plan_id: {msg}"
+        );
+    }
+
+    #[test]
+    fn gate_refuses_a_pass_for_a_different_rehearsal_registry() {
+        let td = tempdir().expect("tempdir");
+        let ws = planned_workspace(td.path(), "http://127.0.0.1:1".into());
+        let mut opts = default_opts(PathBuf::from(".shipper"));
+        opts.rehearsal_registry = Some("other-rehearsal".into());
+        write_rehearsal_receipt(td.path(), &ws.plan.plan_id, true);
+
+        let err =
+            rehearsal::enforce_gate(&ws, &opts, td.path(), &mut CollectingReporter::default())
+                .expect_err("another registry cannot satisfy this gate");
+        assert!(
+            err.to_string().contains("different rehearsal registry"),
+            "{err:#}"
         );
     }
 

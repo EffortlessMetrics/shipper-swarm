@@ -1,5 +1,6 @@
 """Verify packaged Shipper executables and their retained native smoke receipts.
 
+Source mode binds the checkout before any release validator or worker runs.
 Smoke mode runs only the archive's extracted executable on its matching host.
 Aggregate mode consumes those native receipts; it does not emulate other hosts.
 No network, registry operation, credentials, or signing is involved.
@@ -358,15 +359,21 @@ def aggregate(artifacts, sha, tree, version, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["smoke", "aggregate"])
+    parser.add_argument("mode", choices=["source", "smoke", "aggregate"])
     parser.add_argument("--approved-sha", required=True)
     parser.add_argument("--approved-tree", required=True)
-    parser.add_argument("--approved-version", required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--approved-version")
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--target", choices=TARGETS)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--artifacts", type=Path)
     args = parser.parse_args()
+    if args.mode == "source":
+        lock = source_identity(args.approved_sha, args.approved_tree)
+        print(f"PASS: verified tracked checkout and Cargo.lock SHA-256 {lock}")
+        return
+    if args.approved_version is None or args.output is None:
+        parser.error("smoke and aggregate require --approved-version and --output")
     common = (args.approved_sha, args.approved_tree, args.approved_version, args.output)
     if args.mode == "smoke":
         require(args.archive is not None and args.target is not None, "smoke requires --archive and --target")

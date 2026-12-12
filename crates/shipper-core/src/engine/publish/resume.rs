@@ -8,6 +8,34 @@ use crate::types::{
     EventType, PackageProgress, PackageState, PlannedPackage, PublishEvent, RuntimeOptions,
 };
 
+/// Admission and finalization must agree on the scheduler's selected scope.
+/// A parallel target selects its entire dependency level.
+pub(in crate::engine) fn selected_package_keys(
+    plan: &crate::types::ReleasePlan,
+    resume_from: Option<&str>,
+    parallel: bool,
+) -> Result<std::collections::BTreeSet<String>> {
+    let key = |package: &crate::types::PlannedPackage| {
+        crate::runtime::execution::pkg_key(&package.name, &package.version)
+    };
+    Ok(if parallel {
+        let levels = plan.group_by_levels();
+        let start = crate::engine::parallel::parallel_resume_start_level(&levels, resume_from)
+            .ok_or_else(|| anyhow::anyhow!("validated resume target has no publish level"))?;
+        levels
+            .iter()
+            .skip(start)
+            .flat_map(|level| level.packages.iter().map(key))
+            .collect()
+    } else {
+        plan.packages
+            .iter()
+            .skip_while(|package| resume_from.is_some_and(|name| package.name != name))
+            .map(key)
+            .collect()
+    })
+}
+
 pub(in crate::engine) enum ResumeGate {
     Publish,
     Skip,
@@ -58,21 +86,28 @@ pub(in crate::engine) fn record_terminal_resume_skip_event(
     events_path: &std::path::Path,
     event_log: &mut events::EventLog,
 ) -> Result<()> {
+    event_log.record(terminal_resume_skip_event(progress, pkg_label));
+    event_log.write_to_file(events_path)?;
+    event_log.clear();
+    Ok(())
+}
+
+pub(super) fn terminal_resume_skip_event(
+    progress: &PackageProgress,
+    pkg_label: &str,
+) -> PublishEvent {
     let short = short_state(&progress.state);
 
     // #125: explicitly record resume's "state already terminal, trusting it"
     // decision so events.jsonl stays legible even though historical receipt
     // shape excludes already-terminal packages in the resume path.
-    event_log.record(PublishEvent {
+    PublishEvent {
         timestamp: Utc::now(),
         event_type: EventType::PackageSkipped {
             reason: format!("resume: state already {short}"),
         },
         package: pkg_label.to_string(),
-    });
-    event_log.write_to_file(events_path)?;
-    event_log.clear();
-    Ok(())
+    }
 }
 
 #[cfg(test)]

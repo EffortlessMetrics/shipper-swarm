@@ -156,7 +156,57 @@ pub(crate) fn verify_controlled_stop_consistency(
     else {
         bail!("authoritative event tail is not a controlled NotPublished stop");
     };
-    let Some(progress) = state.packages.get(&last.package) else {
+    verify_controlled_stop_packages(state, reconciliation_report, &last.package)
+}
+
+/// An admitted run may stop at a precheck before spending any additional
+/// attempts. Identify a real exhausted attempt that still owns the stop,
+/// including a peer that exhausted its budget in this parallel wave.
+/// A failed probe alone cannot establish NotPublished or justify a marker.
+pub(crate) fn unresolved_exhausted_stop(
+    events_path: &Path,
+    state: &ExecutionState,
+    report: Option<&ReconciliationReport>,
+) -> Result<Option<String>> {
+    // Select the candidate independently of its report. A pending worker
+    // in ordinary backoff can mask the run-wide event predicate, but cannot
+    // excuse lost evidence for a different, exhausted package.
+    let log = EventLog::read_from_file(events_path)?;
+    let postures = recovery_postures(&log);
+    let Some((package, _)) = state.packages.iter().find(|(package, progress)| {
+        matches!(
+            postures.get(package.as_str()),
+            Some(Posture::RetryableAbsent)
+        ) && matches!(
+            progress.state,
+            PackageState::Failed {
+                class: ErrorClass::Retryable,
+                ..
+            }
+        ) && state.attempt_history.iter().any(|detail| {
+            detail.package == progress.name
+                && detail.version == progress.version
+                && detail.attempt == progress.attempts
+                && detail.max_attempts > 0
+                && detail.attempt == detail.max_attempts
+                && detail.next_attempt_at.is_none()
+        })
+    }) else {
+        return Ok(None);
+    };
+    let report = report.context("an exhausted stop requires retained reconciliation")?;
+    verify_reconciliation_record_identities(report)?;
+    verify_unfinished_consistency(events_path, state, Some(report))?;
+    verify_controlled_stop_packages(state, Some(report), package)?;
+    Ok(Some(package.clone()))
+}
+
+fn verify_controlled_stop_packages(
+    state: &ExecutionState,
+    reconciliation_report: Option<&ReconciliationReport>,
+    package: &str,
+) -> Result<()> {
+    let Some(progress) = state.packages.get(package) else {
         bail!("controlled-stop package is absent from state");
     };
     if !matches!(
@@ -182,7 +232,7 @@ pub(crate) fn verify_controlled_stop_consistency(
         bail!("controlled stop retains a latest StillUnknown reconciliation outcome");
     }
     let latest_retry_allowed = |package: &str| latest_retry_allowed(report, package);
-    if !latest_retry_allowed(&last.package) {
+    if !latest_retry_allowed(package) {
         bail!("controlled-stop package lacks latest NotPublished retry evidence");
     }
     for (package, package_progress) in &state.packages {
@@ -219,7 +269,7 @@ fn latest_retry_allowed(report: &ReconciliationReport, package: &str) -> bool {
         })
 }
 
-fn verify_reconciliation_record_identities(report: &ReconciliationReport) -> Result<()> {
+pub(crate) fn verify_reconciliation_record_identities(report: &ReconciliationReport) -> Result<()> {
     for record in &report.records {
         let expected_package = format!("{}@{}", record.name, record.version);
         if record.package != expected_package {
@@ -265,25 +315,17 @@ pub(crate) fn has_not_published_retryable_posture(
     saw_retryable
 }
 
-/// Recognize a possible controlled stop independently of derived state/report
-/// identities. This only selects the full consistency validator; it never
-/// authorizes a retry or manufactures reconciliation evidence.
-///
-/// The pair must belong to the same package's latest unresolved attempt.
-/// Informational run/package starts preserve it; actual attempts and outcomes
-/// supersede it, and a finished execution retires history. Other unresolved
-/// failure or upload postures retain their existing recovery owner, matching
-/// parallel aggregation where ordinary blockers and StillUnknown outrank this
-/// stop.
-pub(crate) fn has_current_not_published_retryable_failure(events_path: &Path) -> Result<bool> {
-    #[derive(Clone, Copy)]
-    enum Posture {
-        ReconciledAbsent,
-        RetryableAbsent,
-        OtherRecovery,
-    }
+#[derive(Clone, Copy)]
+enum Posture {
+    ReconciledAbsent,
+    RetryableAbsent,
+    OtherRecovery,
+}
 
-    let log = EventLog::read_from_file(events_path)?;
+// Track each package separately. A peer with an ordinary retry in backoff
+// can be Pending in the verified projection while its last failure still
+// counts as OtherRecovery for event-only admission.
+fn recovery_postures(log: &EventLog) -> BTreeMap<&str, Posture> {
     let mut packages = BTreeMap::new();
     for event in log.all_events() {
         let key = event.package.as_str();
@@ -325,6 +367,110 @@ pub(crate) fn has_current_not_published_retryable_failure(events_path: &Path) ->
             _ => {}
         }
     }
+    packages
+}
+
+/// A mixed wave can have a retryable absence alongside an unresolved
+/// upload or an ordinary error. Neither worker can retire its peer.
+pub(crate) fn retryable_absence_keys(log: &EventLog) -> BTreeSet<&str> {
+    recovery_postures(log)
+        .into_iter()
+        .filter_map(|(key, posture)| matches!(posture, Posture::RetryableAbsent).then_some(key))
+        .collect()
+}
+
+/// A report has no attempt numbers. A later ordinary failure can
+/// supersede one package's absence while a different package still owns
+/// its confirmed absence. Never waive the marker for that peer alone.
+pub(crate) fn has_superseding_retry(
+    log: &EventLog,
+    state: &ExecutionState,
+    unresolved: &BTreeSet<&str>,
+) -> bool {
+    let mut ordinary = false;
+    for (key, progress) in &state.packages {
+        if matches!(
+            progress.state,
+            PackageState::Failed {
+                class: ErrorClass::Retryable,
+                ..
+            }
+        ) && !unresolved.contains(key.as_str())
+        {
+            if !newer_retry_failed(log, key, progress.attempts) {
+                return false;
+            }
+            ordinary = true;
+        }
+    }
+    ordinary
+}
+
+/// Require a numbered attempt, its absence, a later numbered attempt
+/// and its retryable failure. A package start alone proves nothing.
+/// Use the same no-launch witness as replay and upload admission.
+fn newer_retry_failed(log: &EventLog, key: &str, attempts: u32) -> bool {
+    use super::upload_evidence::UploadWitness;
+
+    let mut attempted = None;
+    let mut absent_at = None;
+    let mut retried = false;
+    let mut witness = UploadWitness::default();
+    for event in log.all_events().iter().filter(|event| event.package == key) {
+        let previous = witness;
+        witness = witness.observe(&event.event_type);
+        let newer = attempted == Some(attempts) && absent_at.is_some_and(|n| n < attempts);
+        match &event.event_type {
+            EventType::PackageAttempted { attempt, .. } => {
+                attempted = Some(*attempt);
+                retried = false;
+            }
+            EventType::PublishReconciled {
+                outcome: ReconciliationOutcome::NotPublished { .. },
+            } => {
+                absent_at = attempted;
+                retried = false;
+            }
+            EventType::PackageFailed {
+                class: ErrorClass::Retryable,
+                ..
+            } => retried = newer,
+            EventType::PackageNotLaunched { attempt, .. } => {
+                retried = newer
+                    && *attempt == attempts
+                    && matches!(
+                        (previous, witness),
+                        (UploadWitness::Attempted { .. }, UploadWitness::NotLaunched(number)) if number == attempts
+                    );
+            }
+            EventType::PublishReconciling { .. }
+            | EventType::PublishReconciled { .. }
+            | EventType::PackageUploaded
+            | EventType::PackageFailed { .. }
+            | EventType::PackageSkipped { .. }
+            | EventType::PackagePublished { .. } => {
+                absent_at = None;
+                retried = false;
+            }
+            _ => {}
+        }
+    }
+    retried
+}
+
+/// Recognize a possible controlled stop independently of derived state/report
+/// identities. This only selects the full consistency validator; it never
+/// authorizes a retry or manufactures reconciliation evidence.
+///
+/// The pair must belong to the same package's latest unresolved attempt.
+/// Informational run/package starts preserve it; actual attempts and outcomes
+/// supersede it, and a finished execution retires history. Other unresolved
+/// failure or upload postures retain their existing recovery owner, matching
+/// parallel aggregation where ordinary blockers and StillUnknown outrank this
+/// stop.
+pub(crate) fn has_current_not_published_retryable_failure(events_path: &Path) -> Result<bool> {
+    let log = EventLog::read_from_file(events_path)?;
+    let packages = recovery_postures(&log);
     Ok(packages
         .values()
         .any(|posture| matches!(posture, Posture::RetryableAbsent))

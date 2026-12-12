@@ -273,6 +273,8 @@ fn spawn_index_readiness_registry(crate_name: &str, version: &str) -> TestRegist
     );
 
     let handle = thread::spawn(move || {
+        // The version appears only after the precheck and fake upload.
+        let mut index_reads = 0;
         for _ in 0..10 {
             let req = match server.recv_timeout(Duration::from_secs(30)) {
                 Ok(Some(req)) => req,
@@ -282,7 +284,12 @@ fn spawn_index_readiness_registry(crate_name: &str, version: &str) -> TestRegist
             let (status, body) = if req.url() == api_path {
                 (404, "{}".to_string())
             } else if req.url() == index_path {
-                (200, index_body.clone())
+                index_reads += 1;
+                if index_reads == 1 {
+                    (404, String::new())
+                } else {
+                    (200, index_body.clone())
+                }
             } else {
                 (404, "{}".to_string())
             };
@@ -293,7 +300,11 @@ fn spawn_index_readiness_registry(crate_name: &str, version: &str) -> TestRegist
                     Header::from_bytes("Content-Type", "application/json").expect("header"),
                 );
             req.respond(resp).expect("respond");
+            if index_reads == 2 {
+                break;
+            }
         }
+        assert_eq!(index_reads, 2, "precheck and post-upload index reads");
     });
 
     TestRegistry { base_url, handle }
@@ -644,6 +655,115 @@ mod resumability {
 
 mod readiness_modes {
     use super::*;
+
+    #[test]
+    fn inconclusive_precheck_preserves_the_selected_readiness_method_in_retry_guidance() {
+        for method in ["index", "both"] {
+            for format in ["json", "text"] {
+                let td = tempdir().expect("tempdir");
+                create_single_crate_workspace(td.path());
+                let bin = td.path().join("fake-bin");
+                fs::create_dir_all(&bin).unwrap();
+                create_fake_cargo_proxy(&bin);
+                let cargo = bin.join(if cfg!(windows) { "cargo.cmd" } else { "cargo" });
+                let registry = spawn_registry(vec![503], 4);
+                let expected = format!("--readiness-method {method}");
+                for command in ["publish", "resume"] {
+                    let result = loopback_shipper_cmd()
+                        .current_dir(td.path())
+                        .args(["--api-base", &registry.base_url, "--allow-dirty"])
+                        .args(["--readiness-method", method, "--readiness-timeout", "0ms"])
+                        .args(["--state-dir", ".shipper", "--format", format, command])
+                        .env(
+                            "REAL_CARGO",
+                            std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()),
+                        )
+                        .env("SHIPPER_CARGO_BIN", &cargo)
+                        .env("SHIPPER_FAKE_PUBLISH_EXIT", "1")
+                        .assert()
+                        .failure();
+                    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+                    assert!(stderr.contains("inconclusive before upload"), "{stderr}");
+                    assert!(stderr.contains(&expected), "{stderr}");
+                    assert!(!stderr.contains("run `shipper resume`"), "{stderr}");
+                    assert!(!stderr.contains("--force-resume"), "{stderr}");
+                    if command == "publish" && format == "json" {
+                        let report: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+                        assert_eq!(report["category"], "registry_unreachable");
+                        assert!(report["safe_to_rerun"]["value"].is_null());
+                        assert!(
+                            report["next_action"]["reason"]
+                                .as_str()
+                                .unwrap()
+                                .contains(&expected)
+                        );
+                    }
+                    let events =
+                        fs::read_to_string(td.path().join(".shipper/events.jsonl")).unwrap();
+                    assert!(!events.contains("package_attempted"));
+                }
+                registry.join();
+            }
+        }
+    }
+
+    #[test]
+    fn failed_stop_evidence_requires_inspection_and_preserves_the_probe_method() {
+        let td = tempdir().unwrap();
+        create_single_crate_workspace(td.path());
+        let bin = td.path().join("fake-bin");
+        fs::create_dir_all(&bin).unwrap();
+        create_fake_cargo_proxy(&bin);
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr());
+        let report_path = td.path().join(".shipper/reconciliation.json");
+        let worker = thread::spawn(move || {
+            for _ in 0..2 {
+                let request = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                // The retained report becomes unreadable after admission.
+                fs::write(&report_path, b"private payload").unwrap();
+                request
+                    .respond(Response::from_string("{}").with_status_code(503))
+                    .unwrap();
+            }
+        });
+        let result = loopback_shipper_cmd()
+            .current_dir(td.path())
+            .args([
+                "--api-base",
+                &base,
+                "--allow-dirty",
+                "--readiness-method",
+                "both",
+            ])
+            .args(["--readiness-timeout", "0ms", "--format", "json", "publish"])
+            .env(
+                "REAL_CARGO",
+                std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()),
+            )
+            .env(
+                "SHIPPER_CARGO_BIN",
+                bin.join(if cfg!(windows) { "cargo.cmd" } else { "cargo" }),
+            )
+            .env("SHIPPER_FAKE_PUBLISH_EXIT", "1")
+            .assert()
+            .failure();
+        worker.join().unwrap();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        let report: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+        assert_eq!(report["category"], "state_conflict");
+        assert_eq!(report["safe_to_rerun"]["value"], false);
+        assert_eq!(report["next_action"]["kind"], "inspect_events");
+        assert!(stderr.contains("--readiness-method both"));
+        assert!(stderr.contains("inconclusive before upload"));
+        assert!(!stderr.contains("private payload"));
+        let events = fs::read_to_string(td.path().join(".shipper/events.jsonl")).unwrap();
+        assert!(!events.contains("package_attempted"));
+        assert!(!td.path().join(".shipper/receipt.json").exists());
+    }
 
     // Scenario: Index readiness mode accepts published version from sparse metadata
     #[test]

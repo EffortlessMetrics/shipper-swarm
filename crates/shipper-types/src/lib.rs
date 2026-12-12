@@ -297,6 +297,10 @@ pub enum VerifyMode {
 
 /// Method for verifying crate visibility after publishing.
 ///
+/// Before publishing pending or retryable work, enabled index checks
+/// supplement the existing API safeguard. This includes retries after
+/// backoff. Either source can prevent a duplicate upload.
+///
 /// After a crate is published, Shipper can verify it becomes visible on
 /// the registry before proceeding. This catches issues like propagation
 /// delays or rejected publishes that Cargo might not report immediately.
@@ -312,33 +316,19 @@ pub enum VerifyMode {
 /// // Accurate: check the sparse index directly
 /// let index = ReadinessMethod::Index;
 ///
-/// // Reliable: check both (slowest)
+/// // Accept a positive result from either source
 /// let both = ReadinessMethod::Both;
 /// ```
-///
-/// # Performance
-///
-/// - `Api`: ~1-2 requests per crate (fastest)
-/// - `Index`: ~10-50 requests per crate (slower, most accurate)
-/// - `Both`: Combines both methods (slowest, most reliable)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadinessMethod {
-    /// Check crates.io HTTP API (default, fast)
-    ///
-    /// Makes HTTP requests to the registry's API to check if the
-    /// version is visible. Fast but may not catch all edge cases.
+    /// Query the registry HTTP API (default).
     #[default]
     Api,
-    /// Check sparse index (slower, more accurate)
-    ///
-    /// Downloads and checks the sparse index for the crate.
-    /// More accurate than API but requires more requests.
+    /// Check the sparse index for the requested version.
     Index,
-    /// Check both (slowest, most reliable)
-    ///
-    /// Uses both API and index methods, only passing if both
-    /// confirm visibility. Most reliable but slowest.
+    /// Either source can establish visibility. Both must establish absence
+    /// in the same poll. `prefer_index` changes the query order only.
     Both,
 }
 
@@ -386,8 +376,8 @@ pub enum ReadinessMethod {
 pub struct ReadinessConfig {
     /// Enable readiness checks
     ///
-    /// When disabled, Shipper will not verify crate visibility after
-    /// publishing. This speeds up publishing but may miss failures.
+    /// Disabling polling leaves the single API check in place for
+    /// reconciliation and the best-effort API precheck for pending work.
     pub enabled: bool,
     /// Method for checking version visibility
     pub method: ReadinessMethod,
@@ -1833,6 +1823,7 @@ pub enum EventType {
     RehearsalPackagePublished {
         name: String,
         version: String,
+        #[serde(deserialize_with = "deserialize_rehearsal_millis")]
         duration_ms: u128,
     },
     RehearsalPackageFailed {
@@ -1865,6 +1856,7 @@ pub enum EventType {
     RehearsalSmokeCheckSucceeded {
         name: String,
         version: String,
+        #[serde(deserialize_with = "deserialize_rehearsal_millis")]
         duration_ms: u128,
     },
     RehearsalSmokeCheckFailed {
@@ -1952,6 +1944,15 @@ pub enum EventType {
     PreflightComplete {
         finishability: Finishability,
     },
+}
+
+// Serde buffers internally tagged variants and cannot replay a u128 directly.
+// Decode elapsed milliseconds as a JSON integer and widen without changing
+// the public fields or the event format.
+fn deserialize_rehearsal_millis<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u128, D::Error> {
+    u64::deserialize(deserializer).map(u128::from)
 }
 
 /// Why the engine deliberately stopped before receipt finalization.
@@ -3261,6 +3262,28 @@ mod tests {
     }
 
     // ===== EventType serde =====
+
+    #[test]
+    fn rehearsal_durations_replay_from_numeric_json() {
+        for kind in [
+            "rehearsal_package_published",
+            "rehearsal_smoke_check_succeeded",
+        ] {
+            for millis in ["0", "11", "18446744073709551615"] {
+                let json = format!(
+                    r#"{{"type":"{kind}","name":"demo","version":"0.1.0","duration_ms":{millis}}}"#
+                );
+                let event: EventType = serde_json::from_str(&json).expect("replay rehearsal");
+                assert_eq!(serde_json::to_string(&event).unwrap(), json);
+            }
+            for invalid in ["-1", "3.5", r#""11""#, "null", "18446744073709551616"] {
+                let json = format!(
+                    r#"{{"type":"{kind}","name":"demo","version":"0.1.0","duration_ms":{invalid}}}"#
+                );
+                assert!(serde_json::from_str::<EventType>(&json).is_err(), "{json}");
+            }
+        }
+    }
 
     #[test]
     fn event_type_preflight_variants_roundtrip() {

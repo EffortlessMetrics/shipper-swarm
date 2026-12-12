@@ -302,16 +302,25 @@ RELEASE_TREE=$(git rev-parse origin/main^{tree})
 Record an immutable release-workflow ref and its definition SHA in the release
 record. If the GitHub CLI accepts the approved commit as a workflow ref, use
 `RELEASE_SHA`; otherwise use a protected release-preparation tag and record its
-definition SHA before dispatching.
+definition SHA before dispatching. In both cases the workflow definition,
+event commit and approved source must resolve to the same commit. A protected
+preparation tag must point at that commit.
 
 The protected `release` environment in `EffortlessMetrics/shipper` must carry
 the approved identity handoff as `SHIPPER_APPROVED_RELEASE_VERSION`,
 `SHIPPER_APPROVED_RELEASE_SHA`, `SHIPPER_APPROVED_RELEASE_TREE`,
 `SHIPPER_APPROVAL_RECORD_REF`, `SHIPPER_APPROVAL_RECORD_SHA`,
 `SHIPPER_APPROVED_REGISTRY`, and `SHIPPER_APPROVED_AUTH_POSTURE`. These are
-release metadata, not credentials. The workflow identity gate rejects missing
-values and validates tag, version, source SHA, source tree, current main,
-13-package graph, changelog date, and reviewed release notes.
+release metadata. Each must be a single nonblank line. Manual inputs can only
+confirm those values. They cannot supply a missing approval or redirect the
+checkout. The gate checks the definition and event before checkout, verifies
+the checked-out SHA and tree, then compares the tracked files and lockfile
+with the approved Git objects before running Cargo. The identity validator
+ignores inherited Git directory and index settings. It checks the version,
+13-package graph and reviewed release notes. Tag runs also check the tag,
+its actual date, the changelog date and current main. The reversible proof,
+publication, rehearsal, resume and GitHub Release jobs independently recheck
+their own checkout before using it.
 
 Accept the identity-gate result only when the workflow definition and `xtask`
 validator came from the recorded immutable `WORKFLOW_REF`/`WORKFLOW_SHA` pair;
@@ -342,6 +351,7 @@ esac
 WORKFLOW_REF=<recorded-immutable-release-workflow-ref>
 WORKFLOW_SHA=<recorded-release-workflow-definition-sha>
 test "$(git rev-parse "$WORKFLOW_REF^{commit}")" = "$WORKFLOW_SHA"
+test "$WORKFLOW_SHA" = "$RELEASE_SHA"
 
 gh workflow run release.yml \
   --repo EffortlessMetrics/shipper \
@@ -371,8 +381,11 @@ gh workflow run release.yml \
 ```
 
 - [ ] The identity gate passes on the exact approved source and retains its sanitized record.
-- [ ] The reversible release proof gate passes on the same source SHA/tree.
-- [ ] Rehearsal passes on `RELEASE_SHA` and its artifacts are retained.
+- [ ] The binaries run passes the reversible release proof gate on the same source SHA/tree before tagging. The gate runs again at tag time.
+- [ ] No workspace `.shipper.toml` is present. Before authentication, `cargo xtask verify-release-plan` confirms the crates.io API, index and approved package set. The plan and identity digests must remain unchanged through preflight.
+- [ ] Rehearsal passes on `RELEASE_SHA` using the approved authentication posture. Retain the plan, `preflight.json` and `preflight_workspace_verify.txt`.
+- [ ] `cargo xtask verify-release-preflight` confirms a proven result for all 13 existing crates at the approved version in plan order, with successful ownership reads and a fresh workspace dry run. A completed CLI report alone is insufficient. Check trusted-publisher registration separately for each crate.
+- [ ] For a version already visible on the registry, inspect retained state and follow approved recovery. Do not start another fresh train.
 - [ ] Four-target binary matrix passes on `RELEASE_SHA` using matching operating-system runners.
 - [ ] Binary builds use `--locked` and the approved tracked source and `Cargo.lock` remain unchanged.
 - [ ] Every actual archive is extracted and its executable passes exact-version, primary-help, and offline tiny-workspace plan checks on its matching native host.
@@ -381,6 +394,8 @@ gh workflow run release.yml \
 - [ ] `verify-binaries` independently validates every uploaded archive's source SHA/tree, target, retention metadata, checksum, executable payload, and matching successful native receipt; missing or skipped proof fails the gate.
 - [ ] Synthetic regression fixtures are not counted as native Shipper qualification; all four actual release-candidate archives have current native evidence.
 - [ ] Binary checksums and artifacts are retained and unexpired through publication.
+- [ ] Follow [the archive approval procedure](../release-runbook.md#approve-the-retained-archives) on the exact authority commit. Retain the verified manifest outside the checkout. Review the six artifact IDs and digests, producing jobs, expiry times and all 16 file hashes against the selected binaries dispatch.
+- [ ] An authorized reviewer records the exact run ID, attempt and manifest SHA-256. The protected release environment's `SHIPPER_APPROVED_BINARY_SET` matches that decision. No rerun or unavailable evidence supersedes it.
 - [ ] Interruption/upload and download/resume evidence is current for the approved SHA or an explicitly unchanged execution tree.
 - [ ] Auth evidence identifies Trusted Publishing, fallback configuration/use, and selected source without exposing token material.
 - [ ] Rehearsal and binary-only runs cannot publish crates or create a GitHub Release.
@@ -410,7 +425,7 @@ git push origin "v$VERSION"
 - [ ] Tag does not already exist.
 - [ ] Tag points exactly to `RELEASE_SHA`.
 - [ ] The tag push occurs only in `EffortlessMetrics/shipper`.
-- [ ] Tag-time publication is gated by the approved identity, reversible proof, and all four successful binaries.
+- [ ] Tag-time publication is gated by the approved identity, reversible proof, all four fresh native checks and successful staging of the separately approved dispatch archives. Rebuilds cannot replace the approved files.
 - [ ] The GitHub Release is bound to `RELEASE_NOTES_v<version>.md`; generated notes are not its authority.
 - [ ] Each exact `name@<version>` is verified before publication; the public install smoke is recorded in Section I after publication.
 - [ ] Publish workflow run ID is recorded above.
@@ -441,20 +456,48 @@ Stop the train when any of these occurs:
 
 Do not blind-retry an ambiguous publish. Reconcile registry truth first. If the workflow is interrupted, use the retained `.shipper` artifact and the release workflow's `mode=resume` path. Resume requires `state.json`, the event/receipt evidence, and the matching `.shipper/release-identity.json`; it rejects a different source/version/tree/registry/auth posture. Record both the source artifact run and the resume run.
 
-Both publication and continuation upload `shipper-state-final` within their own
-run. For each new resume dispatch, set `artifact_run_id` to the immediately prior
-publish or resume run that retained valid evidence, and record the selected
-immutable artifact ID from the job summary. Selection rejects a missing, expired,
-ambiguous or wrong-run artifact; it never silently falls back to the original
-publication. A successful resume still requires section I's public-release
-verification and finalization.
+### Approve the immediate recovery checkpoint
+
+1. Reconcile the latest interrupted run with the registry. Review its
+   `shipper-state-final` archive, journal prefix, cumulative attempts and
+   source identity. Stop on newer unresolved activity, a missing archive or
+   uncertain uploads. An earlier run can share the same source and plan.
+2. Record the producing run ID, attempt number, immutable artifact ID and
+   SHA-256 of the **archive** in the independent release record. Compare the
+   archive digest with GitHub and the producer's summary. Compare the run,
+   attempt, workflow event, source and job with `auth-evidence.json`. Preserve
+   this record outside the restored state.
+3. The release authority sets the protected `release` environment variable
+   `SHIPPER_APPROVED_RESUME_PREDECESSOR` to the reviewed value in the form
+   `RUN_ID:ATTEMPT:ARTIFACT_ID:sha256:64_LOWERCASE_HEX_DIGITS:MAX_ATTEMPTS`.
+   Append the explicitly approved cumulative per-crate limit to the producer's
+   checkpoint string. This positive integer includes previous attempts and
+   applies to every package. For a retryable failure at attempt 12, a reviewed
+   ceiling of 13 allows one more attempt on that crate. Never increase the
+   limit automatically. Set `artifact_run_id` to that same run ID in a new
+   `mode=resume` dispatch. Publication and resume share one concurrency group.
+   Do not rerun a publication or resume job or queue another continuation.
+4. The job checks the approved run, attempt, workflow, repository, source,
+   artifact ID and digest before download. It checks the paginated repository
+   listing for a newer or simultaneous checkpoint on the same source, even
+   when the old approval still matches. It rejects missing, expired or
+   ambiguous evidence without choosing a replacement. It enforces archive
+   integrity and checks the producer receipt and remaining retry budget before
+   recovery invokes Cargo. If setup fails before Shipper is invoked, no new
+   checkpoint is created. A runner loss may prevent any upload. Treat partial
+   evidence as an investigation record and stop.
+5. Retire the approval after use. A second interruption needs a fresh review
+   and the **new** checkpoint. The listing cannot establish what happened
+   after a lost, deleted or never-uploaded checkpoint. Verify that the
+   restored journal retains the full predecessor prefix and cumulative attempts.
+   Successful resume still requires section I verification and finalization.
 
 ## I. Post-release verification and backfill
 
 - [ ] All 13 crate versions are visible on crates.io.
 - [ ] `cargo install shipper --version <version> --locked` succeeds from crates.io.
 - [ ] Installed binary reports the expected version and primary help surfaces work.
-- [ ] GitHub Release exists with the four expected binary artifacts and checksums.
+- [ ] Download the four GitHub Release archives and all sidecars. Compare every file to the independently retained manifest with `reviewed_binaries.py verify` as in [the runbook](../release-runbook.md#10-verify-and-close-the-release). Check the complete asset listing and final state separately.
 - [ ] Final `.shipper` state, event log, receipt, plan, preflight, and auth evidence are retained.
 - [ ] Release readiness record is updated with tag, run IDs, artifacts, and any bounded carry-over.
 - [ ] No credential value appears in logs or committed evidence.

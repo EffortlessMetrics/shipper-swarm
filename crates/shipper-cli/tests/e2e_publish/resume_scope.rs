@@ -784,3 +784,73 @@ fn resume_scope_durable_oracle_rejects_deleted_receipts_missing_state_and_false_
     fixture.assert_no_publish();
     Ok(())
 }
+
+#[test]
+#[serial_test::serial]
+fn resume_scope_partial_then_controlled_stop_is_recoverable() -> Result<()> {
+    for parallel in [false, true] {
+        // beta is visible. alpha's ambiguous exit is confirmed absent. On
+        // the subsequent complete resume alpha has become visible too.
+        let registry = spawn_bounded_registry(vec![200, 404, 404, 200], 4);
+        let fixture = ScopeFixture::new(&registry.base_url, true)?;
+        let command = |ceiling: &str| {
+            let mut cmd = fixture.command(parallel, true);
+            cmd.args(["--max-attempts", ceiling, "--base-delay", "0ms"])
+                .env("SHIPPER_FAKE_PUBLISH_EXIT", "1")
+                .env("SHIPPER_FAKE_PUBLISH_STDERR", "ambiguous transport close");
+            cmd
+        };
+        let partial = command("1")
+            .args(["--resume-from", "beta", "publish"])
+            .output()?;
+        ensure!(partial.status.code() == Some(2), "{partial:?}");
+        let prior = fs::read(fixture.state_dir.join("receipt.json"))?;
+
+        let stop = command("1").arg("resume").output()?;
+        ensure!(stop.status.code() == Some(1), "{stop:?}");
+        let events = fs::read(fixture.state_dir.join("events.jsonl"))?;
+        ensure!(String::from_utf8_lossy(&events).contains("execution_stopped"));
+        ensure!(
+            !fixture.state_dir.join("receipt.json").exists(),
+            "stopped invocation {stop:?}"
+        );
+        let archived = fs::read_dir(&fixture.state_dir)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("receipt.prior.")
+            })
+            .context("retained partial receipt")?
+            .path();
+        ensure!(fs::read(&archived)? == prior);
+        let stopped = fixture.status()?;
+        ensure!(
+            stopped["outcome"]["safe_to_resume"]["value"] == true,
+            "{stopped}"
+        );
+        ensure!(stopped["outcome"]["next_action"]["kind"] == "resume");
+
+        let refused = command("2")
+            .args(["--resume-from", "beta", "resume"])
+            .output()?;
+        ensure!(refused.status.code() == Some(1), "{refused:?}");
+        ensure!(String::from_utf8_lossy(&refused.stderr).contains("remove --resume-from"));
+        ensure!(fs::read(fixture.state_dir.join("events.jsonl"))? == events);
+        ensure!(
+            !fixture.state_dir.join("receipt.json").exists(),
+            "refused {refused:?}"
+        );
+
+        let complete = command("2").arg("resume").output()?;
+        ensure!(complete.status.success(), "{complete:?}");
+        registry.finish(Duration::from_secs(2))?;
+        ensure!(fixture.read("receipt.json")?["execution_result"] == "success");
+        ensure!(fixture.status()?["outcome"]["next_action"]["kind"] == "none_complete");
+        ensure!(fs::read(archived)? == prior);
+        ensure!(read_publish_log(&fixture.cargo_log).len() == 1);
+    }
+    Ok(())
+}

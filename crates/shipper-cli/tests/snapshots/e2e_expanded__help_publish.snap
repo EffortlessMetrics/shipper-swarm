@@ -97,7 +97,7 @@ Options:
           Poll interval for checking registry visibility (default: 5s)
 
       --readiness-method <READINESS_METHOD>
-          Readiness check method: api (default, fast), index (slower, more accurate), both (slowest, most reliable)
+          Check visibility with api (default), index, or both. With both, either can confirm a version and both must confirm absence
 
       --readiness-timeout <READINESS_TIMEOUT>
           How long to wait for registry visibility during readiness checks (default: 5m)
