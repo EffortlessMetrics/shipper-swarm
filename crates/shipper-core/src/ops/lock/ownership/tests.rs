@@ -11,6 +11,28 @@ fn bytes(path: &Path) -> Vec<u8> {
     fs::read(path).expect("read retained bytes")
 }
 
+#[test]
+fn cleanup_reservation_preserves_a_replaced_record_and_holds_until_drop() {
+    let dir = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let path = lock_path(dir.path(), Some(other.path()));
+    fs::write(&path, b"unknown predecessor").unwrap();
+    let mut reservation = CleanupReservation::acquire(dir.path(), dir.path(), true).unwrap();
+    assert!(reservation.has_predecessor());
+    assert_eq!(bytes(&path), b"unknown predecessor");
+    fs::write(&path, b"replacement").unwrap();
+    assert!(reservation.finish().is_err());
+    assert_eq!(bytes(&path), b"replacement");
+    drop(reservation);
+    let mut fresh = CleanupReservation::acquire(dir.path(), dir.path(), true).unwrap();
+    fresh.finish().unwrap();
+    assert!(!fresh.has_predecessor());
+    assert!(!path.exists());
+    assert!(LockFile::acquire(dir.path(), Some(dir.path())).is_err());
+    drop(fresh);
+    drop(LockFile::acquire(dir.path(), Some(dir.path())).unwrap());
+}
+
 fn duplicate_ownership(record: &serde_json::Value) -> Vec<u8> {
     let mut base = record.clone();
     base.as_object_mut().unwrap().remove("ownership");

@@ -134,7 +134,7 @@ execution does not define another JSON result envelope.
 | `shipper doctor` | Environment / auth / connectivity diagnostics | No retained state (disposable directory-access probe) |
 | `shipper inspect-events` | View the event log | No |
 | `shipper inspect-receipt` | View the end-of-run receipt | No |
-| `shipper clean` | Clean `.shipper/` state files | Yes (destructive) |
+| `shipper clean` | Clean run evidence in the state directory and immediate registry directories. Retain sparse-index data and guard files. | Yes (destructive) |
 | `shipper yank` | Yank one `crate@version`, or execute a reviewed yank plan — containment, not undo | Yes (events; registry-mutating) |
 | `shipper plan-yank` | Generate a reverse-topological yank plan from a receipt | No (prints the plan) |
 | `shipper fix-forward` | Generate a supersession plan from a receipt marked compromised | No (prints the plan) |

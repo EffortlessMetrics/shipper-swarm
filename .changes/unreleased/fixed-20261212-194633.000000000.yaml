@@ -1,0 +1,6 @@
+kind: fixed
+body: Preserve a publisher's lock record when cleanup refuses another directory. Clean keeps index data and guards even for a registry named cache. Rehearsal installs into a fresh temporary directory so a registry named smoke-install retains its evidence.
+time: 2026-12-12T19:46:33Z
+custom:
+  Audience: Operators
+  Importance: Headline

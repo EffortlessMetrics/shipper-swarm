@@ -235,7 +235,11 @@ clean retains its ordinary corrupt-artifact recovery behavior.
 
 For a multi-registry `clean`, Shipper acquires ownership and checks the base
 state directory and every selected registry directory before deleting state,
-events, receipts, reconciliation reports or caches anywhere in that selection.
+events, receipts or reconciliation reports anywhere in that selection.
+This includes a registry named `cache`. Clean preserves sparse-index data,
+unrelated files and guard files. It reserves each directory without replacing
+the prior publisher record. A successful forced cleanup retires the original
+record only if its bytes still match after the deletion pass.
 A recognized cleanup hold or an unavailable ownership key in any selected
 directory refuses the whole deletion pass, including with `--force` or
 `--keep-receipt`. All acquired owners remain held through the deletion pass.
