@@ -239,8 +239,12 @@ configured budget. An inconclusive final probe can therefore produce
 A positive API or valid sparse-index observation establishes publication.
 With readiness enabled, negative reconciliation evidence requires a successful
 final observation from every configured authority: API `404`, sparse-index `404`, or a fully readable
-index containing valid Cargo semantic versions but not the requested version. In
-`Both` mode both probes must establish absence in the same final poll;
+index containing valid Cargo semantic versions for the requested crate but
+lacking the requested version. A sparse-index record must have the exact
+crate `name` and `vers` to prove presence. Missing and mismatched names
+cannot prove absence. These rules apply to HTTP responses, cache entries
+and the local `index_path` file, including workspace peers sharing a version.
+In `Both` mode both probes must establish absence in the same final poll;
 `prefer_index` changes query order only. Either probe may still establish
 presence while the other is unavailable. Disabled readiness retains its legacy
 single API observation, irrespective of the configured polling method.
@@ -267,8 +271,9 @@ the additive `shipper_registry::ReadinessObservationError` retains the total
 poll count and earlier conclusive evidence for consumers that downcast it.
 `check_index_visibility` now returns errors for unknown observations rather
 than collapsing them to `false`. No event or artifact schema changes are
-required. The permissive `shipper_sparse_index::contains_version` search helper
-retains its existing contract; registry observations use `observe_version`.
+required. The `shipper_sparse_index::contains_version` and `observe_version`
+helpers retain their version-only contracts. Registry readiness and
+reconciliation use `observe_crate_version` with named JSON object fields.
 
 Attempt details are appended to `state.json` through the same event-first
 transition boundary as the matching terminal, reconciliation, or retry event.

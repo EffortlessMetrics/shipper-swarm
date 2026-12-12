@@ -3714,12 +3714,12 @@ mod tests {
             (
                 false,
                 crate::types::ReadinessMethod::Index,
-                r#"{"vers":""}"#,
+                r#"{"name":"demo","vers":""}"#,
             ),
             (
                 true,
                 crate::types::ReadinessMethod::Index,
-                r#"{"vers":"not-a-version"}"#,
+                r#"{"name":"demo","vers":"not-a-version"}"#,
             ),
         ] {
             let td = tempdir().expect("tempdir");

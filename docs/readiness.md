@@ -228,6 +228,15 @@ actual_delay = delay * (1 ± jitter_factor)
 3. Increase the timeout to allow index propagation
 4. Manually update the index: `cargo update`
 
+### Issue: Index records do not match the crate
+
+For HTTP, cached and local sparse-index data, each record needs a `name` and
+a valid Cargo `vers`. Check the spelling and case of the crate name. A local
+`index_path` selects one file. A file for one workspace member cannot prove
+that a second member is present or absent, even if both share a version.
+Use a registry with a sparse-index endpoint for each member or omit the local
+override. Keep the reviewed registry selection and lockfile unchanged.
+
 ### Issue: Custom index path not found
 
 **Symptoms**: Readiness checks fail with "index path not found" error
