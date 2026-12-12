@@ -310,9 +310,12 @@ leaves the upload pending verification. Other packages can still need a
 first upload or a retry. Check the whole plan before resuming with the
 original manifest, registry and state directory.
 
-An `Uploaded` state alone cannot prove Cargo accepted the upload. An
-unresolved attempt for another crate, conflicting evidence or an unknown
-publisher identity on an unfinished run prevents a resume recommendation.
+An `Uploaded` state alone cannot prove Cargo accepted the upload. An older
+acceptance cannot settle a newer attempt. Shipper withholds resume advice
+for unfinished packages outside the plan, conflicting identities, or an
+unfinished run whose publisher may still be live. Encrypted evidence is
+available for [inspection only](state-files.md). Preserve the encrypted
+files and use a workflow that meets your encryption requirements.
 
 Durable status checks each crate version’s ordered reconciliation outcomes
 against the event log.

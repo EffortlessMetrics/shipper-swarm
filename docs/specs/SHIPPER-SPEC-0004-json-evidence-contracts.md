@@ -106,7 +106,11 @@ and controlled-stop checks. Acknowledgement applies only to the exact crate
 version with matching retained state and ordered upload evidence. Resume
 checks its visibility without another Cargo upload. A state-only historical
 count, an attempted command or a modern readiness probe cannot establish
-acknowledgement. No field is added to the envelope. A later conclusive
+acknowledgement. An earlier upload cannot cover a newer unresolved attempt
+or unfinished work outside the plan. Encrypted state and receipts support
+inspection only. An otherwise resumable encrypted run retains
+its status with `safe_to_resume.value` set to `false` and an action of
+`stop_and_investigate`. No field is added to the envelope. A later conclusive
 reconciliation does not excuse an incomplete newer attempt. The action remains
 commandless because this envelope does not encode the complete manifest,
 config, registry, and state-directory invocation context needed for a replayable

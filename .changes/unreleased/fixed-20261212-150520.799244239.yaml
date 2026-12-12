@@ -1,5 +1,5 @@
 kind: fixed
-body: Use the latest reconciliation for each crate version in `status --durable`, retaining the full history. Recommend resume to verify an accepted upload without resubmitting it only when the whole plan's evidence and required stop markers agree.
+body: Use the latest reconciliation for each crate version in `status --durable`, retaining the full history. Resume can verify accepted uploads without submitting them again. Withhold resume advice for incomplete evidence, missing stop markers, omitted unfinished work and encrypted runs.
 time: 2026-12-12T15:05:20.799244239-05:00
 custom:
     Audience: Operators

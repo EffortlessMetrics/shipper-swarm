@@ -110,23 +110,10 @@ pub(in crate::engine) fn reserve_and_admit(
             Some(r) => (Some(r.state), r.projection),
             None => (None, None),
         };
-        // Finalization checks every retained package. A plan override can
-        // acknowledge removed, already complete versions with a resume
-        // skip. It cannot silently turn an unfinished version into success.
-        let mut omitted = Vec::new();
-        if let Some(existing) = state.as_ref() {
-            let planned = super::resume::selected_package_keys(&ws.plan, None, false)?;
-            for (key, progress) in &existing.packages {
-                if !planned.contains(key) {
-                    ensure!(
-                        *key == crate::runtime::execution::pkg_key(&progress.name, &progress.version)
-                        && matches!(progress.state, PackageState::Published | PackageState::Skipped { .. }),
-                        "{key}: restore the original plan to resolve retained work before removing a package"
-                    );
-                    omitted.push((key.clone(), progress.clone()));
-                }
-            }
-        }
+        let omitted = match &state {
+            Some(existing) => completed_omissions(&ws.plan, existing)?,
+            None => Vec::new(),
+        };
         let receipt = PriorReceipt::inspect(state_dir, state.as_ref(), &ws.plan, opts)?;
         Ok((
             reservation,
@@ -139,6 +126,33 @@ pub(in crate::engine) fn reserve_and_admit(
         ))
     })()
     .context(PublishAdmissionError)
+}
+
+// A plan override can acknowledge removed terminal versions with a resume
+// skip. Neither the writer nor status may overlook unfinished versions.
+fn completed_omissions(
+    plan: &ReleasePlan,
+    state: &ExecutionState,
+) -> Result<Vec<(String, PackageProgress)>> {
+    let planned = super::resume::selected_package_keys(plan, None, false)?;
+    let mut omitted = Vec::new();
+    for (key, progress) in &state.packages {
+        ensure!(
+            *key == crate::runtime::execution::pkg_key(&progress.name, &progress.version),
+            "{key}: retained package identity disagrees with its key"
+        );
+        if !planned.contains(key) {
+            ensure!(
+                matches!(
+                    progress.state,
+                    PackageState::Published | PackageState::Skipped { .. }
+                ),
+                "{key}: restore the original plan to resolve retained work before removing a package"
+            );
+            omitted.push((key.clone(), progress.clone()));
+        }
+    }
+    Ok(omitted)
 }
 
 fn load_retained_state(
@@ -269,6 +283,7 @@ pub(crate) fn verify_resume_advice_evidence(
     reconciliation: Option<&ReconciliationReport>,
     observation: &RunObservation,
 ) -> Result<()> {
+    completed_omissions(plan, state)?;
     ensure_upload_checkpoint_is_safe(plan, state, log)?;
     verify_controlled_stop_if_required(state_dir, state, log, reconciliation, observation)?;
     Ok(())
@@ -329,6 +344,14 @@ fn ensure_upload_checkpoint_is_safe(
     log: &events::EventLog,
 ) -> Result<()> {
     let witnesses = UploadWitness::by_package(log);
+    // A conflicting call can also belong to a retained terminal package
+    // no longer selected by the current plan.
+    for (key, witness) in &witnesses {
+        ensure!(
+            !matches!(witness, UploadWitness::ConflictingAttempt),
+            "{key}: retained events show an unresolved Cargo upload after a previous completion or acceptance"
+        );
+    }
 
     for package in &plan.packages {
         let key = crate::runtime::execution::pkg_key(&package.name, &package.version);

@@ -20,6 +20,7 @@ pub(crate) enum UploadWitness {
     Uploaded,
     LegacyUploaded(u32),
     LegacyVisibilityFailed(u32),
+    ConflictingAttempt,
     Terminal,
 }
 
@@ -35,6 +36,9 @@ impl UploadWitness {
 
     pub(crate) fn observe(self, event: &EventType) -> Self {
         match (self, event) {
+            (Self::ConflictingAttempt, EventType::PackageSkipped { .. }) => self,
+            // A skip records prior completion. It cannot settle a newer call.
+            (Self::Terminal, EventType::PackageAttempted { .. }) => Self::ConflictingAttempt,
             (
                 _,
                 EventType::PackagePublished { .. }
@@ -45,6 +49,13 @@ impl UploadWitness {
             ) => Self::Terminal,
             (Self::Terminal, _) => self,
             (_, EventType::PackageUploaded) => Self::Uploaded,
+            // A second Cargo attempt cannot borrow the previous acceptance.
+            // Keep the admission hold through diagnostic and retry events.
+            (
+                Self::Uploaded | Self::LegacyUploaded(_) | Self::LegacyVisibilityFailed(_),
+                EventType::PackageAttempted { .. },
+            ) => Self::ConflictingAttempt,
+            (Self::ConflictingAttempt, _) => self,
             (
                 Self::LegacyUploaded(attempt),
                 EventType::PackageFailed {
@@ -155,6 +166,9 @@ impl UploadWitness {
     ) -> bool {
         if matches!(self, Self::None) {
             return true;
+        }
+        if matches!(self, Self::ConflictingAttempt) {
+            return false;
         }
         let Some(progress) = progress else {
             return false;

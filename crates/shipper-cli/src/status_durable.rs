@@ -91,6 +91,7 @@ struct EvidencePacket {
     unfinished_consistent: Option<bool>,
     resume_evidence_permits_advice: Option<bool>,
     acknowledged: BTreeSet<String>,
+    encrypted: bool,
     controlled_stop_consistent: Option<bool>,
     cleanup_incomplete: bool,
     evidence: Vec<String>,
@@ -215,6 +216,7 @@ fn load_evidence(
         unfinished_consistent,
         resume_evidence_permits_advice,
         acknowledged,
+        encrypted: encryption.enabled,
         controlled_stop_consistent,
         cleanup_incomplete,
         evidence,
@@ -463,6 +465,7 @@ fn classify_unfinished(
 #[derive(Clone, Copy)]
 enum PackagePosture {
     CleanupIncomplete,
+    InspectionOnly,
     Ambiguous,
     PermanentBlocker,
     Resumable,
@@ -483,6 +486,9 @@ fn checked_posture(state: &ExecutionState, packet: &EvidencePacket) -> Option<Pa
         && packet.resume_evidence_permits_advice != Some(true)
     {
         return None;
+    }
+    if matches!(posture, PackagePosture::Resumable) && packet.encrypted {
+        return Some(PackagePosture::InspectionOnly);
     }
     Some(posture)
 }
@@ -554,6 +560,13 @@ fn action_for_posture(
             OperatorAction::posture(
                 ActionKind::ResolveBlockers,
                 "resolve the permanent failure recorded in durable state before resuming",
+            ),
+        ),
+        PackagePosture::InspectionOnly => (
+            unsafe_safety("encrypted execution evidence supports inspection only"),
+            OperatorAction::posture(
+                ActionKind::StopAndInvestigate,
+                "preserve the encrypted evidence and use a release workflow that meets your encryption requirements",
             ),
         ),
         PackagePosture::Resumable => (
@@ -963,6 +976,7 @@ mod tests {
             unfinished_consistent: Some(true),
             resume_evidence_permits_advice: Some(true),
             acknowledged: BTreeSet::new(),
+            encrypted: false,
             controlled_stop_consistent: None,
             cleanup_incomplete: false,
             evidence: vec![".operator-state/events.jsonl".into()],
@@ -1122,6 +1136,47 @@ mod tests {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn durable_advice_checks_retained_membership_and_identity() -> Result<()> {
+        let plan = plan();
+        let directory = tempfile::tempdir()?;
+        let observation = RunObservation::Unfinished {
+            plan_id: Some(plan.plan_id.clone()),
+            liveness: RunLiveness::NotLive,
+        };
+        let permits = |state: &ExecutionState| {
+            resume_evidence_permits_advice(
+                &plan,
+                directory.path(),
+                state,
+                &EventLog::new(),
+                None,
+                &observation,
+            )
+        };
+        let key = "demo@0.1.0";
+        let mut retained = state(PackageState::Pending);
+        let mut prior = retained.packages[key].clone();
+        prior.name = "old".into();
+        let old = "old@0.1.0";
+        for terminal in [
+            PackageState::Published,
+            PackageState::Skipped {
+                reason: "already published".into(),
+            },
+        ] {
+            prior.state = terminal;
+            retained.packages.insert(old.into(), prior.clone());
+            ensure!(permits(&retained), "a matching terminal omission is valid");
+        }
+        retained.packages.get_mut(old).context("old row")?.version = "0.2.0".into();
+        ensure!(!permits(&retained));
+        retained.packages.remove(old);
+        retained.packages.get_mut(key).context("plan row")?.name = "other".into();
+        ensure!(!permits(&retained));
         Ok(())
     }
 
@@ -1329,6 +1384,7 @@ mod tests {
                     unfinished_consistent: None,
                     resume_evidence_permits_advice: None,
                     acknowledged: BTreeSet::new(),
+                    encrypted: false,
                     controlled_stop_consistent: None,
                     cleanup_incomplete: false,
                     evidence: vec![".operator-state/state.json".into()],
@@ -1352,6 +1408,7 @@ mod tests {
                     unfinished_consistent: None,
                     resume_evidence_permits_advice: None,
                     acknowledged: BTreeSet::new(),
+                    encrypted: false,
                     controlled_stop_consistent: None,
                     cleanup_incomplete: false,
                     evidence: vec![".operator-state/state.json".into()],

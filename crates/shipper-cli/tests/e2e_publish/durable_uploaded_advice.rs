@@ -2,6 +2,9 @@
 use super::*;
 use shipper_core::types::PackageState;
 
+#[path = "durable_uploaded_refusals.rs"]
+mod durable_uploaded_refusals;
+
 fn visibility_command(fixture: &ScopeFixture, parallel: bool, partial: bool) -> Command {
     let mut command = fixture.command(parallel, true);
     command.args([
