@@ -2544,6 +2544,7 @@ pub fn run() -> Result<std::process::ExitCode> {
                     yank_plan.plan_id
                 ));
 
+                let _owner = context.acquire_owner()?;
                 context.prepare_events()?;
 
                 let mut succeeded = 0usize;
@@ -2638,6 +2639,7 @@ pub fn run() -> Result<std::process::ExitCode> {
                 anyhow::anyhow!("--reason is required when --plan is not supplied")
             })?;
 
+            let _owner = context.acquire_owner()?;
             if mark_compromised {
                 context.prepare_receipt_amendment(&crate_name, &version)?;
             }
@@ -2828,6 +2830,7 @@ pub fn run() -> Result<std::process::ExitCode> {
 
                 let plan = remediation::load_plan_from_path(&expected_plan_path)?;
                 context.validate_plan_registry("remediation plan", &plan.registry)?;
+                let _owner = context.acquire_owner()?;
                 context.prepare_events()?;
 
                 reporter.warn(&format!(

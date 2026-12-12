@@ -39,6 +39,7 @@ An older run's encryption setting alone does not identify its artifact format.
 | `events.jsonl` | **Truth** (append-only) | Every state transition with timestamp | Per event | JSONL (one event per line) |
 | `state.json` | Projection | Serialized `ExecutionState` for fast resume | Per package state change | JSON |
 | `receipt.json` | Summary | End-of-run audit artifact with evidence | Once, at run completion | JSON |
+| `receipt.prior.<sha256>.json` | History | Exact bytes of a superseded receipt for audit | Before starting unfinished work or changing plans | JSON |
 | `lock` | — | Concurrent-publish guard and optional process-identity evidence | Held during the run | JSON-compatible `LockInfo` metadata plus optional process identity on supported Linux hosts; legacy text remains readable but cannot prove liveness |
 
 Additional evidence artifacts may appear when the related command or workflow
@@ -274,6 +275,26 @@ Per-attempt recovery fields are under `.attempt_history[]`, keyed by:
 - `attempt`, `max_attempts`
 - `started_at`, `ended_at`
 - `error_class`, `next_attempt_at`, `redacted_message`
+
+### Receipt history
+
+When the previous run ended in partial failure, a new publish or resume
+preserves the previous `receipt.json` as `receipt.prior.<sha256>.json`.
+The lowercase digest covers the original bytes. Shipper also preserves a
+success receipt this way when an admitted plan changes, even if all
+packages in the new plan are complete. Replaying the same fully completed
+plan leaves its success receipt in place until a new receipt is ready.
+
+Use these files for audit only. A controlled stop has no active receipt.
+History never authorizes another upload. Keep it with the protected state
+directory when collecting evidence. `shipper clean` leaves history in place,
+including when it removes the active receipt.
+
+This transition requires a local filesystem with hard links in the state
+directory. An occupied history path or a failed link stops the invocation
+before an upload. If both names remain after an interruption, preserve them
+and inspect the journal before recovery. Never promote a historical receipt
+to `receipt.json` to manufacture completion.
 
 ### `receipt.json`
 

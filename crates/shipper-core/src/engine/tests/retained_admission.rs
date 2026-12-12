@@ -3,6 +3,7 @@ use crate::lock;
 use anyhow::ensure;
 
 mod fixtures;
+mod partial;
 mod recovery;
 use fixtures::Fixture;
 
