@@ -162,7 +162,16 @@ DNS, resolved-address, account, namespace, or administrative isolation.
   can change that selection. Blank names fail during planning.
 - `--api-base <url>` — override the API used by Shipper for checks. Cargo
   resolves the upload destination from the registry name and its own
-  configuration. Changing this URL alone cannot redirect Cargo.
+  configuration. Changing this URL alone cannot redirect Cargo. Repeating the
+  API for the same target preserves the configured sparse index.
+- `--registries <names>` — select a comma-separated list of distinct catalog
+  entries. Empty entries and unknown custom names fail before execution. The
+  built-in `crates-io` target is also available by name.
+- `--all-registries` — select every entry in a nonempty catalog. Omit
+  `--registries` and `--registry` when using this flag. For plan, preflight,
+  status, doctor, publish and resume, use either a catalog selector or
+  single-target options (`--registry`, `--api-base`). Mixing the two fails
+  even when the flags appear on opposite sides of the command.
 - `--state-dir <path>` — directory for `.shipper/` state
 - `--format <text|json>` — output format for structured commands
 - `--verbose`, `-q/--quiet` — verbosity controls

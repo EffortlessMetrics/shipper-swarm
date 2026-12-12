@@ -613,9 +613,19 @@ fn identities_disagree(plan: &ReleasePlan, packet: &EvidencePacket) -> bool {
 }
 
 fn same_registry(left: &Registry, right: &Registry) -> bool {
-    left.name == right.name
-        && left.api_base == right.api_base
-        && left.index_base == right.index_base
+    use shipper_core::registry::{RegistryPolicy, ValidatedRegistry};
+
+    if left.name != right.name || left.api_base != right.api_base {
+        return false;
+    }
+    if left.index_base == right.index_base {
+        return true;
+    }
+    // Catalog and single-target plans can encode the same crates.io
+    // index explicitly or implicitly. Compare validated URLs offline.
+    let validated =
+        |target: &Registry| ValidatedRegistry::new(target.clone(), RegistryPolicy::secure());
+    matches!((validated(left), validated(right)), (Ok(a), Ok(b)) if a.index_base() == b.index_base())
 }
 
 fn is_no_evidence(packet: &EvidencePacket) -> bool {
@@ -782,6 +792,37 @@ mod tests {
             name: "fixture".into(),
             api_base: "https://registry.invalid".into(),
             index_base: None,
+        }
+    }
+
+    #[test]
+    fn durable_status_matches_the_effective_public_index_only() {
+        let explicit = Registry::crates_io();
+        let implicit = Registry {
+            index_base: None,
+            ..explicit.clone()
+        };
+        assert!(same_registry(&implicit, &explicit));
+        assert!(same_registry(&explicit, &implicit));
+        for different in [
+            Registry {
+                name: "other".into(),
+                ..explicit.clone()
+            },
+            Registry {
+                api_base: "https://crates.io/other".into(),
+                ..explicit.clone()
+            },
+            Registry {
+                index_base: Some("https://index.crates.io/other".into()),
+                ..explicit.clone()
+            },
+            Registry {
+                index_base: Some("https://other.invalid".into()),
+                ..explicit
+            },
+        ] {
+            assert!(!same_registry(&implicit, &different));
         }
     }
 
