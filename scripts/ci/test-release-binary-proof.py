@@ -48,7 +48,7 @@ def checked(args, *, cwd, env):
 
 def workflow_step(name, workflow=None):
     text = (workflow or WORKFLOW).read_text(encoding="utf-8")
-    match = re.search(r"^      - name: " + re.escape(name) + r"\n(?P<body>.*?)(?=^      - |^  [a-z]|\Z)", text, re.M | re.S)
+    match = re.search(r"^      - (?:&[a-z_]+\n        )?name: " + re.escape(name) + r"\n(?P<body>.*?)(?=^      - |^  [a-z]|\Z)", text, re.M | re.S)
     if match is None:
         raise AssertionError(f"missing workflow step: {name}")
     block = re.search(r"^        run: \|\n(?P<script>(?:^          .*\n|^\n)+)", match["body"], re.M)
@@ -242,6 +242,7 @@ class BinaryProof(unittest.TestCase):
     def candidate_step(self, name, *, prefix="", **values):
         script = workflow_step(name, ROOT / ".github/workflows/native-candidate.yml")
         env = dict(self.env, SOURCE_SHA=self.sha, SOURCE_TREE=self.tree, VERSION=VERSION,
+                   GITHUB_JOB="native", GITHUB_REF="refs/heads/main",
                    GITHUB_SHA=self.sha, GITHUB_WORKFLOW_SHA=self.sha, TARGET=self.native_target,
                    ARCHIVE=self.archive_path(self.native_target).name)
         env.update(values)
@@ -259,14 +260,45 @@ class BinaryProof(unittest.TestCase):
         guard = ("github.repository == 'EffortlessMetrics/shipper-swarm' && "
                  "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'")
         self.assertEqual(workflow.count("    if: " + guard), 2)
+        self.assertIn(guard + " && !inputs.windows_diagnostic", workflow)
         self.assertIn(guard + " && needs.native.result == 'success'", workflow)
         self.assertEqual(workflow.count("persist-credentials: false"), 2)
         self.assertIn("digest-mismatch: error", workflow)
         self.assertLess(workflow.index("verify_binary.py source"), workflow.index("cargo fetch"))
 
+    def test_windows_diagnostic_is_explicit_branch_only_and_cannot_upload(self):
+        workflow = (ROOT / ".github/workflows/native-candidate.yml").read_text(encoding="utf-8")
+        proof, diagnostic = workflow.split("\n  windows-diagnostic:\n")
+        self.assertIn("windows_diagnostic:", proof)
+        self.assertIn("type: boolean\n        default: false", proof)
+        self.assertIn("    if: github.repository == 'EffortlessMetrics/shipper-swarm' && "
+                      "github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && "
+                      "github.ref != 'refs/heads/main' && inputs.windows_diagnostic\n", diagnostic)
+        self.assertIn("          - *windows_host\n", diagnostic)
+        self.assertIn("          - &windows_host\n            target: x86_64-pc-windows-msvc", proof)
+        self.assertNotIn("upload-artifact", diagnostic)
+        expected = ["native_checkout", "native_python", "native_identity", "native_toolchain",
+                    "native_build", "native_smoke", "native_pipes", "native_supervision"]
+        self.assertEqual(re.findall(r"^      - &(\w+)$", proof, re.M), expected)
+        self.assertEqual(diagnostic.split("    steps:\n")[1].splitlines(),
+                         ["      - *" + step for step in expected])
+        script = workflow_step("Check process supervision and interruption",
+                               ROOT / ".github/workflows/native-candidate.yml")
+        self.assertIn("--show-output", script)
+        self.assertIn("for probe in capture resources cleanup", script)
+        self.assertIn('grep -F "verified Windows $probe in "', script)
+
     def test_candidate_matches_dispatch_and_runs_actual_smoke_step(self):
         check = "Match dispatched workflow and source"
         self.assert_pass(self.candidate_step(check))
+        diagnostic = dict(GITHUB_JOB="windows-diagnostic", TARGET="x86_64-pc-windows-msvc")
+        self.assert_pass(self.candidate_step(check, GITHUB_REF="refs/heads/topic", **diagnostic))
+        for ref in ("refs/heads/Main", "refs/heads/topic", "refs/tags/main"):
+            self.assertNotEqual(self.candidate_step(check, GITHUB_REF=ref).returncode, 0)
+        for ref in ("refs/heads/main", "refs/tags/topic"):
+            self.assertNotEqual(self.candidate_step(check, GITHUB_REF=ref, **diagnostic).returncode, 0)
+        self.assertNotEqual(self.candidate_step(check, GITHUB_REF="refs/heads/topic",
+                                               GITHUB_JOB="windows-diagnostic", TARGET="aarch64-apple-darwin").returncode, 0)
         for field in ("GITHUB_SHA", "GITHUB_WORKFLOW_SHA", "SOURCE_SHA", "SOURCE_TREE"):
             with self.subTest(field=field):
                 self.assertNotEqual(self.candidate_step(check, **{field: "f" * 40}).returncode, 0)
@@ -346,10 +378,12 @@ python() {
     fi
 }
 '''
-        for mode in ("filtered", "missing", "duplicate", "failed", "complete"):
+        stages = ("capture", "resources", "cleanup")
+        for mode in ("filtered", "missing", "duplicate", "failed", *stages, "complete"):
+            timings = "".join(f"\nverified Windows {stage} in 1s" for stage in stages if stage != mode)
             (self.repo / "target/native-tests.txt").unlink(missing_ok=True)
             result = self.candidate_step(step, prefix=stub, TARGET="x86_64-pc-windows-msvc",
-                                         TEST_LINES="" if mode == "filtered" else windows, MODE=mode,
+                                         TEST_LINES=("" if mode == "filtered" else windows) + timings, MODE=mode,
                                          ATTEMPTS="2" if mode == "duplicate" else "1")
             self.assertEqual(result.returncode == 0, mode == "complete", (mode, result.stderr))
 

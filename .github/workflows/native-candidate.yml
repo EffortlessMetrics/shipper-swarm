@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Full merged swarm main commit
+        description: Full swarm commit (merged main for candidate proof)
         required: true
         type: string
       source_tree:
@@ -16,6 +16,10 @@ on:
         description: Expected Shipper version without a v prefix
         required: true
         type: string
+      windows_diagnostic:
+        description: Check Windows on a development branch without producing candidate artifacts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -28,7 +32,7 @@ env:
 
 jobs:
   native:
-    if: github.repository == 'EffortlessMetrics/shipper-swarm' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.repository == 'EffortlessMetrics/shipper-swarm' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.windows_diagnostic
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -44,26 +48,40 @@ jobs:
           - target: aarch64-apple-darwin
             runner: macos-15
             archive: tar.gz
-          - target: x86_64-pc-windows-msvc
+          - &windows_host
+            target: x86_64-pc-windows-msvc
             runner: windows-2025
             archive: zip
     env:
       TARGET: ${{ matrix.target }}
       ARCHIVE: shipper-${{ matrix.target }}.${{ matrix.archive }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - &native_checkout
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - &native_python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
 
-      - name: Match dispatched workflow and source
+      - &native_identity
+        name: Match dispatched workflow and source
         shell: bash
         run: |
           set -euo pipefail
+          # Actions expression equality ignores case. Require the exact
+          # branch spelling before any candidate build or artifact upload.
+          if [[ "$GITHUB_JOB" = windows-diagnostic ]]; then
+            [[ "$GITHUB_REF" = refs/heads/* ]]
+            test "$GITHUB_REF" != refs/heads/main
+            test "$TARGET" = x86_64-pc-windows-msvc
+          else
+            test "$GITHUB_JOB" = native
+            test "$GITHUB_REF" = refs/heads/main
+          fi
           test "$GITHUB_WORKFLOW_SHA" = "$SOURCE_SHA"
           test "$GITHUB_SHA" = "$SOURCE_SHA"
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -72,12 +90,14 @@ jobs:
           python -IB scripts/release/verify_binary.py source \
             --approved-sha "$SOURCE_SHA" --approved-tree "$SOURCE_TREE"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - &native_toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           targets: ${{ matrix.target }}
 
-      - name: Build locked native archive
+      - &native_build
+        name: Build locked native archive
         shell: bash
         run: |
           set -euo pipefail
@@ -92,7 +112,8 @@ jobs:
             tar czf "../../../$ARCHIVE" shipper
           fi
 
-      - name: Run the archived executable
+      - &native_smoke
+        name: Run the archived executable
         shell: bash
         run: |
           set -euo pipefail
@@ -102,7 +123,8 @@ jobs:
             --approved-version "$VERSION" --output "$ARCHIVE.smoke.json"
           cat "$ARCHIVE.smoke.json"
 
-      - name: Exercise native Cargo pipe cleanup
+      - &native_pipes
+        name: Exercise native Cargo pipe cleanup
         shell: bash
         env:
           CARGO_PROFILE_TEST_DEBUG: "0"
@@ -118,17 +140,25 @@ jobs:
             grep -Fx 'test windows_open_pipe_records_a_hold_without_a_duplicate_upload ... ok' target/native-tests.txt
           fi
 
-      - name: Check process supervision and interruption
+      - &native_supervision
+        name: Check process supervision and interruption
         shell: bash
         env:
           CARGO_PROFILE_TEST_DEBUG: "0"
           CARGO_NET_OFFLINE: "true"
         run: |
           set -euo pipefail
+          timings=()
+          if [[ "$TARGET" = x86_64-pc-windows-msvc ]]; then
+            timings=(--show-output)
+          fi
           cargo test --locked --offline -p shipper-core --lib ops::process::timeout:: \
-            -- --test-threads=1 | tr -d '\r' | tee -a target/native-tests.txt
+            -- --test-threads=1 "${timings[@]}" | tr -d '\r' | tee -a target/native-tests.txt
           if [[ "$TARGET" = x86_64-pc-windows-msvc ]]; then
             grep -Fx 'test ops::process::timeout::windows_tests::bounded_windows_supervision_has_an_external_watchdog ... ok' target/native-tests.txt
+            for probe in capture resources cleanup; do
+              grep -F "verified Windows $probe in " target/native-tests.txt
+            done
             for stage in nonzero timeout backoff final-visibility; do
               python -IB scripts/ci/check-windows-publish-interruption.py "$stage" "target/$TARGET/release/shipper.exe" || exit 1
             done | tr -d '\r' | tee target/windows-interruption.jsonl | tee -a target/native-tests.txt
@@ -207,3 +237,25 @@ jobs:
             artifacts/**/native-tests.txt
           if-no-files-found: error
           retention-days: 90
+
+  # Reproduce a Windows failure before merging. No upload or aggregation.
+  windows-diagnostic:
+    if: github.repository == 'EffortlessMetrics/shipper-swarm' && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main' && inputs.windows_diagnostic
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - *windows_host
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: shipper-${{ matrix.target }}.${{ matrix.archive }}
+    steps:
+      - *native_checkout
+      - *native_python
+      - *native_identity
+      - *native_toolchain
+      - *native_build
+      - *native_smoke
+      - *native_pipes
+      - *native_supervision
