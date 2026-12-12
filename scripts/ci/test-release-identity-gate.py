@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -539,7 +540,13 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
                 output = json.dumps(report)
                 dry = "workspace dry-run: exit_code="
                 selected = "  \t" if case == "blank_token" else "fixture"
-                (state / "sha256sum").symlink_to(shutil.which("sha256sum"))
+                # Linux uses GNU sha256sum. The fixture also runs on macOS.
+                if checksum := shutil.which("sha256sum") or shutil.which("gsha256sum"):
+                    (state / "sha256sum").symlink_to(checksum)
+                else:
+                    shasum = shutil.which("shasum")
+                    assert shasum, "release gate tests need sha256sum or shasum"
+                    write_executable(state / "sha256sum", f'#!/bin/sh\nexec {shlex.quote(shasum)} -a 256 "$@"\n')
                 env = dict(PATH=str(state), XTASK=str(xtask), SELECTED=selected, CASE=case, RUNNER_TEMP=temp,
                            OTHER_IDENTITY=json.dumps(dict(identity, approved_tree="d" * 40)),
                            APPROVED_AUTH_POSTURE=identity["auth_posture"],
