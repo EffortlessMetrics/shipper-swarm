@@ -249,7 +249,10 @@ fn rehearsal_cannot_claim_a_stopped_publishers_predecessor() -> Result<()> {
         let fixture = Fixture::new(parallel, false);
         fixture.seed_stop()?;
         let mut record = fixture.released_owner_record()?;
-        for unknown in [false, true] {
+        for (unknown, missing_journal) in [(false, false), (true, false), (true, true)] {
+            if missing_journal {
+                fs::remove_file(events::events_path(&fixture.state_dir))?;
+            }
             if unknown {
                 record
                     .as_object_mut()

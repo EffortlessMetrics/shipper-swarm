@@ -198,7 +198,9 @@ preflight takes the writer guard and puts its diagnostics in a separate
 exists. This applies to the CLI and the default library entry points.
 Explicit `preflight --preflight-only` always uses a separate audit.
 Rehearsal refuses to replace the lock record of a stopped or unfinished
-execution. Inspect the retained run before continuing. Never trim events
+execution. It also refuses if state, reconciliation or a receipt remains
+without execution history. Use a separate state directory for rehearsal
+and inspect the retained run before continuing. Never trim events
 to turn a refusal into a resumable stop.
 
 `package_cleanup_incomplete` carries a `message` and a package key. It is an
