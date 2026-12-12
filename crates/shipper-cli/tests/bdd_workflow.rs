@@ -1612,6 +1612,8 @@ mod preflight_fails_on_non_git_directory {
         let registry = spawn_registry(Vec::new(), 0);
 
         loopback_shipper_cmd()
+            // TMPDIR itself can be inside a checkout.
+            .env("GIT_CEILING_DIRECTORIES", td.path().parent().unwrap())
             .arg("--manifest-path")
             .arg(td.path().join("Cargo.toml"))
             .arg("--api-base")
@@ -2501,6 +2503,7 @@ mod preflight_reports_git_check_failure {
         let registry = spawn_registry(Vec::new(), 0);
 
         loopback_shipper_cmd()
+            .env("GIT_CEILING_DIRECTORIES", td.path().parent().unwrap())
             .arg("--manifest-path")
             .arg(td.path().join("Cargo.toml"))
             .arg("--api-base")
