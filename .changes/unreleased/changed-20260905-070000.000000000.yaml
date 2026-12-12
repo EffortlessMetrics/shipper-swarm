@@ -1,5 +1,5 @@
 kind: changed
-body: Define `RetryStrategyType`, `RetryStrategyConfig` and `PerErrorConfig` in `shipper-types` so embedders avoid the randomness dependencies. Keep the `shipper_retry` re-exports and serialized form unchanged.
+body: Define `RetryStrategyType`, `RetryStrategyConfig` and `PerErrorConfig` in `shipper-types` so embedders avoid the retry jitter dependency on `rand`. Keep the `shipper_retry` re-exports and serialized form unchanged.
 time: 2026-09-05T07:00:00Z
 custom:
   Audience: Embedders

@@ -14,12 +14,13 @@ workspace package versions.
 
 Start with a clean checkout and commit `/.shipper/` in its root
 `.gitignore`. [Check your evidence path](../reference/state-files.md#before-the-first-run).
-If the directory already contains a release, preserve it and inspect
-`shipper status --durable` before choosing a command. A standalone
-preflight cannot clear a prior run or authorize a fresh publish.
+If the directory already contains a release, preserve it and use the
+version-specific inspection steps below. A standalone preflight cannot
+clear a prior run or authorize a fresh publish.
 
 ```bash
 cargo install shipper --locked
+shipper --version
 
 shipper doctor
 shipper status
@@ -46,17 +47,16 @@ separate from the publication journal.
 shipper publish --policy safe
 ```
 
-If the run is interrupted, preserve `.shipper/` and classify its durable
-evidence before choosing a command:
+If the run is interrupted, preserve `.shipper/` and inspect its evidence
+with the release binary.
 
-```bash
-shipper status --durable
-shipper inspect-events
-```
-
-Run `shipper resume --policy safe` only when the durable result says the
-evidence agrees and resume is safe. `StillUnknown` and uncertain liveness
-do not authorize retry.
+- **0.4.0** supports `shipper inspect-events` and, when available,
+  `shipper inspect-receipt`. Review registry state and the evidence with
+  the release owner. The `--durable` flag is unavailable.
+- **0.5.0** adds `shipper status --durable`. Run
+  `shipper resume --policy safe` only when the evidence agrees and the
+  result recommends resume. `StillUnknown` and uncertain liveness do not
+  authorize retry.
 
 ## Minimal GitHub Actions recipe
 

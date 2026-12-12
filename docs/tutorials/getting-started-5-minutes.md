@@ -93,9 +93,15 @@ approval, and proof gaps are intentionally settled. If you do proceed, Shipper
 writes the release evidence under `.shipper/`, including state, events, and the
 final receipt.
 
-After a run, use `shipper inspect-events` and, if a receipt was finalized,
-`shipper inspect-receipt`. Check `shipper status --durable` before deciding
-whether the evidence permits `shipper resume`.
+After a run, preserve the entire state directory. Check `shipper --version`
+before choosing the inspection steps.
+
+- **0.4.0** supports `shipper inspect-events` and, for a finalized receipt,
+  `shipper inspect-receipt`. It lacks `status --durable`. Review the saved
+  evidence and registry state with the release owner before any retry.
+- **0.5.0** adds `shipper status --durable`. Use the approved binary for
+  the run and check the recovery decision before considering `shipper resume`.
+  Keep 0.4 away from journals containing new 0.5 events.
 
 ## Evidence to keep
 

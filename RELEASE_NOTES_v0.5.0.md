@@ -78,8 +78,8 @@ The short compatibility summary is:
 - automation must check the preflight verdict because `failed` and
   `not_proven` assessments can still exit `0`;
 - a finalized partial result exits `2` even when every package failed.
-  Use the current JSON outcome to distinguish this from a usage error
-  and to determine whether recovery is safe.
+  Invalid arguments and a missing subcommand can also return `2` without
+  starting publication. Check the current outcome before recovery.
 - CLI wrappers must propagate the `ExitCode` returned by `shipper_cli::run()`.
   Remove previously ignored `retry.per_error` class settings before running.
 - Keep the whole state directory on a local filesystem that supports hard

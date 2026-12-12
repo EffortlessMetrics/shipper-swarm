@@ -17,7 +17,7 @@ crates, binaries, a tag, or a GitHub Release have been published.
 
 Consumers of the Rust API and of `events.jsonl`, `state.json`, or
 `receipt.json` should read the compatibility notes below and the
-[0.5.0 migration guide](docs/release/0.5.0-migration.md).
+[0.5.0 migration guide](https://github.com/EffortlessMetrics/shipper-swarm/blob/main/docs/release/0.5.0-migration.md).
 
 ### Added
 
@@ -166,7 +166,7 @@ Consumers of the Rust API and of `events.jsonl`, `state.json`, or
 - The release job attaches the four archives reviewed during rehearsal.
   It checks their retained bytes before publication and again before
   attaching them. The tag build runs independently. See the
-  [release checklist](docs/release/release-preparation-checklist.md).
+  [release checklist](https://github.com/EffortlessMetrics/shipper-swarm/blob/main/docs/release/release-preparation-checklist.md).
 - Routed Rust-small CI, reviewed-note identity, approved-source checks,
   binary-before-publish ordering, resume identity, and release permission
   boundaries are recorded as preparation controls. Green preparation evidence
@@ -191,9 +191,9 @@ Consumers of the Rust API and of `events.jsonl`, `state.json`, or
   serialization remain evidence drilldowns governed by the existing recorder
   contract. They are not a new command-owned aggregate JSON schema or footer.
 
-See [release notes](RELEASE_NOTES_v0.5.0.md), the
-[migration guide](docs/release/0.5.0-migration.md), and the
-[evidence ledger](docs/release/0.5.0-change-ledger.md) for the prioritized
+See [release notes](https://github.com/EffortlessMetrics/shipper-swarm/blob/main/RELEASE_NOTES_v0.5.0.md), the
+[migration guide](https://github.com/EffortlessMetrics/shipper-swarm/blob/main/docs/release/0.5.0-migration.md), and the
+[evidence ledger](https://github.com/EffortlessMetrics/shipper-swarm/blob/main/docs/release/0.5.0-change-ledger.md) for the prioritized
 story, upgrade details, exact source identities, and bounded proof.
 
 ## [0.4.0] - 2026-05-20

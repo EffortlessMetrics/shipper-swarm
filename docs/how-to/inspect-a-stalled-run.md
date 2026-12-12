@@ -20,6 +20,12 @@ derived terminal summary. When they disagree, stop and investigate.
 
 ## 1. Start with the fail-closed durable view
 
+Check `shipper --version` first. This mode requires the approved 0.5.0
+binary. For a 0.4.0 run, preserve the directory and use that version's
+`inspect-events` and, if a receipt exists, `inspect-receipt`. Review
+registry state with the release owner. Do not use 0.4 on a journal
+containing new 0.5 events.
+
 ```bash
 shipper status --durable
 ```

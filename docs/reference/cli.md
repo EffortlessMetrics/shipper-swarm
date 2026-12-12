@@ -341,6 +341,7 @@ workspace publishing and recovery.
 
 | Command | Scenario | Exit |
 |---|---|---:|
+| `shipper` | No subcommand, first-run guidance only | `2` |
 | `shipper publish` | All package versions already exist | `0` |
 | `shipper publish` | Mixed skipped-existing and successful publishes | `0` |
 | `shipper publish` | Finalized permanent failure | `2` |
@@ -386,7 +387,8 @@ Read the exit code together with the current invocation's output.
 A finalized plan with any unfinished package reports `partial_failure`,
 even if every package failed. The current finalizer never emits
 `complete_failure`. Clap can return `2` for invalid arguments without
-running the engine. Files from an earlier invocation can still exist.
+running the engine. Bare `shipper` also returns `2` after printing first-run
+guidance. Files from an earlier invocation can still exist.
 
 In `shipper.publish.v1`, the `outcome` field reflects full-plan progress and
 receipt membership. Terminal success is `none_complete`,
