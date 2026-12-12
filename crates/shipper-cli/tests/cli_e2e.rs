@@ -967,6 +967,7 @@ fn publish_then_resume_e2e_with_absolute_state_dir() {
         .env("SHIPPER_FAKE_PUBLISH_EXIT", "0")
         .assert()
         .success();
+    let original_url = registry.base_url.clone();
     registry.join();
 
     let mut resume = loopback_shipper_cmd();
@@ -974,7 +975,7 @@ fn publish_then_resume_e2e_with_absolute_state_dir() {
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("--api-base")
-        .arg("http://127.0.0.1:9")
+        .arg(&original_url)
         .arg("--allow-dirty")
         .arg("--force-resume")
         .arg("--state-dir")

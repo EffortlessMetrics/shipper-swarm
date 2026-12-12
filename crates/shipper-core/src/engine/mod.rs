@@ -641,7 +641,8 @@ fn run_publish_with_state_requirement(
 ///
 /// Returns an error if:
 /// - No existing state is found in the state directory
-/// - The plan ID doesn't match (use `opts.force_resume` to override)
+/// - The saved registry name, API base or effective index differs from the current target
+/// - The plan ID doesn't match (use `opts.force_resume` to override only this check)
 /// - Lock acquisition fails
 ///
 /// # Example
@@ -9381,6 +9382,23 @@ mod tests {
         assert!(
             msg.contains(&ws.plan.plan_id),
             "err should reference current plan_id: {msg}"
+        );
+    }
+
+    #[test]
+    fn gate_refuses_a_pass_for_a_different_rehearsal_registry() {
+        let td = tempdir().expect("tempdir");
+        let ws = planned_workspace(td.path(), "http://127.0.0.1:1".into());
+        let mut opts = default_opts(PathBuf::from(".shipper"));
+        opts.rehearsal_registry = Some("other-rehearsal".into());
+        write_rehearsal_receipt(td.path(), &ws.plan.plan_id, true);
+
+        let err =
+            rehearsal::enforce_gate(&ws, &opts, td.path(), &mut CollectingReporter::default())
+                .expect_err("another registry cannot satisfy this gate");
+        assert!(
+            err.to_string().contains("different rehearsal registry"),
+            "{err:#}"
         );
     }
 

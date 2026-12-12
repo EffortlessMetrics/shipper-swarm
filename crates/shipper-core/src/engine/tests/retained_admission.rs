@@ -286,6 +286,103 @@ fn final_admission_uses_the_reserved_predecessor_before_replacing_metadata() -> 
 }
 
 #[test]
+fn retained_default_registry_accepts_an_equivalent_explicit_or_implicit_index() -> Result<()> {
+    use crate::engine::publish::bootstrap::validate_retained_plan;
+    let mut fixture = Fixture::new(false, false);
+    fixture.ws.plan.registry = Registry::crates_io();
+    let mut retained = init_state(&fixture.ws, &fixture.state_dir)?;
+    fixture.ws.plan.registry.index_base = None;
+    ensure!(!validate_retained_plan(
+        &retained,
+        &fixture.ws,
+        &fixture.opts
+    )?);
+    retained.registry.index_base = Some("sparse+https://index.crates.io/".into());
+    ensure!(!validate_retained_plan(
+        &retained,
+        &fixture.ws,
+        &fixture.opts
+    )?);
+    retained.registry.index_base = Some("https://index.crates.io/other".into());
+    ensure!(validate_retained_plan(&retained, &fixture.ws, &fixture.opts).is_err());
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn retained_registry_drift_is_refused_before_any_execution_effects() -> Result<()> {
+    for parallel in [false, true] {
+        let mut fixture = Fixture::new(parallel, false);
+        fixture.ws.plan.registry.name = "private".into();
+        let trust = fixture.opts.registry_policies["crates-io"];
+        fixture
+            .opts
+            .registry_policies
+            .insert("private".into(), trust);
+        let prior = fixture.seed_stop()?;
+        let retained = fixture.snapshot()?;
+        let mut opts = fixture.opts.clone();
+        opts.max_attempts = 2;
+
+        for field in ["name", "api", "index"] {
+            fixture.ws.plan.registry = prior.registry.clone();
+            // The historical plan hash does not include the Cargo name or
+            // index. A caller may also supply a plan with a stale ID.
+            match field {
+                "name" => fixture.ws.plan.registry.name = "crates-io".into(),
+                "api" => fixture.ws.plan.registry.api_base.push_str("/other"),
+                "index" => {
+                    fixture.ws.plan.registry.index_base =
+                        Some(format!("{}/other", fixture.registry.url))
+                }
+                _ => unreachable!(),
+            }
+            ensure!(fixture.ws.plan.plan_id == prior.plan_id);
+            for force in [false, true] {
+                opts.force_resume = force;
+                opts.force = force;
+                for entry in [Entry::Publish, Entry::Resume, Entry::DirectParallel] {
+                    let mut supplied = prior.clone();
+                    let error = invoke(&fixture, entry, &opts, &mut supplied)
+                        .err()
+                        .with_context(|| format!("{entry:?} allowed registry {field} drift"))?;
+                    ensure!(is_publish_admission_error(&error), "{entry:?}: {error:#}");
+                    ensure!(
+                        format!("{error:#}").contains("retained registry"),
+                        "{error:#}"
+                    );
+                    ensure!(
+                        fixture.snapshot()? == retained,
+                        "{entry:?} mutated retained evidence"
+                    );
+                    ensure!(fixture.cargo_calls() == 1 && fixture.registry.hits() == 2);
+                    ensure!(serde_json::to_value(&supplied)? == serde_json::to_value(&prior)?);
+                }
+            }
+        }
+
+        fixture.ws.plan.registry = prior.registry;
+        opts.force = false;
+        opts.force_resume = false;
+        fixture.registry.respond_with(&[404, 200]);
+        let receipt = fixture.with_cargo("0", || {
+            run_resume(&fixture.ws, &opts, &mut CollectingReporter::default())
+        })?;
+        ensure!(receipt.execution_result == ExecutionResult::Success);
+        ensure!(
+            receipt.registry.name == "private" && fixture.retained()?.registry.name == "private"
+        );
+        ensure!(fixture.cargo_calls() == 2 && fixture.registry.hits() == 4);
+        ensure!(
+            fs::read_to_string(&fixture.cargo_log)?
+                .lines()
+                .all(|args| args.contains("--registry private"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[serial]
 fn publish_and_resume_raise_the_same_cumulative_ceiling_without_resetting_history() -> Result<()> {
     for parallel in [false, true] {

@@ -1,5 +1,5 @@
 kind: fixed
-body: Keep publishes, dry runs and rehearsal installs on the selected Cargo registry, including crates-io, even when Cargo has a different default. Refuse blank names and block crates-io as a rehearsal target even with a local API.
+body: Pin Cargo to the selected registry for publishes, dry runs and rehearsal installs. Refuse blank names, crates-io rehearsals, registry changes on retry and rehearsal receipts from a different registry.
 time: 2026-12-12T02:52:41Z
 custom:
   Audience: Mixed

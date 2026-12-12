@@ -601,7 +601,7 @@ fn publish_and_resume_use_each_targets_graph_and_id() {
     );
     assert_eq!(
         log.lines()
-            .filter(|line| line.contains("-p common") && !line.contains("--registry"))
+            .filter(|line| line.contains("-p common") && line.contains("--registry crates-io"))
             .count(),
         1
     );

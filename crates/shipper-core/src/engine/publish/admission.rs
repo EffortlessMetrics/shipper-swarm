@@ -82,7 +82,7 @@ fn load_retained_state(
         ensure_no_retained_execution(state_dir, &log)?;
         return Ok(None);
     };
-    super::bootstrap::validate_existing_plan_id(&existing, ws, opts)?;
+    super::bootstrap::validate_retained_plan(&existing, ws, opts)?;
     let observation = match prior {
         Some(prior) => {
             // During precheck another publisher can still be between writes.

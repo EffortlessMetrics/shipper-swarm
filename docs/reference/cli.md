@@ -176,7 +176,7 @@ DNS, resolved-address, account, namespace, or administrative isolation.
 
 ### Resume
 
-- `--force-resume` — resume even if the computed plan differs from the state file (advanced; can cause duplicate publish attempts if misused)
+- `--force-resume` — allow a different plan ID on the same registry. The saved Cargo registry name, API base and effective index must still match. This override can cause duplicate publish attempts.
 - `--resume-from <crate>` — select where resume begins. Sequential mode starts
   at the named package and continues through later plan entries. Parallel mode
   selects the target's whole dependency level and later levels, so an earlier

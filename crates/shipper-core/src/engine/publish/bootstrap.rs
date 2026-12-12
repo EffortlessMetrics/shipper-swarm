@@ -114,7 +114,7 @@ fn load_or_initialize_state(
 ) -> Result<ExecutionState> {
     match retained {
         Some(existing) => {
-            if validate_existing_plan_id(&existing, ws, opts)? {
+            if validate_retained_plan(&existing, ws, opts)? {
                 reporter.warn("forcing resume with mismatched plan_id (unsafe)");
             }
             Ok(existing)
@@ -123,11 +123,30 @@ fn load_or_initialize_state(
     }
 }
 
-pub(in crate::engine) fn validate_existing_plan_id(
+pub(in crate::engine) fn validate_retained_plan(
     existing: &ExecutionState,
     ws: &PlannedWorkspace,
     opts: &RuntimeOptions,
 ) -> Result<bool> {
+    // The historical plan hash omits the Cargo name and index. A plan
+    // override must never redirect an existing attempt to another registry.
+    // CLI and library callers may represent the same default crates.io
+    // index implicitly or explicitly. Compare the policy-validated URLs
+    // when their spellings differ, without resolving either host.
+    let same_index = || -> Result<bool> {
+        let previous = crate::engine::validated_registry_identity(existing.registry.clone(), opts)?;
+        let current = crate::engine::validated_registry_identity(ws.plan.registry.clone(), opts)?;
+        Ok(previous.index_base() == current.index_base())
+    };
+    if existing.registry.name != ws.plan.registry.name
+        || existing.registry.api_base != ws.plan.registry.api_base
+        || (existing.registry.index_base != ws.plan.registry.index_base
+            && !same_index().unwrap_or(false))
+    {
+        bail!(
+            "retained registry does not match the current target. Preserve the evidence and restore the original registry name, API and index before retrying"
+        );
+    }
     let mismatched = existing.plan_id != ws.plan.plan_id;
     if mismatched && !opts.force_resume {
         bail!(

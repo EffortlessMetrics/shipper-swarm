@@ -138,8 +138,8 @@ Decision tree:
    bypass honestly. Use sparingly (incident response, bootstrap runs).
 3. No `rehearsal.json` → refuse. Run
    `shipper rehearse --registries NAME --rehearsal-registry NAME` first.
-4. `rehearsal.json`'s `plan_id` differs from the current plan →
-   refuse (stale). The workspace changed between rehearse and publish.
+4. The receipt names a different rehearsal registry or plan ID → refuse
+   (stale). Rehearse the current plan against the configured registry.
 5. `passed: false` → refuse, citing the rehearsal summary.
 6. Fresh passing receipt for the current plan → proceed, info-log
    "rehearsal gate: passing receipt found (N packages against
