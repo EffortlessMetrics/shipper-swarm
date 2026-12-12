@@ -192,6 +192,15 @@ evidence) remains fail-closed. The public raw-event API therefore includes the
 `ExecutionStopped` event variant and its `ControlledStopReason`; exhaustive
 consumers must handle that compatibility surface.
 
+An ordinary preflight or an alternate-registry rehearsal can append audit
+events after a controlled stop. A started assessment can also end early,
+for example when the Git check fails. These events preserve the last
+execution decision. A later publish transition, yank, incomplete cleanup,
+or an audit event outside its matching assessment invalidates the old
+marker. Shipper still checks the full journal, state and reconciliation
+report before resuming. Use `preflight --preflight-only` to keep a new
+assessment entirely separate.
+
 `package_cleanup_incomplete` carries a `message` and a package key. It is an
 absorbing local hold for this state directory, independent of plan membership,
 registry reconciliation, attempt ceiling, or lock-holder liveness. It can also

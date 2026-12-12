@@ -791,7 +791,8 @@ fn resume_scope_partial_then_controlled_stop_is_recoverable() -> Result<()> {
     for parallel in [false, true] {
         // beta is visible. alpha's ambiguous exit is confirmed absent. On
         // the subsequent complete resume alpha has become visible too.
-        let registry = spawn_bounded_registry(vec![200, 404, 404, 200], 4);
+        // In between, an ordinary preflight checks each version and crate.
+        let registry = spawn_bounded_registry(vec![200, 404, 404, 404, 404, 404, 404, 200], 8);
         let fixture = ScopeFixture::new(&registry.base_url, true)?;
         let command = |ceiling: &str| {
             let mut cmd = fixture.command(parallel, true);
@@ -843,6 +844,36 @@ fn resume_scope_partial_then_controlled_stop_is_recoverable() -> Result<()> {
             !fixture.state_dir.join("receipt.json").exists(),
             "refused {refused:?}"
         );
+
+        let audit = command("2").arg("preflight").output()?;
+        ensure!(audit.status.success(), "{audit:?}");
+        let audited = fs::read(fixture.state_dir.join("events.jsonl"))?;
+        ensure!(audited.starts_with(&events));
+        ensure!(String::from_utf8_lossy(&audited[events.len()..]).contains("preflight_complete"));
+        let after = fixture.status()?;
+        ensure!(
+            after["outcome"]["safe_to_resume"]["value"] == true,
+            "{after}"
+        );
+
+        // Git cleanliness fails after PreflightStarted has been flushed.
+        let failed = loopback_shipper_cmd()
+            .current_dir(fixture.workspace.path())
+            .arg("--api-base")
+            .arg(&fixture.api_base)
+            .arg("--state-dir")
+            .arg(&fixture.state_dir)
+            .arg("preflight")
+            .output()?;
+        ensure!(!failed.status.success());
+        let tail = fs::read_to_string(fixture.state_dir.join("events.jsonl"))?;
+        ensure!(
+            tail.lines()
+                .last()
+                .unwrap_or_default()
+                .contains("preflight_started")
+        );
+        ensure!(fixture.status()?["outcome"]["next_action"]["kind"] == "resume");
 
         let complete = command("2").arg("resume").output()?;
         ensure!(complete.status.success(), "{complete:?}");

@@ -6,13 +6,14 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
 
 use crate::engine::{
     Reporter, init_registry_client, policy_effects, require_strict_ownership_token,
 };
 use crate::git;
+use crate::lock::LockReservation;
 use crate::ops::auth;
 use crate::plan::PlannedWorkspace;
 use crate::runtime::execution::resolve_state_dir;
@@ -61,6 +62,17 @@ pub(in crate::engine) fn run(
     let effects = policy_effects(opts);
     let state_dir = resolve_state_dir(workspace_root, &opts.state_dir);
 
+    // The default sink is shared with publication. Reserve the writer for
+    // the whole assessment without replacing any publisher's lock metadata.
+    // A standalone audit never consults or locks the retained run.
+    let _reservation = if run_opts.fresh_audit {
+        None
+    } else {
+        Some(
+            LockReservation::acquire(&state_dir, Some(workspace_root), opts.lock_timeout, false)
+                .context("cannot reserve the event journal for preflight; use --preflight-only for an isolated assessment")?,
+        )
+    };
     let events_path = resolve_events_path(&state_dir, run_opts);
 
     let mut event_log = events::EventLog::new();

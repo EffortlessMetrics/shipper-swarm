@@ -1,0 +1,6 @@
+kind: fixed
+body: Keep controlled stops recoverable after ordinary preflight or an alternate-registry rehearsal. Reserve the shared journal during preflight and use --preflight-only for independent assessments.
+time: 2026-12-12T18:21:56Z
+custom:
+  Audience: Mixed
+  Importance: Detailed
