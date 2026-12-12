@@ -32,7 +32,11 @@ install-facing `shipper` facade does not re-export this module.
   then `claim(plan_id)` on the same handle. Discovery covers canonical records
   across every workspace key; a single predecessor is preserved and multiple
   records refuse as ambiguous. Read-only observation uses the same discovery.
-  Guard and temporary files are not metadata. Only an admitted claim writes its
+  Guard and temporary files and alternate canonical child directories are not
+  metadata. Keep guard discovery independent: an existing legacy guard beside
+  such a directory must still exclude acquisition. Directory aliases are also
+  non-metadata; an occupied selected target or an actual I/O error still refuses.
+  Only an admitted claim writes its
   selected-key successor and retires the unchanged different-key predecessor.
   Transfer I/O failures stop before external effects and retain explainable
   evidence for conservative refusal.

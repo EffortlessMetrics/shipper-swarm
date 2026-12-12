@@ -516,6 +516,67 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn controlled_stop_ignores_canonical_registry_directories_not_prior_records() -> Result<()> {
+        let td = tempdir()?;
+        let mut kinds = started("p");
+        kinds.push(EventType::ExecutionStopped {
+            reason: shipper_types::ControlledStopReason::NotPublishedRetryBudgetExhausted,
+        });
+        write_events(td.path(), kinds)?;
+        for name in ["lock", "lock_0123456789abcdef"] {
+            fs::create_dir(td.path().join(name))?;
+            fs::write(td.path().join(name).join("state.json"), b"child evidence")?;
+        }
+        let current = Some(Path::new("restored-checkout"));
+        ensure!(matches!(
+            observe_run_with(
+                td.path(),
+                current,
+                "a",
+                &mut probe(ProcessStatus::Unavailable)
+            )?,
+            RunObservation::Stopped { liveness: None, .. }
+        ));
+
+        let prior = lock_path(td.path(), Some(Path::new("old-checkout")));
+        fs::write(
+            &prior,
+            serde_json::to_vec(&record("a", Some("p"), Some(identity(7)))?)?,
+        )?;
+        ensure!(matches!(
+            observe_run_with(
+                td.path(),
+                current,
+                "a",
+                &mut probe(ProcessStatus::Running(identity(7)))
+            )?,
+            RunObservation::Stopped {
+                liveness: Some(RunLiveness::Live),
+                ..
+            }
+        ));
+        fs::write(&prior, b"corrupt predecessor")?;
+        ensure!(matches!(
+            observe_run_with(
+                td.path(),
+                current,
+                "a",
+                &mut probe(ProcessStatus::Unavailable)
+            )?,
+            RunObservation::Stopped {
+                liveness: Some(RunLiveness::Unknown(UnknownLivenessReason::CorruptLock)),
+                ..
+            }
+        ));
+        ensure!(fs::read(&prior)? == b"corrupt predecessor");
+        for name in ["lock", "lock_0123456789abcdef"] {
+            ensure!(fs::read(td.path().join(name).join("state.json"))? == b"child evidence");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn controlled_stop_observes_predecessor_from_another_checkout() -> Result<()> {
         let td = tempdir()?;
         let mut kinds = started("p");

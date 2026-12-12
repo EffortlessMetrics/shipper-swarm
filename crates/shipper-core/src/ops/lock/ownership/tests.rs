@@ -810,6 +810,145 @@ fn held_legacy_workspace_guard_refuses_other_workspace_even_with_force() {
 
 #[test]
 #[serial_test::serial]
+fn keyed_parent_acquisition_ignores_canonical_registry_directories() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("workspace");
+    let selected = lock_path(directory.path(), Some(&root));
+    let mut evidence = Vec::new();
+    for name in ["lock", "lock_0123456789abcdef", "peer"] {
+        let child = directory.path().join(name);
+        assert_ne!(child, selected);
+        evidence.extend(retained_evidence(&child));
+    }
+
+    assert!(matches!(
+        read_directory_lock_contents(&selected).unwrap(),
+        LockContents::Missing
+    ));
+    let owner = LockFile::acquire(directory.path(), Some(&root)).unwrap();
+    owner.set_plan_id("parent-plan").unwrap();
+    assert!(matches!(
+        read_directory_lock_contents(&selected).unwrap(),
+        LockContents::Present(record) if record.info.plan_id.as_deref() == Some("parent-plan")
+    ));
+    assert_evidence_unchanged(&evidence);
+    owner.release().unwrap();
+    assert_evidence_unchanged(&evidence);
+    assert!(!selected.exists());
+}
+
+#[test]
+#[serial_test::serial]
+fn canonical_registry_directory_does_not_hide_a_held_legacy_guard() {
+    let directory = tempdir().unwrap();
+    let state_dir = directory.path().join("state");
+    let old_root = directory.path().join("old-workspace");
+    let current_root = directory.path().join("current-workspace");
+    let legacy_path = lock_path(&state_dir, Some(&old_root));
+    let evidence = retained_evidence(&legacy_path);
+    let mut children = Children(vec![spawn_scoped_contender(
+        directory.path(),
+        0,
+        &state_dir,
+        Some(&old_root),
+        true,
+    )]);
+    wait_until(|| directory.path().join("ready-0").exists());
+    fs::write(directory.path().join("go"), b"go").unwrap();
+    wait_until(|| directory.path().join("result-0").exists());
+    assert_eq!(bytes(&directory.path().join("result-0")), b"owned");
+    for force in [false, true] {
+        let error = LockFile::acquire_with_timeout_and_force(
+            &state_dir,
+            Some(&current_root),
+            Duration::ZERO,
+            force,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("OS ownership is active"));
+        assert!(!lock_path(&state_dir, Some(&current_root)).exists());
+        assert_evidence_unchanged(&evidence);
+    }
+    fs::write(directory.path().join("release"), b"release").unwrap();
+    assert!(children.0[0].wait().unwrap().success());
+    drop(LockFile::acquire(&state_dir, Some(&current_root)).unwrap());
+    assert_evidence_unchanged(&evidence);
+}
+
+#[test]
+#[serial_test::serial]
+fn occupied_selected_metadata_directory_refuses_even_with_force() {
+    for workspace in [None, Some(Path::new("selected-workspace"))] {
+        let directory = tempdir().unwrap();
+        let selected = lock_path(directory.path(), workspace);
+        let evidence = retained_evidence(&selected);
+        assert!(read_directory_lock_contents(&selected).is_err());
+        for force in [false, true] {
+            assert!(
+                LockFile::acquire_with_timeout_and_force(
+                    directory.path(),
+                    workspace,
+                    Duration::ZERO,
+                    force,
+                )
+                .is_err()
+            );
+            assert!(selected.is_dir());
+            assert_evidence_unchanged(&evidence);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn canonical_registry_directory_aliases_remain_non_metadata() {
+    let directory = tempdir().unwrap();
+    let target = directory.path().join("registry-evidence");
+    let evidence = retained_evidence(&target);
+    for name in ["lock", "lock_0123456789abcdef"] {
+        std::os::unix::fs::symlink(&target, directory.path().join(name)).unwrap();
+    }
+    let root = Path::new("selected-workspace");
+    let selected = lock_path(directory.path(), Some(root));
+    assert!(matches!(
+        read_directory_lock_contents(&selected).unwrap(),
+        LockContents::Missing
+    ));
+    drop(LockFile::acquire(directory.path(), Some(root)).unwrap());
+    assert_evidence_unchanged(&evidence);
+    for name in ["lock", "lock_0123456789abcdef"] {
+        assert!(directory.path().join(name).is_symlink());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn alternate_metadata_inspection_error_refuses_before_claim() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("lock_0123456789abcdef");
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+    let root = Path::new("selected-workspace");
+    let selected = lock_path(directory.path(), Some(root));
+    assert!(read_directory_lock_contents(&selected).is_err());
+    for force in [false, true] {
+        assert!(
+            LockFile::acquire_with_timeout_and_force(
+                directory.path(),
+                Some(root),
+                Duration::ZERO,
+                force,
+            )
+            .is_err()
+        );
+        assert!(!selected.exists());
+        assert_eq!(fs::read_link(&path).unwrap(), path);
+    }
+}
+
+#[test]
+#[serial_test::serial]
 fn different_workspace_predecessor_is_preserved_until_admitted_claim_transfers_it() {
     let directory = tempdir().unwrap();
     let old_root = directory.path().join("old-checkout");

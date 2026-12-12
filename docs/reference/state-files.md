@@ -71,8 +71,13 @@ When predecessor liveness matters, recovery and durable observation inspect
 canonical owner records across all workspace keys in the directory. A single
 retained predecessor remains evidence after a checkpoint moves to another
 checkout; a missing current-key record does
-not erase it. Multiple retained records refuse as ambiguous. Guard files and
-temporary files are not owner records. Only after retained-state admission does
+not erase it. Multiple retained records refuse as ambiguous. Guard files,
+temporary files and alternate registry directories named `lock` or
+`lock_<16 hex>` are not owner records. Directory aliases follow the same rule.
+A directory occupying the selected metadata target still refuses acquisition;
+metadata inspection and read errors also refuse. Existing legacy guards remain
+reserved even when their corresponding name is a child directory.
+Only after retained-state admission does
 the new owner write its selected-key record and retire the unchanged predecessor
 at the old key. A transfer failure stops before external effects; preserve any
 remaining records for inspection. Existing unknown-liveness and retry-history

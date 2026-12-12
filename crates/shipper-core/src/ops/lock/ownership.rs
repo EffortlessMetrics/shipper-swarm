@@ -138,14 +138,15 @@ impl DirectoryGuards {
             directory,
             metadata_paths: Vec::new(),
         };
-        guards.metadata_paths = discover_metadata_paths(state_dir, metadata_path)?;
-        for path in &guards.metadata_paths {
+        let keys = discover_lock_keys(state_dir, metadata_path)?;
+        for path in &keys {
             if *path != directory_metadata {
                 guards
                     .legacy
                     .push(OsGuard::acquire(&guard_path(path), path)?);
             }
         }
+        guards.metadata_paths = discover_metadata_paths(&keys, metadata_path)?;
         // An unaware older binary could create a new workspace key after this
         // scan. Concurrent mixed-version writers are unsupported: upgrading a
         // shared state directory requires all old writers to be quiescent.
@@ -168,9 +169,10 @@ impl Drop for DirectoryGuards {
     }
 }
 
-/// Include records even when an older writer never created a sidecar. Guard
-/// and temporary files are not metadata; a guard only contributes its key.
-fn discover_metadata_paths(state_dir: &Path, selected: &Path) -> Result<Vec<PathBuf>> {
+/// Include keys even when an older writer never created a sidecar. Keep guard
+/// discovery independent of readable metadata: a canonical child directory
+/// must not hide an existing legacy guard with the same key.
+fn discover_lock_keys(state_dir: &Path, selected: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = vec![selected.to_path_buf(), lock_path(state_dir, None)];
     let entries = match fs::read_dir(state_dir) {
         Ok(entries) => Some(entries),
@@ -198,6 +200,30 @@ fn discover_metadata_paths(state_dir: &Path, selected: &Path) -> Result<Vec<Path
     }
     paths.sort();
     paths.dedup();
+    Ok(paths)
+}
+
+/// Multi-registry state can legitimately contain child directories named `lock`
+/// or `lock_<16 hex>`. They are not owner records, including directory aliases.
+/// The selected target is never filtered: an occupied target must still refuse.
+/// Inspection failures remain errors rather than being treated as missing data.
+fn discover_metadata_paths(keys: &[PathBuf], selected: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for path in keys {
+        if path != selected {
+            match fs::metadata(path) {
+                Ok(metadata) if metadata.is_dir() => continue,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("failed to inspect lock file {}", path.display())
+                    });
+                }
+            }
+        }
+        paths.push(path.clone());
+    }
     Ok(paths)
 }
 
@@ -242,7 +268,8 @@ pub(super) fn read_directory_lock_contents(selected: &Path) -> Result<LockConten
             .file_name()
             .context("lock metadata has no file name")?,
     );
-    let paths = discover_metadata_paths(state_dir, &selected)?;
+    let keys = discover_lock_keys(state_dir, &selected)?;
+    let paths = discover_metadata_paths(&keys, &selected)?;
     let Some(retained) = read_unique_predecessor(&paths)? else {
         return Ok(LockContents::Missing);
     };
