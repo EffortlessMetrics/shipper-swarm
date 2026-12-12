@@ -87,9 +87,9 @@ review_after = "2027-02-04"
 name = "native-candidate"
 allowed_processes = [
   "bash", "git", "rustup", "cargo", "rustc", "tar", "7z", "python", "shipper",
-  "cat", "grep", "tr", "tee", "mv", "kill", "sleep", "cmd",
+  "cat", "grep", "tr", "tee", "mv", "kill", "sleep", "cmd", "powershell.exe",
 ]
 owner = "release/ci"
-reason = "Read-only swarm proof uses Git to bind the selected main checkout, Cargo to fetch and build the locked workspace and run tests, tar or 7z for archives and the Python verifier to exercise each extracted executable. The bounded process fixtures use kill, sleep and Windows cmd. Shell utilities collect the exact test outcomes and assemble same-run receipts."
+reason = "Read-only swarm proof uses Git to bind the selected main checkout, Cargo to fetch and build the locked workspace and run tests, tar or 7z for archives and the Python verifier to exercise each extracted executable. The bounded process fixtures use kill, sleep and Windows cmd. The Windows watchdog calls powershell.exe to read handle and thread counts for its own test process. Shell utilities collect the exact test outcomes and assemble same-run receipts."
 created = "2026-12-12"
 review_after = "2027-03-12"
