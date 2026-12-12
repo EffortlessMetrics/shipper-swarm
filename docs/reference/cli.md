@@ -143,7 +143,13 @@ DNS, resolved-address, account, namespace, or administrative isolation.
 
 - `--config <path>` — path to a custom `.shipper.toml`
 - `--manifest-path <path>` — path to the workspace `Cargo.toml`
-- `--registry <name>` — Cargo registry name (default `crates-io`)
+- `--registry <name>` — Cargo registry name (default `crates-io`). Shipper passes
+  the selected name explicitly to Cargo for publishing, dry runs, rehearsal
+  installs and yanks. Neither `registry.default` nor `CARGO_REGISTRY_DEFAULT`
+  can change that selection. Blank names fail during planning.
+- `--api-base <url>` — override the API used by Shipper for checks. Cargo
+  resolves the upload destination from the registry name and its own
+  configuration. Changing this URL alone cannot redirect Cargo.
 - `--state-dir <path>` — directory for `.shipper/` state
 - `--format <text|json>` — output format for structured commands
 - `--verbose`, `-q/--quiet` — verbosity controls
@@ -170,7 +176,7 @@ DNS, resolved-address, account, namespace, or administrative isolation.
 
 ### Resume
 
-- `--force-resume` — resume even if the computed plan differs from the state file (advanced; can cause duplicate publish attempts if misused)
+- `--force-resume` — allow a different plan ID on the same registry. The saved Cargo registry name, API base and effective index must still match. This override can cause duplicate publish attempts.
 - `--resume-from <crate>` — select where resume begins. Sequential mode starts
   at the named package and continues through later plan entries. Parallel mode
   selects the target's whole dependency level and later levels, so an earlier

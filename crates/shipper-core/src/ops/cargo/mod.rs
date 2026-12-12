@@ -42,6 +42,16 @@ fn tail_lines(s: &str, n: usize) -> String {
     sanitize_tail_lines(s, n)
 }
 
+/// Cargo otherwise honors registry.default, which may differ from the
+/// registry Shipper checked and recorded, even for a crates.io plan.
+fn registry_args<'a>(operation: &str, registry_name: &'a str) -> Result<[&'a str; 2]> {
+    anyhow::ensure!(
+        !registry_name.trim().is_empty(),
+        "cargo {operation} requires an explicit registry name"
+    );
+    Ok(["--registry", registry_name])
+}
+
 /// Invoke `cargo yank` against the configured registry.
 ///
 /// Yanks a specific `<crate>@<version>` so the registry refuses to resolve
@@ -65,18 +75,11 @@ pub fn cargo_yank(
     output_lines: usize,
     timeout: Option<Duration>,
 ) -> Result<CargoOutput> {
-    anyhow::ensure!(
-        !registry_name.trim().is_empty(),
-        "cargo yank requires an explicit registry name"
-    );
     let start = Instant::now();
     let version_arg = format!("--version={version}");
     let mut args: Vec<&str> = vec!["yank", package_name, &version_arg];
 
-    // Pin even crates.io: omitting this lets Cargo's registry.default silently
-    // retarget a reviewed containment action.
-    args.push("--registry");
-    args.push(registry_name);
+    args.extend(registry_args("yank", registry_name)?);
 
     let output =
         process::run_command_with_timeout(&cargo_program(), &args, workspace_root, timeout)
@@ -124,10 +127,7 @@ pub fn cargo_install_smoke(
         "--locked",
     ];
 
-    if !registry_name.trim().is_empty() && registry_name != "crates-io" {
-        args.push("--registry");
-        args.push(registry_name);
-    }
+    args.extend(registry_args("install", registry_name)?);
 
     let output =
         process::run_command_with_timeout(&cargo_program(), &args, workspace_root, timeout)
@@ -142,9 +142,10 @@ pub fn cargo_install_smoke(
     })
 }
 
-/// Publish with bounded diagnostic tails. If either stream exceeds a capture
-/// limit or cannot be read, both tails are omitted and stderr contains a fixed
-/// summary (unless output_lines is zero). Exit status and timeout stay intact.
+/// Publish to the explicit, nonblank registry with bounded diagnostic tails.
+/// If either stream exceeds a capture limit or cannot be read, both tails are
+/// omitted and stderr contains a fixed summary (unless output_lines is zero).
+/// Exit status and timeout stay intact.
 pub fn cargo_publish(
     workspace_root: &Path,
     package_name: &str,
@@ -185,16 +186,8 @@ pub(crate) fn cargo_publish_with_capture(
     timeout: Option<Duration>,
 ) -> Result<CapturedCargoPublish> {
     let start = Instant::now();
-    let mut args: Vec<&str> = Vec::new();
-    args.push("publish");
-    args.push("-p");
-    args.push(package_name);
-
-    // If the user configured a non-default registry, pass it through.
-    if !registry_name.trim().is_empty() && registry_name != "crates-io" {
-        args.push("--registry");
-        args.push(registry_name);
-    }
+    let mut args = vec!["publish", "-p", package_name];
+    args.extend(registry_args("publish", registry_name)?);
 
     if allow_dirty {
         args.push("--allow-dirty");
@@ -282,11 +275,7 @@ pub fn cargo_publish_dry_run_workspace(
     let start = Instant::now();
     let mut args: Vec<&str> = vec!["publish", "--workspace", "--dry-run"];
 
-    // If the user configured a non-default registry, pass it through.
-    if !registry_name.trim().is_empty() && registry_name != "crates-io" {
-        args.push("--registry");
-        args.push(registry_name);
-    }
+    args.extend(registry_args("publish", registry_name)?);
 
     if allow_dirty {
         args.push("--allow-dirty");
@@ -322,10 +311,7 @@ pub fn cargo_publish_dry_run_package(
     let start = Instant::now();
     let mut args: Vec<&str> = vec!["publish", "-p", package_name, "--dry-run"];
 
-    if !registry_name.trim().is_empty() && registry_name != "crates-io" {
-        args.push("--registry");
-        args.push(registry_name);
-    }
+    args.extend(registry_args("publish", registry_name)?);
 
     if allow_dirty {
         args.push("--allow-dirty");
@@ -744,36 +730,54 @@ mod tests {
 
     #[test]
     #[serial]
-    fn cargo_publish_omits_registry_for_crates_io() {
+    fn cargo_commands_pin_the_selected_registry_even_with_an_ambient_default() {
         let td = tempdir().expect("tempdir");
-        let bin = td.path().join("bin");
-        fs::create_dir_all(&bin).expect("mkdir");
-        let fake_cargo = write_fake_cargo(&bin);
-
-        let args_log = td.path().join("args.txt");
-        let cwd_log = td.path().join("cwd.txt");
-
-        let ws = td.path().join("workspace");
-        fs::create_dir_all(&ws).expect("mkdir ws");
+        let ws = td.path();
+        let fake_cargo = write_fake_cargo(ws);
+        let args_log = ws.join("args.txt");
+        let cwd_log = ws.join("cwd.txt");
 
         temp_env::with_vars(
             [
-                (
-                    "SHIPPER_CARGO_BIN",
-                    Some(fake_cargo.to_str().expect("fake cargo utf8")),
-                ),
-                ("SHIPPER_ARGS_LOG", Some(args_log.to_str().expect("utf8"))),
-                ("SHIPPER_CWD_LOG", Some(cwd_log.to_str().expect("utf8"))),
+                ("SHIPPER_CARGO_BIN", Some(fake_cargo.to_str().unwrap())),
+                ("SHIPPER_ARGS_LOG", Some(args_log.to_str().unwrap())),
+                ("SHIPPER_CWD_LOG", Some(cwd_log.to_str().unwrap())),
                 ("SHIPPER_EXIT_CODE", Some("0")),
+                ("CARGO_REGISTRY_DEFAULT", Some("other-registry")),
             ],
             || {
-                let _ = cargo_publish(&ws, "my-crate", "crates-io", false, false, 50, None)
-                    .expect("publish");
+                let args = || fs::read_to_string(&args_log).expect("cargo arguments");
+                for registry in ["crates-io", "private-reg"] {
+                    cargo_publish(ws, "demo", registry, false, false, 50, None).expect("publish");
+                    assert_eq!(
+                        args().trim(),
+                        format!("publish -p demo --registry {registry}")
+                    );
 
-                let args = fs::read_to_string(&args_log).expect("args");
-                assert!(!args.contains("--registry"));
-                assert!(!args.contains("--allow-dirty"));
-                assert!(!args.contains("--no-verify"));
+                    cargo_publish_dry_run_workspace(ws, registry, false, 50).expect("workspace");
+                    assert_eq!(
+                        args().trim(),
+                        format!("publish --workspace --dry-run --registry {registry}")
+                    );
+
+                    cargo_publish_dry_run_package(ws, "demo", registry, false, 50)
+                        .expect("package");
+                    assert_eq!(
+                        args().trim(),
+                        format!("publish -p demo --dry-run --registry {registry}")
+                    );
+
+                    cargo_install_smoke(ws, "demo", "1.2.3", registry, ws, 50, None)
+                        .expect("install");
+                    let install = args();
+                    assert!(install.starts_with("install demo --version=1.2.3 --root "));
+                    assert!(
+                        install
+                            .trim_end()
+                            .ends_with(&format!("--force --locked --registry {registry}"))
+                    );
+                    assert_eq!(install.matches("--registry").count(), 1);
+                }
             },
         );
     }
@@ -876,7 +880,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn cargo_yank_rejects_empty_registry_before_spawning() {
+    fn cargo_commands_reject_empty_registry_before_spawning() {
         let td = tempdir().expect("tempdir");
         let bin = td.path().join("bin");
         fs::create_dir_all(&bin).expect("mkdir");
@@ -892,9 +896,17 @@ mod tests {
             ],
             || {
                 for registry in ["", " ", "\n"] {
-                    let error = cargo_yank(td.path(), "my-crate", "0.1.0", registry, 50, None)
-                        .expect_err("empty registry must be refused");
-                    assert!(error.to_string().contains("explicit registry name"));
+                    let ws = td.path();
+                    for result in [
+                        cargo_yank(ws, "demo", "0.1.0", registry, 50, None),
+                        cargo_publish(ws, "demo", registry, true, true, 50, None),
+                        cargo_publish_dry_run_workspace(ws, registry, true, 50),
+                        cargo_publish_dry_run_package(ws, "demo", registry, true, 50),
+                        cargo_install_smoke(ws, "demo", "0.1.0", registry, ws, 50, None),
+                    ] {
+                        let error = result.expect_err("empty registry must be refused");
+                        assert!(error.to_string().contains("explicit registry name"));
+                    }
                     assert!(!args_log.exists(), "refusal must not start Cargo");
                 }
             },
@@ -1384,79 +1396,6 @@ mod tests {
         });
     }
 
-    // ── Registry name handling ──
-
-    #[test]
-    #[serial]
-    fn cargo_publish_omits_registry_for_empty_string() {
-        let td = tempdir().expect("tempdir");
-        let bin = td.path().join("bin");
-        fs::create_dir_all(&bin).expect("mkdir");
-        let fake_cargo = write_fake_cargo(&bin);
-
-        let args_log = td.path().join("args.txt");
-        let cwd_log = td.path().join("cwd.txt");
-
-        let ws = td.path().join("workspace");
-        fs::create_dir_all(&ws).expect("mkdir ws");
-
-        temp_env::with_vars(
-            [
-                (
-                    "SHIPPER_CARGO_BIN",
-                    Some(fake_cargo.to_str().expect("utf8")),
-                ),
-                ("SHIPPER_ARGS_LOG", Some(args_log.to_str().expect("utf8"))),
-                ("SHIPPER_CWD_LOG", Some(cwd_log.to_str().expect("utf8"))),
-                ("SHIPPER_EXIT_CODE", Some("0")),
-            ],
-            || {
-                let _ = cargo_publish(&ws, "crate-y", "", false, false, 50, None).expect("publish");
-                let args = fs::read_to_string(&args_log).expect("args");
-                assert!(
-                    !args.contains("--registry"),
-                    "empty registry name should not produce --registry flag"
-                );
-            },
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn cargo_publish_omits_registry_for_whitespace_only() {
-        let td = tempdir().expect("tempdir");
-        let bin = td.path().join("bin");
-        fs::create_dir_all(&bin).expect("mkdir");
-        let fake_cargo = write_fake_cargo(&bin);
-
-        let args_log = td.path().join("args.txt");
-        let cwd_log = td.path().join("cwd.txt");
-
-        let ws = td.path().join("workspace");
-        fs::create_dir_all(&ws).expect("mkdir ws");
-
-        temp_env::with_vars(
-            [
-                (
-                    "SHIPPER_CARGO_BIN",
-                    Some(fake_cargo.to_str().expect("utf8")),
-                ),
-                ("SHIPPER_ARGS_LOG", Some(args_log.to_str().expect("utf8"))),
-                ("SHIPPER_CWD_LOG", Some(cwd_log.to_str().expect("utf8"))),
-                ("SHIPPER_EXIT_CODE", Some("0")),
-            ],
-            || {
-                let _ =
-                    cargo_publish(&ws, "crate-z", "   ", false, false, 50, None).expect("publish");
-                let args = fs::read_to_string(&args_log).expect("args");
-                assert!(
-                    !args.contains("--registry"),
-                    "whitespace-only registry name should not produce --registry flag"
-                );
-            },
-        );
-    }
-
     // ── Dry-run workspace variant ──
 
     #[test]
@@ -1500,40 +1439,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn cargo_publish_dry_run_workspace_omits_registry_for_crates_io() {
-        let td = tempdir().expect("tempdir");
-        let bin = td.path().join("bin");
-        fs::create_dir_all(&bin).expect("mkdir");
-        let fake_cargo = write_fake_cargo(&bin);
-
-        let args_log = td.path().join("args.txt");
-        let cwd_log = td.path().join("cwd.txt");
-
-        let ws = td.path().join("workspace");
-        fs::create_dir_all(&ws).expect("mkdir ws");
-
-        temp_env::with_vars(
-            [
-                (
-                    "SHIPPER_CARGO_BIN",
-                    Some(fake_cargo.to_str().expect("utf8")),
-                ),
-                ("SHIPPER_ARGS_LOG", Some(args_log.to_str().expect("utf8"))),
-                ("SHIPPER_CWD_LOG", Some(cwd_log.to_str().expect("utf8"))),
-                ("SHIPPER_EXIT_CODE", Some("0")),
-            ],
-            || {
-                let _ =
-                    cargo_publish_dry_run_workspace(&ws, "crates-io", false, 50).expect("dry-run");
-                let args = fs::read_to_string(&args_log).expect("args");
-                assert!(!args.contains("--registry"));
-                assert!(!args.contains("--allow-dirty"));
-            },
-        );
-    }
-
-    #[test]
-    #[serial]
     fn cargo_publish_dry_run_workspace_errors_when_command_missing() {
         let td = tempdir().expect("tempdir");
         let missing = td.path().join("nonexistent-cargo");
@@ -1550,40 +1455,6 @@ mod tests {
     }
 
     // ── Dry-run package variant additional tests ──
-
-    #[test]
-    #[serial]
-    fn cargo_publish_dry_run_package_omits_registry_for_crates_io() {
-        let td = tempdir().expect("tempdir");
-        let bin = td.path().join("bin");
-        fs::create_dir_all(&bin).expect("mkdir");
-        let fake_cargo = write_fake_cargo(&bin);
-
-        let args_log = td.path().join("args.txt");
-        let cwd_log = td.path().join("cwd.txt");
-
-        let ws = td.path().join("workspace");
-        fs::create_dir_all(&ws).expect("mkdir ws");
-
-        temp_env::with_vars(
-            [
-                (
-                    "SHIPPER_CARGO_BIN",
-                    Some(fake_cargo.to_str().expect("utf8")),
-                ),
-                ("SHIPPER_ARGS_LOG", Some(args_log.to_str().expect("utf8"))),
-                ("SHIPPER_CWD_LOG", Some(cwd_log.to_str().expect("utf8"))),
-                ("SHIPPER_EXIT_CODE", Some("0")),
-            ],
-            || {
-                let _ = cargo_publish_dry_run_package(&ws, "pkg", "crates-io", false, 50)
-                    .expect("dry-run");
-                let args = fs::read_to_string(&args_log).expect("args");
-                assert!(!args.contains("--registry"));
-                assert!(!args.contains("--allow-dirty"));
-            },
-        );
-    }
 
     #[test]
     #[serial]

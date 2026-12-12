@@ -247,9 +247,12 @@ persistence fallback can retain the observed attempt end instead. These
 wall-clock fields need not increase, and rebuilt `updated_at` can precede
 `created_at`.
 
-`plan_id` binds the registry API base and ordered package names/versions. It
-does not bind source bytes, workspace path, or a unique execution. Resume uses
-it as one guard, not as provenance for the checkout restored by an operator.
+`plan_id` binds the registry API base and ordered package names/versions.
+Publish and resume also compare the retained Cargo registry name, API base
+and effective index before reusing state. Even `--force-resume` cannot
+redirect a retry. Restore the original registry settings and preserve the
+evidence if this check fails. Neither check establishes source bytes,
+workspace path or execution identity for a restored checkout.
 
 Affirmative lock-holder liveness currently depends on Linux `/proc` process
 identity. Unsupported platforms, legacy locks, missing/corrupt locks, and
