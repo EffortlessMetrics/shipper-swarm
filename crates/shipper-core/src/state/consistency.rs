@@ -22,7 +22,7 @@ use shipper_types::{
 };
 
 use super::events::EventLog;
-use super::rebuild::{StateRebuildOptions, rebuild_state_from_events};
+use super::rebuild::{StateRebuildOptions, rebuild_state_from_log};
 
 /// Verify that `events.jsonl` and the in-memory `ExecutionState` agree on which
 /// packages are Published.
@@ -96,8 +96,9 @@ pub(crate) fn verify_unfinished_consistency(
             events_path.display()
         )
     })?;
-    let rebuilt_state = rebuild_state_from_events(
+    let rebuilt_state = rebuild_state_from_log(
         events_path,
+        &event_log,
         StateRebuildOptions::new(state.registry.clone()).with_fallback_plan_id(&state.plan_id),
     )?;
     let mut findings = Vec::new();
@@ -598,8 +599,9 @@ pub fn verify_finalization_consistency(
             events_path.display()
         )
     })?;
-    let rebuilt_state = rebuild_state_from_events(
+    let rebuilt_state = rebuild_state_from_log(
         events_path,
+        &event_log,
         StateRebuildOptions::new(receipt.registry.clone()).with_fallback_plan_id(&receipt.plan_id),
     )
     .with_context(|| {
@@ -658,6 +660,9 @@ fn verify_state_matches_events(
     event_log: &EventLog,
     findings: &mut Vec<String>,
 ) {
+    if let Err(error) = verify_attempt_counts(state, rebuilt_state, event_log) {
+        findings.push(error.to_string());
+    }
     for (key, progress) in &state.packages {
         match rebuilt_state.packages.get(key) {
             Some(event_progress) if event_progress.state == progress.state => {}
@@ -939,6 +944,78 @@ fn trusted_resume_terminal_skips(event_log: &EventLog) -> BTreeSet<String> {
         .collect()
 }
 
+/// Check the retry budget against the exact journal admitted under the
+/// reservation, before creating another execution segment or spending it.
+pub(crate) fn verify_retained_attempt_counts(
+    events_path: &Path,
+    state: &ExecutionState,
+    log: &EventLog,
+) -> Result<()> {
+    let rebuilt = rebuild_state_from_log(
+        events_path,
+        log,
+        StateRebuildOptions::new(state.registry.clone()).with_fallback_plan_id(&state.plan_id),
+    )?;
+    verify_attempt_counts(state, &rebuilt, log)
+}
+
+fn verify_attempt_counts(
+    state: &ExecutionState,
+    rebuilt: &ExecutionState,
+    log: &EventLog,
+) -> Result<()> {
+    for (key, projected) in &rebuilt.packages {
+        let Some(live) = state.packages.get(key) else {
+            if projected.attempts > 0 {
+                bail!(
+                    "{key} attempt count drift: events record {} attempts but state.json has no package entry",
+                    projected.attempts
+                );
+            }
+            continue;
+        };
+        if projected.attempts != live.attempts
+            && !(projected.attempts == 0 && retained_count_predates_journal(log, key, &live.state))
+        {
+            bail!(
+                "{key} attempt count drift: state.json says {} but events project {}",
+                live.attempts,
+                projected.attempts
+            );
+        }
+    }
+    Ok(())
+}
+
+// Historical state can predate the available journal. A terminal resume
+// skip, reconciliation or visibility-only recovery cannot reconstruct the
+// earlier count. A direct outcome or a numbered attempt always takes priority.
+fn retained_count_predates_journal(log: &EventLog, key: &str, state: &PackageState) -> bool {
+    let mut recovery = false;
+    for event in log.all_events().iter().filter(|event| event.package == key) {
+        match &event.event_type {
+            EventType::PackageAttempted { .. } => return false,
+            EventType::PackageSkipped { reason } => {
+                let trusted = match state {
+                    PackageState::Published => reason == "resume: state already published",
+                    PackageState::Skipped { .. } => reason == "resume: state already skipped",
+                    _ => false,
+                };
+                if !trusted {
+                    return false;
+                }
+                recovery = true;
+            }
+            EventType::PublishReconciled { .. } | EventType::ReadinessComplete { .. } => {
+                recovery = true
+            }
+            EventType::PackagePublished { .. } if !recovery => return false,
+            _ => {}
+        }
+    }
+    recovery
+}
+
 fn verify_receipt_matches_state(
     state: &ExecutionState,
     receipt: &Receipt,
@@ -946,18 +1023,42 @@ fn verify_receipt_matches_state(
 ) {
     for package in &receipt.packages {
         let key = format!("{}@{}", package.name, package.version);
-        match state.packages.get(&key) {
-            Some(progress) if progress.state == package.state => {}
-            Some(progress) => findings.push(format!(
+        let Some(progress) = state.packages.get(&key) else {
+            findings.push(format!(
+                "{key} receipt drift: receipt has package but state.json has no package entry"
+            ));
+            continue;
+        };
+        if progress.state != package.state {
+            findings.push(format!(
                 "{key} receipt drift: receipt says {}; state.json says {}",
                 state_name(&package.state),
                 state_name(&progress.state)
-            )),
-            None => findings.push(format!(
-                "{key} receipt drift: receipt has package but state.json has no package entry"
-            )),
+            ));
         }
     }
+    if let Err(error) = verify_receipt_attempt_counts(state, receipt) {
+        findings.push(error.to_string());
+    }
+}
+
+pub(crate) fn verify_receipt_attempt_counts(
+    state: &ExecutionState,
+    receipt: &Receipt,
+) -> Result<()> {
+    for package in &receipt.packages {
+        let key = format!("{}@{}", package.name, package.version);
+        if let Some(progress) = state.packages.get(&key)
+            && progress.attempts != package.attempts
+        {
+            bail!(
+                "{key} receipt attempt count drift: receipt says {} but state.json says {}",
+                package.attempts,
+                progress.attempts
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Check the coverage that historical events can establish. A current trusted
@@ -1118,6 +1219,7 @@ mod tests {
 
     use super::*;
     use crate::state::events::{EVENTS_FILE, EventLog, events_path};
+    use crate::state::rebuild::rebuild_state_from_events;
 
     fn pkg_progress(name: &str, version: &str, state: PackageState) -> (String, PackageProgress) {
         let key = format!("{name}@{version}");
@@ -1913,11 +2015,15 @@ mod tests {
                 published_event("b", "1.0.0"),
             ],
         );
-        let state = make_state(vec![
+        let mut state = make_state(vec![
             pkg_progress("a", "1.0.0", PackageState::Pending),
             pkg_progress("b", "1.0.0", PackageState::Published),
         ]);
         let mut receipt = receipt(vec![package_receipt("b", "1.0.0", PackageState::Published)]);
+        for progress in state.packages.values_mut() {
+            progress.attempts = 0;
+        }
+        receipt.packages[0].attempts = 0;
         receipt.execution_result = ExecutionResult::PartialFailure;
         verify_finalization_consistency(&td.path().join(EVENTS_FILE), &state, &receipt, None)
             .expect("partial invocation retains pending prefix in state, not fabricated receipts");
@@ -2146,7 +2252,8 @@ mod tests {
         state.attempt_history[0].ended_at = at(12);
         state.attempt_history[0].max_attempts = 3;
         state.attempt_history[1].ended_at = at(22);
-        let receipt = receipt(vec![package_receipt("c", "1.0.0", PackageState::Published)]);
+        let mut receipt = receipt(vec![package_receipt("c", "1.0.0", PackageState::Published)]);
+        receipt.packages[0].attempts = 2;
         let mut report = reconciliation_report(c);
         report.records[0].operator_action = ReconciliationOperatorAction::RetryAllowed;
         report.records[0].outcome = absent;
@@ -2375,6 +2482,63 @@ mod tests {
                 let error = result.expect_err("no evidence of the original Cargo failure");
                 assert!(
                     error.to_string().contains("attempt_history drift"),
+                    "{error:#}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_resume_skip_cannot_hide_a_recorded_attempt_count() -> Result<()> {
+        let td = tempdir()?;
+        let path = events_path(td.path());
+        let key = "a@1.0.0";
+        let event = |event_type| PublishEvent {
+            timestamp: Utc::now(),
+            event_type,
+            package: key.to_owned(),
+        };
+        write_events(
+            td.path(),
+            vec![
+                plan_created_event(),
+                event(EventType::PackageAttempted {
+                    attempt: 1,
+                    max_attempts: 3,
+                    command: "cargo publish".into(),
+                }),
+                published_event("a", "1.0.0"),
+                event(EventType::ExecutionStarted),
+                event(EventType::PackageSkipped {
+                    reason: "resume: state already published".into(),
+                }),
+            ],
+        );
+        let mut state =
+            rebuild_state_from_events(&path, StateRebuildOptions::new(Registry::crates_io()))?;
+        state
+            .packages
+            .get_mut(key)
+            .context("published package")?
+            .state = PackageState::Published;
+        let mut receipt = receipt(vec![package_receipt("a", "1.0.0", PackageState::Published)]);
+        verify_finalization_consistency(&path, &state, &receipt, None)?;
+        for count in [0, 8] {
+            state
+                .packages
+                .get_mut(key)
+                .context("published package")?
+                .attempts = count;
+            receipt.packages[0].attempts = count;
+            for result in [
+                verify_unfinished_consistency(&path, &state, None),
+                verify_finalization_consistency(&path, &state, &receipt, None),
+            ] {
+                let error = result.expect_err("the numbered attempt survives a trusted skip");
+                assert!(
+                    error.to_string().contains("a@1.0.0 attempt count drift"),
                     "{error:#}"
                 );
             }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-use crate::state::{events, execution_state as state};
+use crate::state::{consistency, events, execution_state as state};
 use crate::types::{
     EventType, ExecutionResult, ExecutionState, PackageState, Receipt, ReleasePlan, RuntimeOptions,
 };
@@ -201,6 +201,9 @@ impl PriorReceipt {
                 })
             })
         {
+            // A repeat of the completed plan must not silently replace a
+            // contradictory receipt. Superseded receipts are archived below.
+            consistency::verify_receipt_attempt_counts(prior, &receipt)?;
             return Ok(Self::Present {
                 source,
                 bytes,

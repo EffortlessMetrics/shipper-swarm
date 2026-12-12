@@ -62,6 +62,14 @@ pub fn rebuild_state_from_events(
             events_path.display()
         )
     })?;
+    rebuild_state_from_log(events_path, &log, options)
+}
+
+pub(super) fn rebuild_state_from_log(
+    events_path: &Path,
+    log: &events::EventLog,
+    options: StateRebuildOptions,
+) -> Result<ExecutionState> {
     let events = log.all_events();
     let now = Utc::now();
     let created_at = events.first().map(|event| event.timestamp).unwrap_or(now);

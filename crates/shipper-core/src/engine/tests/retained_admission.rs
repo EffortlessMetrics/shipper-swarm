@@ -385,6 +385,55 @@ fn retained_registry_drift_is_refused_before_any_execution_effects() -> Result<(
 
 #[test]
 #[serial]
+fn completed_attempt_count_drift_refuses_every_entry_before_effects() -> Result<()> {
+    for parallel in [false, true] {
+        let fixture = Fixture::new(parallel, false);
+        fixture.registry.respond_with(&[200]);
+        fixture.with_cargo("71", || {
+            run_publish(
+                &fixture.ws,
+                &fixture.opts,
+                &mut CollectingReporter::default(),
+            )
+        })?;
+        let original = fixture.snapshot()?;
+        let mut supplied = fixture.retained()?;
+        ensure!(supplied.packages["demo@0.1.0"].attempts == 0);
+        for (state_count, receipt_count) in [(8, 0), (0, 8), (8, 8)] {
+            fixture.restore(&original)?;
+            let mut altered = supplied.clone();
+            altered
+                .packages
+                .get_mut("demo@0.1.0")
+                .context("demo")?
+                .attempts = state_count;
+            state::save_state(&fixture.state_dir, &altered)?;
+            let path = state::receipt_path(&fixture.state_dir);
+            let mut receipt: Receipt = serde_json::from_slice(&fs::read(&path)?)?;
+            receipt.packages[0].attempts = receipt_count;
+            fs::write(path, serde_json::to_vec(&receipt)?)?;
+            let retained = fixture.snapshot()?;
+            for entry in [Entry::Publish, Entry::Resume, Entry::DirectParallel] {
+                let mut opts = fixture.opts.clone();
+                opts.force = true;
+                opts.force_resume = true;
+                let error = invoke(&fixture, entry, &opts, &mut supplied)
+                    .expect_err("an inconsistent count must not be overwritten by a fresh skip");
+                ensure!(is_publish_admission_error(&error), "{entry:?}: {error:#}");
+                ensure!(
+                    format!("{error:#}").contains("attempt count drift"),
+                    "{error:#}"
+                );
+                ensure!(fixture.snapshot()? == retained);
+                ensure!(fixture.registry.hits() == 1 && fixture.cargo_calls() == 0);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn publish_and_resume_raise_the_same_cumulative_ceiling_without_resetting_history() -> Result<()> {
     for parallel in [false, true] {
         for resume in [false, true] {
@@ -409,6 +458,8 @@ fn publish_and_resume_raise_the_same_cumulative_ceiling_without_resetting_histor
                 PackageState::Published
             ));
             ensure!(after.packages["demo@0.1.0"].attempts == 2 && fixture.cargo_calls() == 2);
+            ensure!(receipt.packages[0].attempts == 2);
+            ensure!(receipt.packages[0].evidence.attempts.len() == 1);
             ensure!(after.attempt_history.len() == 2);
             ensure!(
                 serde_json::to_value(&after.attempt_history[..prior.attempt_history.len()])?

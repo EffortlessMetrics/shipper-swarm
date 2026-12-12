@@ -8,7 +8,7 @@ Three files in `.shipper/` carry execution data. They have a strict ordering of 
 Append-only. Every state transition emits exactly one event with timestamp, package context, and event-type-specific payload. Never replayed-and-rewritten. Never compacted (events are bounded by package count × attempt count, both small).
 
 ### `state.json` — projection
-A serialized view of the current `ExecutionState`, rewritten after every package state change. Equivalent to a fold over `events.jsonl` followed by snapshotting. Used by `shipper resume` for fast recovery without replaying the full event log.
+A serialized view of the current `ExecutionState`, rewritten after every package state change. Before resuming, Shipper checks retained evidence against the journal under the publication lock.
 
 ### `receipt.json` — summary
 Written once at end-of-run. Summarizes packages, plan, registry, environment, and event log location. Intended for CI artifacts and audit consumers.
@@ -31,6 +31,22 @@ the snapshot and any verified reconciliation projection with the current
 plan ID and equivalent index spelling. Attempts remain cumulative. A
 retained package outside the new plan must already be complete. Its
 resume skip records the omission without adding a receipt entry.
+
+### Which attempt count to compare
+
+For a given `name@version`, compare the highest numbered `package_attempted`
+in the full journal with `attempts` in state and in the active receipt row.
+A precheck that finds a version already visible can skip it at zero attempts.
+A retry that succeeds on attempt two has a cumulative count of two even if
+the current receipt's `evidence.attempts` lists just one call. Readiness and
+reconciliation poll counts measure registry observations separately.
+
+A historical upload can predate the journal. A trusted terminal resume skip
+or recovery that only checks visibility cannot reconstruct that earlier
+count. The state and receipt must still agree. A later skip never resets
+a recorded attempt number. If `shipper status --durable` reports
+`evidence_disagreement`, preserve the files and inspect the journal before
+retrying. Do not edit the counters or raise the retry limit to hide drift.
 
 ## Event order and wall-clock time
 
@@ -96,7 +112,9 @@ end of replay. The history array need not be globally chronological.
 
 ## The invariant
 
-> The set of `package_published` events in `events.jsonl` MUST equal the set of packages with `state.state == "published"` in `state.json`.
+> Published package identities in `state.json` must match the union of
+> `package_published` events and trusted `package_skipped` events with the
+> exact reason `resume: state already published`. Other skips do not count.
 
 Drift between events and state is a bug. Per [#93](https://github.com/EffortlessMetrics/shipper/issues/93), an end-of-run consistency check enforces this and emits `state_event_drift_detected` on mismatch.
 
@@ -104,7 +122,7 @@ Drift between events and state is a bug. Per [#93](https://github.com/Effortless
 
 `shipper resume` reads `state.json` to decide which packages to skip. If state.json drifts from events, resume could either re-publish duplicates (state under-reports success) or refuse to continue valid work (state over-reports success).
 
-The contract guarantees: even if `state.json` is corrupted or deleted, the run can be reconstructed from `events.jsonl` alone (per [#101](https://github.com/EffortlessMetrics/shipper/issues/101)'s state-rebuild capability).
+The [state rebuild API](https://github.com/EffortlessMetrics/shipper/issues/101) replays recorded transitions with the supplied registry identity. Fields missing from a historical journal can remain unknown. Preserve the original evidence before attempting recovery.
 
 ## Field-name caveat
 
