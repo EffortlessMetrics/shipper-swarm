@@ -944,6 +944,268 @@ exec "$REAL_CARGO" "$@"
     }
 }
 
+#[cfg(unix)]
+fn preflight_cargo_fixture(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let cargo = root.join("preflight-cargo-fixture");
+    let ledger = root.join("preflight-cargo-ledger");
+    fs::write(
+        &cargo,
+        r#"#!/bin/sh
+if [ "$1" = publish ]; then
+    printf '%s\n' "$*" >> "$CARGO_CALL_LEDGER"
+    for arg in "$@"; do
+        if [ "$arg" = --dry-run ]; then
+            exit "$FIXTURE_DRY_RUN_EXIT"
+        fi
+    done
+    exit 98
+fi
+exec "$REAL_CARGO" "$@"
+"#,
+    )
+    .expect("write cargo fixture");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).expect("chmod");
+    (cargo, ledger)
+}
+
+#[test]
+#[cfg(unix)]
+fn preflight_contradictory_registry_observations_remain_investigative() {
+    for (version_status, expected_action) in [(404, "publish"), (200, "investigate_unknowns")] {
+        let td = tempdir().expect("tempdir");
+        create_workspace(td.path());
+        let registry = spawn_registry(vec![version_status, 404], 2);
+        let (cargo, ledger) = preflight_cargo_fixture(td.path());
+        let output = loopback_shipper_cmd()
+            .arg("--manifest-path")
+            .arg(td.path().join("Cargo.toml"))
+            .arg("--api-base")
+            .arg(&registry.base_url)
+            .args([
+                "--allow-dirty",
+                "--skip-ownership-check",
+                "--policy",
+                "safe",
+            ])
+            .args([
+                "--verify-mode",
+                "workspace",
+                "preflight",
+                "--preflight-only",
+                "--format",
+                "json",
+            ])
+            .env("SHIPPER_CARGO_BIN", &cargo)
+            .env("REAL_CARGO", env::var("CARGO").expect("actual cargo"))
+            .env("CARGO_CALL_LEDGER", &ledger)
+            .env("FIXTURE_DRY_RUN_EXIT", "0")
+            .env("CARGO_HOME", td.path().join("cargo-home"))
+            .env_remove("CARGO_REGISTRY_TOKEN")
+            .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+            .output()
+            .expect("preflight");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        registry.join();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+        assert_eq!(report["packages"][0]["is_new_crate"], true);
+        assert_eq!(
+            report["packages"][0]["already_published"],
+            version_status == 200
+        );
+        assert_eq!(report["packages"][0]["dry_run_status"], "passed");
+        assert_eq!(report["outcome"]["next_action"]["kind"], expected_action);
+        assert_eq!(report["outcome"]["publication_performed"], false);
+        let calls = fs::read_to_string(ledger).expect("dry-run ledger");
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.contains("--dry-run"));
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn preflight_empty_plan_reports_workspace_failure_without_registry_proof() {
+    for format in ["json", "text"] {
+        let td = tempdir().expect("tempdir");
+        create_workspace(td.path());
+        let manifest = td.path().join("demo/Cargo.toml");
+        let contents = fs::read_to_string(&manifest).expect("manifest");
+        fs::write(manifest, format!("{contents}\npublish = false\n"))
+            .expect("nonpublishing package");
+        let registry = spawn_registry(Vec::new(), 0);
+        let (cargo, ledger) = preflight_cargo_fixture(td.path());
+        let output = loopback_shipper_cmd()
+            .arg("--manifest-path")
+            .arg(td.path().join("Cargo.toml"))
+            .arg("--api-base")
+            .arg(&registry.base_url)
+            .args([
+                "--allow-dirty",
+                "--skip-ownership-check",
+                "--policy",
+                "safe",
+            ])
+            .args([
+                "--verify-mode",
+                "workspace",
+                "preflight",
+                "--preflight-only",
+                "--format",
+                format,
+            ])
+            .env("SHIPPER_CARGO_BIN", &cargo)
+            .env("REAL_CARGO", env::var("CARGO").expect("actual cargo"))
+            .env("CARGO_CALL_LEDGER", &ledger)
+            .env("FIXTURE_DRY_RUN_EXIT", "17")
+            .env("CARGO_HOME", td.path().join("cargo-home"))
+            .env_remove("CARGO_REGISTRY_TOKEN")
+            .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+            .output()
+            .expect("preflight");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        registry.join();
+        if format == "json" {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+            assert_eq!(report["packages"], serde_json::json!([]));
+            assert_eq!(report["finishability"], "failed");
+            assert!(
+                report["failed_checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["id"] == "workspace_dry_run" && item["status"] == "failed")
+            );
+            assert!(
+                report["proofs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|item| item["id"] != "registry_version_checks"
+                        && item["id"] != "local_dry_run")
+            );
+        } else {
+            let stdout = shipper_output_sanitizer::strip_ansi(
+                &String::from_utf8(output.stdout).expect("stdout"),
+            );
+            assert!(stdout.contains("Workspace Dry-run Failure"));
+            assert!(!stdout.contains("Failed checks:\n    - none."));
+        }
+        let calls = fs::read_to_string(ledger).expect("dry-run ledger");
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.contains("--dry-run"));
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn preflight_mixed_owners_queries_report_the_successful_fraction() {
+    for format in ["json", "text"] {
+        let td = tempdir().expect("tempdir");
+        create_workspace(td.path());
+        write_file(
+            &td.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"demo\", \"other\"]\nresolver = \"2\"\n",
+        );
+        write_file(
+            &td.path().join("other/Cargo.toml"),
+            "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(&td.path().join("other/src/lib.rs"), "pub fn other() {}\n");
+        let server = Server::http("127.0.0.1:0").expect("server");
+        let base_url = format!("http://{}", server.server_addr());
+        let handle = thread::spawn(move || {
+            for _ in 0..6 {
+                let Some(request) = server
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("receive")
+                else {
+                    break;
+                };
+                let (status, body) = if request.url().ends_with("/demo/owners") {
+                    (200, r#"{"users":[]}"#)
+                } else if request.url().ends_with("/other/owners") {
+                    (500, "{}")
+                } else if request.url().ends_with("/0.1.0") {
+                    (404, "{}")
+                } else {
+                    (200, "{}")
+                };
+                request
+                    .respond(Response::from_string(body).with_status_code(StatusCode(status)))
+                    .expect("respond");
+            }
+        });
+        let registry = TestRegistry { base_url, handle };
+        let (cargo, ledger) = preflight_cargo_fixture(td.path());
+        let output = loopback_shipper_cmd()
+            .arg("--manifest-path")
+            .arg(td.path().join("Cargo.toml"))
+            .arg("--api-base")
+            .arg(&registry.base_url)
+            .args([
+                "--allow-dirty",
+                "--policy",
+                "safe",
+                "--verify-mode",
+                "workspace",
+                "preflight",
+                "--preflight-only",
+                "--format",
+                format,
+            ])
+            .env("SHIPPER_CARGO_BIN", &cargo)
+            .env("REAL_CARGO", env::var("CARGO").expect("actual cargo"))
+            .env("CARGO_CALL_LEDGER", &ledger)
+            .env("FIXTURE_DRY_RUN_EXIT", "0")
+            .env("CARGO_HOME", td.path().join("cargo-home"))
+            .env("CARGO_REGISTRY_TOKEN", "local-owners-fixture-token")
+            .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+            .output()
+            .expect("preflight");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        registry.join();
+        if format == "json" {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+            assert_eq!(report["finishability"], "not_proven");
+            assert_eq!(report["packages"][0]["owners_query_status"], "passed");
+            assert_eq!(report["packages"][1]["owners_query_status"], "failed");
+            let query = report["proofs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == "owners_query")
+                .expect("query proof");
+            assert_eq!(query["packages"], serde_json::json!(["demo@0.1.0"]));
+            assert!(
+                query["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("1 of 2 packages")
+            );
+        } else {
+            let stdout = shipper_output_sanitizer::strip_ansi(
+                &String::from_utf8(output.stdout).expect("stdout"),
+            );
+            assert!(stdout.contains("public owners queries succeeded for 1 of 2 packages"));
+        }
+        let calls = fs::read_to_string(ledger).expect("dry-run ledger");
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.contains("--dry-run"));
+    }
+}
+
 #[test]
 fn preflight_command_reports_already_published() {
     let td = tempdir().expect("tempdir");

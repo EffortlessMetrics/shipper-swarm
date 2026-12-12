@@ -82,12 +82,16 @@ fn workspace_dry_run(
                 if let Some(parent) = sidecar_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                if let Err(e) = std::fs::write(&sidecar_path, &full_stripped) {
-                    reporter.warn(&format!(
-                        "failed to write preflight workspace-verify sidecar at {}: {e}",
-                        sidecar_path.display()
-                    ));
-                }
+                let sidecar = match std::fs::write(&sidecar_path, &full_stripped) {
+                    Ok(()) => sidecar_path.display().to_string(),
+                    Err(error) => {
+                        reporter.warn(&format!(
+                            "failed to write preflight workspace-verify sidecar at {}: {error}",
+                            sidecar_path.display()
+                        ));
+                        "unavailable".to_string()
+                    }
+                };
                 // The sidecar path is deterministic (<state_dir>/preflight_
                 // workspace_verify.txt); documented in the runbook. Keeping
                 // the success path quiet avoids churn in operator output
@@ -99,9 +103,10 @@ fn workspace_dry_run(
                     6,
                 );
                 let summary = format!(
-                    "workspace dry-run: exit_code={}; sidecar={}; stderr_tail_summary={:?}",
+                    "workspace dry-run: exit_code={}; sidecar={}; sidecar_bytes={}; stderr_tail_summary={:?}",
                     output.exit_code,
-                    sidecar_path.display(),
+                    sidecar,
+                    full_stripped.len(),
                     tail_summary
                 );
                 (status, summary)

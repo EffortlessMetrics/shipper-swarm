@@ -283,16 +283,17 @@ that could silently drop that context.
 
 ### NotProven
 
-No completed check established failure, but at least one required proof is
+No failed dry run was recorded, but at least one required proof is
 missing. Examples include unverified publishing authority after a successful
 public owners query, a first publication, and skipped or unavailable dry-run
 evidence. A detected token is not proof of its actor or scopes.
 
-**Action:** If every selected package is a first-publish candidate, review the
-advisory and deliberately publish or rehearse with the same selection. If the
-selection includes an existing crate, inspect authentication and ownership
-before rerunning preflight; Shipper does not treat that mixed-selection
-uncertainty as permission to publish.
+**Action:** If every selected package is new, no selected version is already
+published, and every selected dry run actually passed, review the advisory and
+deliberately publish or rehearse with the same selection. Otherwise investigate
+the named gaps before rerunning preflight. Skipped or missing verification,
+contradictory registry observations, and uncertainty about an existing crate
+do not justify a first-publication recommendation.
 
 ### Failed
 
@@ -452,9 +453,14 @@ listing as publication authorization.
 2. Run `cargo login` to create credentials
 3. Reassess the named authority gap; skipping the query does not prove permission
 
-### Preflight shows "FAILED" for ownership
+### Owners query failed
 
-**Possible causes:** The owners query was refused or could not complete. Inspect the actual error; a public owners response cannot establish the credential's scopes in either direction.
+The owners query was refused or could not complete. In strict mode this stops
+the command with an error. In non-strict mode the package has
+`owners_query_status: "failed"` and its authority remains unverified; a
+successful dry run can still yield `not_proven`. Inspect the actual error.
+Neither a failed query nor a public owners response establishes the
+credential's scopes.
 
 **Solutions:**
 1. Verify you're listed as an owner: `cargo owner --list <crate-name>`

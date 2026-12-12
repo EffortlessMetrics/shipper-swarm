@@ -66,6 +66,7 @@ struct EvidenceItem {
 struct Checked {
     name: String,
     version: String,
+    auth_type: String,
     ownership_verified: bool,
     owners_query_status: String,
     dry_run_passed: bool,
@@ -160,22 +161,34 @@ pub(crate) fn verify(directory: &Path) -> Result<()> {
     );
     ensure!(
         exact_evidence(&report.proofs, "local_dry_run", "passed", &packages)
-            && !report
+            && exact_evidence(
+                &report.proofs,
+                "registry_version_checks",
+                "completed",
+                &packages
+            )
+            && exact_evidence(&report.proofs, "owners_query", "completed", &packages)
+            && report.proofs.iter().all(|item| match item.id.as_str() {
+                "local_dry_run" | "registry_version_checks" | "owners_query" => true,
+                "registry_pacing_estimate" =>
+                    item.status == "completed" && item.packages.is_empty(),
+                _ => false,
+            })
+            && report
                 .proofs
                 .iter()
-                .any(|item| item.id == "local_dry_run_partial")
-            && (!authority_gap
-                || exact_evidence(&report.proofs, "owners_query", "completed", &packages)),
+                .filter(|item| item.id == "registry_pacing_estimate")
+                .count()
+                <= 1,
         "missing or contradictory preflight check evidence"
     );
 
     ensure!(
-        report.packages.len() == plan.publishable_count
-            && report
-                .dry_run_output
-                .starts_with("workspace dry-run: exit_code=0;"),
-        "expected a complete report and successful workspace dry run"
+        report.packages.len() == plan.publishable_count,
+        "expected a complete report"
     );
+    let expected_workspace_bytes = retained_workspace_bytes(&report.dry_run_output)
+        .context("missing successful workspace transcript reference or byte length")?;
     for (planned, checked) in plan.packages.iter().zip(&report.packages) {
         ensure!(
             checked.name == planned.name && checked.version == planned.version,
@@ -189,6 +202,7 @@ pub(crate) fn verify(directory: &Path) -> Result<()> {
         ensure!(
             checked.dry_run_passed
                 && checked.dry_run_status == "passed"
+                && checked.auth_type == "token"
                 && !checked.is_new_crate
                 && checked.owners_query_status == "passed"
                 && checked.ownership_verified != authority_gap,
@@ -206,14 +220,38 @@ pub(crate) fn verify(directory: &Path) -> Result<()> {
     let evidence = fs::read_to_string(directory.join("preflight_workspace_verify.txt"))
         .context("workspace dry-run evidence is missing")?;
     ensure!(
-        evidence.lines().next() == Some("workspace dry-run: exit_code=0"),
-        "workspace dry-run did not succeed"
+        evidence.len() == expected_workspace_bytes && complete_workspace_transcript(&evidence),
+        "workspace dry-run did not succeed or its transcript is incomplete"
     );
     println!(
         "Release preflight accepted for all {} planned updates; authority policy: {}",
         plan.publishable_count, identity.preflight_authority_policy
     );
     Ok(())
+}
+
+fn retained_workspace_bytes(summary: &str) -> Option<usize> {
+    let (sidecar, rest) = summary
+        .strip_prefix("workspace dry-run: exit_code=0; sidecar=")?
+        .split_once("; sidecar_bytes=")?;
+    let (bytes, tail) = rest.split_once("; stderr_tail_summary=")?;
+    // A checkpoint may move between checkouts or operating systems. Read only
+    // the retained local file; its reported prior directory is not authority.
+    if tail.is_empty()
+        || sidecar.rsplit(['/', '\\']).next() != Some("preflight_workspace_verify.txt")
+        || bytes.is_empty()
+        || !bytes.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    bytes.parse().ok()
+}
+
+fn complete_workspace_transcript(evidence: &str) -> bool {
+    evidence
+        .strip_prefix("workspace dry-run: exit_code=0\n\n--- stdout ---\n")
+        .and_then(|body| body.split_once("\n\n--- stderr ---\n"))
+        .is_some_and(|(_, stderr)| stderr.ends_with('\n'))
 }
 
 fn exact_evidence(items: &[EvidenceItem], id: &str, status: &str, packages: &[String]) -> bool {

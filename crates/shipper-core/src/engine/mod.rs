@@ -5264,6 +5264,41 @@ mod tests {
 
     #[test]
     #[serial]
+    fn preflight_workspace_write_failure_keeps_execution_fact_without_artifact_claim() {
+        let td = tempdir().expect("tempdir");
+        let bin = td.path().join("bin");
+        write_fake_tools(&bin);
+        with_test_env(
+            &bin,
+            vec![("SHIPPER_CARGO_EXIT", Some("0".to_string()))],
+            || {
+                let ws = planned_workspace(td.path(), "http://127.0.0.1:9".to_string());
+                let opts = default_opts(PathBuf::from(".shipper"));
+                let not_directory = td.path().join("retained-file");
+                fs::write(&not_directory, b"preserve me").expect("sentinel");
+                let outcome = preflight::dry_run::execute(
+                    &ws,
+                    &opts,
+                    &policy_effects(&opts),
+                    &not_directory,
+                    &mut CollectingReporter::default(),
+                );
+                assert!(outcome.workspace_status.is_passed());
+                assert!(
+                    outcome
+                        .workspace_output
+                        .contains("sidecar=unavailable; sidecar_bytes=")
+                );
+                assert_eq!(
+                    fs::read(not_directory).expect("sentinel remains"),
+                    b"preserve me"
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[serial]
     fn preflight_empty_plan_preserves_executed_workspace_failure() {
         for (exit, expected) in [
             ("1", Finishability::Failed),

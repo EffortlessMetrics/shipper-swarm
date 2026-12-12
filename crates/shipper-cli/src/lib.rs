@@ -4101,10 +4101,9 @@ fn build_preflight_outcome(rep: &PreflightReport) -> PreflightOutcomeReport {
 
 fn all_packages_are_first_publish_candidates(rep: &PreflightReport) -> bool {
     !rep.packages.is_empty()
-        && rep
-            .packages
-            .iter()
-            .all(|package| package.is_new_crate && package.dry_run_status.is_passed())
+        && rep.packages.iter().all(|package| {
+            package.is_new_crate && !package.already_published && package.dry_run_status.is_passed()
+        })
 }
 
 fn preflight_outcome_summary(outcome: &PreflightOutcomeReport) -> &'static str {
@@ -4369,16 +4368,18 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
         });
     }
 
-    proofs.push(PreflightEvidenceItem {
-        id: "registry_version_checks",
-        status: "completed",
-        summary: format!(
-            "Registry version/new-crate checks completed for {} {}.",
-            total,
-            package_noun(total)
-        ),
-        packages: rep.packages.iter().map(package_ref).collect(),
-    });
+    if total > 0 {
+        proofs.push(PreflightEvidenceItem {
+            id: "registry_version_checks",
+            status: "completed",
+            summary: format!(
+                "Registry version/new-crate checks completed for {} {}.",
+                total,
+                package_noun(total)
+            ),
+            packages: rep.packages.iter().map(package_ref).collect(),
+        });
+    }
 
     if let Some(estimate) = &rep.estimated_publish_duration {
         proofs.push(PreflightEvidenceItem {
@@ -4402,7 +4403,10 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
         proofs.push(PreflightEvidenceItem {
             id: "owners_query",
             status: "completed",
-            summary: "Public owners queries succeeded; this does not establish credential scope or publish authority.".to_string(),
+            summary: format!(
+                "Public owners queries succeeded for {} of {} {}; this does not establish credential scope or publish authority.",
+                queried.len(), total, package_noun(total)
+            ),
             packages: queried,
         });
     }
@@ -4461,7 +4465,7 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
         gaps.push(gap);
     }
 
-    let failed_checks = dry_run_failed
+    let mut failed_checks: Vec<_> = dry_run_failed
         .iter()
         .copied()
         .map(|package| PreflightEvidenceItem {
@@ -4471,6 +4475,16 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
             packages: vec![package_ref(package)],
         })
         .collect();
+    // The engine can report an executed workspace failure with no selected
+    // packages. There is no package row on which to preserve that failure.
+    if total == 0 && rep.finishability == Finishability::Failed {
+        failed_checks.push(PreflightEvidenceItem {
+            id: "workspace_dry_run",
+            status: "failed",
+            summary: "Workspace dry-run verification failed.".to_string(),
+            packages: Vec::new(),
+        });
+    }
 
     let live_release_evidence = vec![PreflightEvidenceItem {
         id: "registry_acceptance_visibility",
