@@ -661,9 +661,16 @@ fn resume_scope_keeps_failed_uploaded_unknown_and_missing_prefix_dispositions() 
             let status = fixture.status()?;
             ensure!(status["outcome"]["execution_result"] == "partial_failure");
             ensure!(
-                status["outcome"]["safe_to_resume"]["value"] == (action == "resume"),
+                status["outcome"]["safe_to_resume"]["value"]
+                    == (action == "resume" || state_name == "uploaded"),
                 "{status}"
             );
+            if state_name == "uploaded" {
+                ensure!(
+                    status["outcome"]["next_action"]["kind"] == "resume",
+                    "{status}"
+                );
+            }
             fixture.assert_no_publish();
         }
     }

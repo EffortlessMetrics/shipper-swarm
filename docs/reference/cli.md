@@ -294,13 +294,25 @@ Durable status reports one of `no_evidence`, `terminal`, `interrupted`,
 `outcome.next_action.kind` together. A `terminal` result describes a finalized
 invocation. A partial failure can still have pending work. An unfinished run
 needs evidence that its publisher has stopped before status can recommend
-resume. The retained upload witness must also permit another attempt, and a
-retry that requires a controlled stop must retain its matching stop marker.
-Agreement between state, replay, and reconciliation alone does not satisfy
-these admission checks. Durable status reads this evidence without acquiring
+resume. Each package must have evidence compatible with its next operation.
+A retry that requires a controlled stop must retain its matching stop marker.
+Durable status reads this evidence without acquiring
 writer ownership or changing the retained files. Corrupt or unreadable
 evidence is a command error (exit `1`, empty stdout, diagnostic on stderr)
 before a durable envelope can be classified.
+
+If Cargo accepted an upload and the registry has yet to show the version,
+the publish summary can report `wait_for_registry`. With matching upload
+evidence, `status --durable` can then recommend `resume`. For that package
+Shipper checks visibility and preserves the original Cargo attempt. It
+does not submit it again. A missing version or an unavailable registry
+leaves the upload pending verification. Other packages can still need a
+first upload or a retry. Check the whole plan before resuming with the
+original manifest, registry and state directory.
+
+An `Uploaded` state alone cannot prove Cargo accepted the upload. An
+unresolved attempt for another crate, conflicting evidence or an unknown
+publisher identity on an unfinished run prevents a resume recommendation.
 
 Durable status checks each crate version’s ordered reconciliation outcomes
 against the event log.

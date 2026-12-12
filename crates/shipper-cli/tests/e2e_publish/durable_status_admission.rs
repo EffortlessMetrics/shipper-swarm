@@ -10,6 +10,9 @@ use shipper_core::types::{EventType, ExecutionState, PublishEvent, Reconciliatio
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+#[path = "durable_uploaded_advice.rs"]
+mod durable_uploaded_advice;
+
 const ORPHAN_STATE: &str = "SHIPPER_TEST_ADVICE_ORPHAN_STATE";
 const ORPHAN_ROOT: &str = "SHIPPER_TEST_ADVICE_ORPHAN_ROOT";
 const ORPHAN_PLAN: &str = "SHIPPER_TEST_ADVICE_ORPHAN_PLAN";

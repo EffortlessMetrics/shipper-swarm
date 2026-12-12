@@ -99,9 +99,14 @@ from authoritative local events plus matching state, receipt, reconciliation,
 and affirmative liveness evidence. It does not query a registry or publish,
 and `publication_performed` is always false. Matching unfinished evidence
 whose exact local process is proven absent and whose package posture is
-pending or retryable may report `outcome.safe_to_resume.value: true`, but the
-retained upload witness and any required controlled-stop marker must first
-satisfy the engine's shared read-only admission predicates. A later conclusive
+pending, retryable or awaiting visibility of an acknowledged upload can
+report `outcome.safe_to_resume.value: true`. Both unfinished and finalized
+partial runs require the entire packet to pass the shared read-only upload
+and controlled-stop checks. Acknowledgement applies only to the exact crate
+version with matching retained state and ordered upload evidence. Resume
+checks its visibility without another Cargo upload. A state-only historical
+count, an attempted command or a modern readiness probe cannot establish
+acknowledgement. No field is added to the envelope. A later conclusive
 reconciliation does not excuse an incomplete newer attempt. The action remains
 commandless because this envelope does not encode the complete manifest,
 config, registry, and state-directory invocation context needed for a replayable

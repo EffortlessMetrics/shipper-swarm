@@ -125,6 +125,23 @@ pub fn unfinished_evidence_consistent(
     )
 }
 
+/// Identify retained uploads that the executor can only verify for visibility.
+/// The caller must separately establish consistency, identity and liveness.
+pub fn acknowledged_upload_keys(
+    state: &ExecutionState,
+    events: &crate::state::events::EventLog,
+) -> std::collections::BTreeSet<String> {
+    crate::state::upload_evidence::UploadWitness::by_package(events)
+        .into_iter()
+        .filter_map(|(key, witness)| {
+            let progress = state.packages.get(key)?;
+            (witness.acknowledges(progress)
+                && crate::runtime::execution::pkg_key(&progress.name, &progress.version) == key)
+                .then(|| key.to_owned())
+        })
+        .collect()
+}
+
 /// Check the engine's necessary upload-witness and controlled-stop predicates
 /// before advising a new attempt. This is read-only and does not reserve a
 /// writer, query a registry, or replace plan/history/liveness validation.

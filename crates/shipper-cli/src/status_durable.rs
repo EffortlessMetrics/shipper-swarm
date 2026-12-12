@@ -1,5 +1,6 @@
 //! Durable, read-only status adapter over authoritative local evidence.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -8,8 +9,9 @@ use serde::Serialize;
 
 use crate::output::outcome::{ActionKind, OperatorAction};
 use shipper_core::cli_bridge::{
-    RunLiveness, RunObservation, controlled_stop_evidence_consistent, has_latest_still_unknown,
-    observe_run, resume_evidence_permits_advice, unfinished_evidence_consistent,
+    RunLiveness, RunObservation, acknowledged_upload_keys, controlled_stop_evidence_consistent,
+    has_latest_still_unknown, observe_run, resume_evidence_permits_advice,
+    unfinished_evidence_consistent,
 };
 use shipper_core::state::consistency::{verify_finalization_consistency, verify_plan_completion};
 use shipper_core::state::events::{EVENTS_FILE, EventLog, events_path};
@@ -88,6 +90,7 @@ struct EvidencePacket {
     finalization_consistent: Option<bool>,
     unfinished_consistent: Option<bool>,
     resume_evidence_permits_advice: Option<bool>,
+    acknowledged: BTreeSet<String>,
     controlled_stop_consistent: Option<bool>,
     cleanup_incomplete: bool,
     evidence: Vec<String>,
@@ -177,9 +180,12 @@ fn load_evidence(
         )?),
         _ => None,
     };
-    let resume_evidence_permits_advice = match (&state, &receipt) {
-        _ if cleanup_incomplete => None,
-        (Some(state), None) => Some(resume_evidence_permits_advice(
+    let acknowledged = state
+        .as_ref()
+        .map(|s| acknowledged_upload_keys(s, &retained_events))
+        .unwrap_or_default();
+    let resume_evidence_permits_advice = match state.as_ref() {
+        Some(state) if !cleanup_incomplete => Some(resume_evidence_permits_advice(
             plan,
             resolved_state_dir,
             state,
@@ -208,6 +214,7 @@ fn load_evidence(
         finalization_consistent,
         unfinished_consistent,
         resume_evidence_permits_advice,
+        acknowledged,
         controlled_stop_consistent,
         cleanup_incomplete,
         evidence,
@@ -345,11 +352,13 @@ fn classify_controlled_stop(
     let Some(state) = packet.state.as_ref() else {
         return disagreement(plan_id, None, packet.evidence);
     };
-    let (safe_to_resume, next_action) = action_for_posture(
-        package_posture(state.packages.values().map(|package| &package.state)),
-        configured_state_dir,
-        false,
-    );
+    if contains_ambiguity(&packet) {
+        return ambiguous(plan_id, None, packet.evidence);
+    }
+    let Some(posture) = checked_posture(state, &packet) else {
+        return disagreement(plan_id, None, packet.evidence);
+    };
+    let (safe_to_resume, next_action) = action_for_posture(posture, configured_state_dir, false);
     outcome(
         DurableStatus::Interrupted,
         plan_id,
@@ -376,7 +385,9 @@ fn classify_finished(
         return ambiguous(plan_id, Some(result.clone()), packet.evidence);
     }
 
-    let posture = package_posture(state.packages.values().map(|package| &package.state));
+    let Some(posture) = checked_posture(state, &packet) else {
+        return disagreement(plan_id, Some(result.clone()), packet.evidence);
+    };
     let (safe_to_resume, next_action) = action_for_posture(posture, configured_state_dir, true);
     outcome(
         DurableStatus::Terminal,
@@ -432,12 +443,9 @@ fn classify_unfinished(
             let Some(state) = packet.state.as_ref() else {
                 return disagreement(plan_id, None, packet.evidence);
             };
-            let posture = package_posture(state.packages.values().map(|package| &package.state));
-            if matches!(posture, PackagePosture::Resumable)
-                && packet.resume_evidence_permits_advice != Some(true)
-            {
+            let Some(posture) = checked_posture(state, &packet) else {
                 return disagreement(plan_id, None, packet.evidence);
-            }
+            };
             let (safe_to_resume, next_action) =
                 action_for_posture(posture, configured_state_dir, false);
             outcome(
@@ -462,15 +470,37 @@ enum PackagePosture {
     Disagreement,
 }
 
-fn package_posture<'a>(states: impl Iterator<Item = &'a PackageState>) -> PackagePosture {
+// A single acknowledged upload must never vouch for the rest of the packet.
+// All paths to Resume require the same full admission evidence.
+fn checked_posture(state: &ExecutionState, packet: &EvidencePacket) -> Option<PackagePosture> {
+    let posture = package_posture(
+        state
+            .packages
+            .iter()
+            .map(|(key, progress)| (&progress.state, packet.acknowledged.contains(key))),
+    );
+    if matches!(posture, PackagePosture::Resumable)
+        && packet.resume_evidence_permits_advice != Some(true)
+    {
+        return None;
+    }
+    Some(posture)
+}
+
+fn package_posture<'a>(states: impl Iterator<Item = (&'a PackageState, bool)>) -> PackagePosture {
     let mut saw_state = false;
     let mut resumable = false;
     let mut permanent = false;
     let mut ambiguous = false;
-    for state in states {
+    for (state, acknowledged) in states {
         saw_state = true;
         match state {
             PackageState::CleanupIncomplete { .. } => return PackagePosture::CleanupIncomplete,
+            PackageState::Uploaded
+            | PackageState::Failed {
+                class: ErrorClass::Ambiguous,
+                ..
+            } if acknowledged => resumable = true,
             PackageState::Ambiguous { .. }
             | PackageState::Uploaded
             | PackageState::Failed {
@@ -530,7 +560,7 @@ fn action_for_posture(
             SafeResumePosture {
                 value: Some(true),
                 reason:
-                    "durable state identifies retryable or pending work and all identities match"
+                    "durable evidence supports resuming pending work, retries or verification of accepted uploads"
                         .to_string(),
             },
             OperatorAction::posture(
@@ -565,28 +595,17 @@ fn contains_cleanup_hold(packet: &EvidencePacket) -> bool {
 
 fn contains_ambiguity(packet: &EvidencePacket) -> bool {
     let state_ambiguous = packet.state.as_ref().is_some_and(|state| {
-        state.packages.values().any(|package| {
-            matches!(
-                package.state,
-                PackageState::Ambiguous { .. }
-                    | PackageState::Uploaded
-                    | PackageState::Failed {
-                        class: ErrorClass::Ambiguous,
-                        ..
-                    }
-            )
+        state.packages.iter().any(|(key, package)| {
+            unresolved_upload(&package.state, packet.acknowledged.contains(key))
         })
     });
     let receipt_ambiguous = packet.receipt.as_ref().is_some_and(|receipt| {
         receipt.packages.iter().any(|package| {
-            matches!(
-                package.state,
-                PackageState::Ambiguous { .. }
-                    | PackageState::Uploaded
-                    | PackageState::Failed {
-                        class: ErrorClass::Ambiguous,
-                        ..
-                    }
+            unresolved_upload(
+                &package.state,
+                packet
+                    .acknowledged
+                    .contains(&format!("{}@{}", package.name, package.version)),
             )
         })
     });
@@ -596,6 +615,18 @@ fn contains_ambiguity(packet: &EvidencePacket) -> bool {
             .reconciliation
             .as_ref()
             .is_some_and(has_latest_still_unknown)
+}
+
+fn unresolved_upload(state: &PackageState, acknowledged: bool) -> bool {
+    match state {
+        PackageState::Ambiguous { .. } => true,
+        PackageState::Uploaded
+        | PackageState::Failed {
+            class: ErrorClass::Ambiguous,
+            ..
+        } => !acknowledged,
+        _ => false,
+    }
 }
 
 fn identities_disagree(plan: &ReleasePlan, packet: &EvidencePacket) -> bool {
@@ -931,6 +962,7 @@ mod tests {
             finalization_consistent: None,
             unfinished_consistent: Some(true),
             resume_evidence_permits_advice: Some(true),
+            acknowledged: BTreeSet::new(),
             controlled_stop_consistent: None,
             cleanup_incomplete: false,
             evidence: vec![".operator-state/events.jsonl".into()],
@@ -952,6 +984,144 @@ mod tests {
             "unexpected command presence"
         );
         ensure!(!outcome.publication_performed, "status must be read-only");
+        Ok(())
+    }
+
+    #[test]
+    fn durable_upload_advice_requires_positive_package_specific_evidence() -> Result<()> {
+        let key = "demo@0.1.0";
+        let upload = state(PackageState::Uploaded);
+        let attempted = |attempt, max_attempts| EventType::PackageAttempted {
+            attempt,
+            max_attempts,
+            command: "cargo publish".into(),
+        };
+        let output = EventType::PackageOutput {
+            stdout_tail: "uploaded".into(),
+            stderr_tail: String::new(),
+        };
+        let started = EventType::ReadinessStarted {
+            method: shipper_core::types::ReadinessMethod::Api,
+        };
+        let failure = EventType::PackageFailed {
+            class: ErrorClass::Ambiguous,
+            message: "visibility".into(),
+        };
+        let failed = state(PackageState::Failed {
+            class: ErrorClass::Ambiguous,
+            message: "visibility".into(),
+        });
+        let log = |package: &str, events: Vec<EventType>| {
+            let mut log = EventLog::new();
+            for event_type in events {
+                log.record(PublishEvent {
+                    timestamp: Utc::now(),
+                    package: package.into(),
+                    event_type,
+                });
+            }
+            log
+        };
+        for events in [
+            vec![],
+            vec![attempted(1, 0)],
+            vec![attempted(2, 0), output.clone()],
+            vec![attempted(2, 0), output.clone(), started.clone()],
+            vec![attempted(1, 3), output.clone(), started.clone()],
+            vec![
+                attempted(1, 3),
+                EventType::PackageNotLaunched {
+                    attempt: 1,
+                    message: "no process".into(),
+                },
+            ],
+            vec![
+                attempted(1, 3),
+                EventType::PackageUploadUnconfirmed {
+                    class: ErrorClass::Ambiguous,
+                    message: "unknown".into(),
+                },
+            ],
+        ] {
+            ensure!(acknowledged_upload_keys(&upload, &log(key, events)).is_empty());
+        }
+        for wrong in ["other@0.1.0", "demo@0.2.0"] {
+            ensure!(
+                acknowledged_upload_keys(&upload, &log(wrong, vec![EventType::PackageUploaded]))
+                    .is_empty()
+            );
+        }
+        for number in [1, 2] {
+            let mut events = vec![attempted(number, 0), output.clone(), started.clone()];
+            ensure!(
+                acknowledged_upload_keys(&upload, &log(key, events.clone())).contains(key)
+                    == (number == 1)
+            );
+            events.push(failure.clone());
+            ensure!(
+                acknowledged_upload_keys(&failed, &log(key, events)).contains(key) == (number == 1)
+            );
+        }
+        let legacy = log(key, vec![attempted(1, 0), output]);
+        ensure!(acknowledged_upload_keys(&upload, &legacy).contains(key));
+        let dir = tempfile::tempdir()?;
+        let path = events_path(dir.path());
+        legacy.write_to_file(&path)?;
+        // An executor-compatible v0.4 save before ReadinessStarted still
+        // cannot pass the stricter status reader without matching replay.
+        ensure!(!unfinished_evidence_consistent(&path, &upload, None)?);
+        Ok(())
+    }
+
+    #[test]
+    fn durable_advice_checks_the_entire_packet_before_resume() -> Result<()> {
+        let plan = plan();
+        let configured = Path::new(".operator-state");
+        for finished in [false, true] {
+            for admission in [None, Some(false), Some(true)] {
+                let mut evidence = packet(
+                    if finished {
+                        RunObservation::Finished {
+                            plan_id: Some(plan.plan_id.clone()),
+                            result: ExecutionResult::PartialFailure,
+                        }
+                    } else {
+                        RunObservation::Unfinished {
+                            plan_id: Some(plan.plan_id.clone()),
+                            liveness: RunLiveness::NotLive,
+                        }
+                    },
+                    Some(PackageState::Uploaded),
+                );
+                evidence.acknowledged.insert("demo@0.1.0".into());
+                evidence.resume_evidence_permits_advice = admission;
+                if finished {
+                    evidence.receipt = Some(receipt(
+                        ExecutionResult::PartialFailure,
+                        PackageState::Uploaded,
+                    ));
+                    evidence.finalization_consistent = Some(true);
+                }
+                let can_resume = admission == Some(true);
+                assert_posture(
+                    &classify(&plan, configured, evidence),
+                    if !can_resume {
+                        DurableStatus::EvidenceDisagreement
+                    } else if finished {
+                        DurableStatus::Terminal
+                    } else {
+                        DurableStatus::Interrupted
+                    },
+                    Some(can_resume),
+                    if can_resume {
+                        ActionKind::Resume
+                    } else {
+                        ActionKind::StopAndInvestigate
+                    },
+                    false,
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -1158,6 +1328,7 @@ mod tests {
                     finalization_consistent: None,
                     unfinished_consistent: None,
                     resume_evidence_permits_advice: None,
+                    acknowledged: BTreeSet::new(),
                     controlled_stop_consistent: None,
                     cleanup_incomplete: false,
                     evidence: vec![".operator-state/state.json".into()],
@@ -1180,6 +1351,7 @@ mod tests {
                     finalization_consistent: None,
                     unfinished_consistent: None,
                     resume_evidence_permits_advice: None,
+                    acknowledged: BTreeSet::new(),
                     controlled_stop_consistent: None,
                     cleanup_incomplete: false,
                     evidence: vec![".operator-state/state.json".into()],
@@ -1335,10 +1507,17 @@ mod tests {
                     &registry(),
                     &path,
                 )?;
-            ensure!(
-                contains_ambiguity(&evidence) == unresolved,
-                "{key}: expected unresolved={unresolved}"
-            );
+            for posture in [PackageState::Pending, PackageState::Uploaded] {
+                evidence.acknowledged.clear();
+                if posture == PackageState::Uploaded {
+                    evidence.acknowledged.insert("demo@0.1.0".into());
+                }
+                evidence.state = Some(state(posture));
+                ensure!(
+                    contains_ambiguity(&evidence) == unresolved,
+                    "{key}: expected unresolved={unresolved}"
+                );
+            }
         }
         Ok(())
     }
@@ -1353,7 +1532,7 @@ mod tests {
             vec![hold.clone(), PackageState::Uploaded],
         ] {
             ensure!(matches!(
-                package_posture(states.iter()),
+                package_posture(states.iter().map(|s| (s, false))),
                 PackagePosture::CleanupIncomplete
             ));
         }

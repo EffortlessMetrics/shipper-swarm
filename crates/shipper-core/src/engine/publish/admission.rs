@@ -1,6 +1,5 @@
 //! Read retained publication authority before any new execution effects.
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -329,11 +328,7 @@ fn ensure_upload_checkpoint_is_safe(
     state: &ExecutionState,
     log: &events::EventLog,
 ) -> Result<()> {
-    let mut witnesses = BTreeMap::<&str, UploadWitness>::new();
-    for event in log.all_events() {
-        let witness = witnesses.entry(&event.package).or_default();
-        *witness = witness.observe(&event.event_type);
-    }
+    let witnesses = UploadWitness::by_package(log);
 
     for package in &plan.packages {
         let key = crate::runtime::execution::pkg_key(&package.name, &package.version);

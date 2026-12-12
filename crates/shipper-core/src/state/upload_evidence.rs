@@ -1,5 +1,7 @@
 //! Per-package upload evidence shared by admission, execution, and replay.
 
+use std::collections::BTreeMap;
+
 use crate::types::{
     AttemptDetail, ErrorClass, EventType, PackageProgress, PackageState, ReconciliationOutcome,
 };
@@ -22,6 +24,15 @@ pub(crate) enum UploadWitness {
 }
 
 impl UploadWitness {
+    pub(crate) fn by_package(log: &super::events::EventLog) -> BTreeMap<&str, Self> {
+        let mut witnesses = BTreeMap::<&str, Self>::new();
+        for event in log.all_events() {
+            let witness = witnesses.entry(&event.package).or_default();
+            *witness = witness.observe(&event.event_type);
+        }
+        witnesses
+    }
+
     pub(crate) fn observe(self, event: &EventType) -> Self {
         match (self, event) {
             (
@@ -120,6 +131,23 @@ impl UploadWitness {
             )
     }
 
+    /// Positive evidence that a retained upload can only check visibility.
+    /// Missing evidence may be compatible with admission but proves nothing.
+    pub(crate) fn acknowledges(self, progress: &PackageProgress) -> bool {
+        match self {
+            Self::Uploaded => progress.state == PackageState::Uploaded,
+            // The v0.4 writer could save Uploaded just before ReadinessStarted.
+            Self::LegacyUploaded(number)
+            | Self::Attempted {
+                number,
+                legacy: true,
+                output_recorded: true,
+            } => number == progress.attempts && progress.state == PackageState::Uploaded,
+            Self::LegacyVisibilityFailed(_) => self.requires_legacy_visibility_check(progress),
+            _ => false,
+        }
+    }
+
     pub(crate) fn permits(
         self,
         progress: Option<&PackageProgress>,
@@ -169,19 +197,7 @@ impl UploadWitness {
                             && detail.redacted_message.as_ref() == Some(message)
                     })
             }
-            Self::Uploaded => progress.state == PackageState::Uploaded,
-            Self::LegacyUploaded(attempt) => {
-                attempt == progress.attempts && progress.state == PackageState::Uploaded
-            }
-            Self::LegacyVisibilityFailed(_) => self.requires_legacy_visibility_check(progress),
-            // An authentic v0.4 snapshot could commit immediately before
-            // ReadinessStarted. It can still verify visibility safely.
-            Self::Attempted {
-                number,
-                legacy: true,
-                output_recorded: true,
-            } => number == progress.attempts && progress.state == PackageState::Uploaded,
-            _ => false,
+            _ => self.acknowledges(progress),
         }
     }
 }
