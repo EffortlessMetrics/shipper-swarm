@@ -525,15 +525,22 @@ Cargo output is a hint. Registry truth is the safety boundary. Never blind-retry
 Use the release record's approved version and SHA. Identify the original publish
 run, or the most recent interrupted resume run, that uploaded the last valid
 `shipper-state-final` artifact. Every publish and resume run uses this same name
-within its own run. Dispatch a new resume in `EffortlessMetrics/shipper` with that
-predecessor's run ID:
+within its own run. Follow [checkpoint approval](release/release-preparation-checklist.md#approve-the-immediate-recovery-checkpoint)
+before dispatch. Record the immediate producer's run, attempt, artifact ID and
+archive digest independently. Include the reviewed cumulative per-crate
+attempt limit in `SHIPPER_APPROVED_RESUME_PREDECESSOR` in the protected
+release environment. An interrupted first attempt can reuse the original
+ceiling of 12 if it still covers the remaining work. After a controlled stop
+at 12 attempts, a ceiling of 13 permits that crate one more attempt. Raising
+the ceiling requires review of the entire train because it applies to every crate.
+Use the approved run ID in a new dispatch. An older artifact can share the
+same plan ID even when it lacks the most recent retry.
 
 ```bash
-VERSION=<recorded-release-version>
-RELEASE_SHA=<recorded-approved-release-sha>
-RELEASE_TREE=<recorded-approved-release-tree>
-WORKFLOW_REF=<recorded-immutable-release-workflow-ref>
-WORKFLOW_SHA=<recorded-release-workflow-definition-sha>
+set -euo pipefail
+: "${VERSION:?}" "${RELEASE_SHA:?}" "${RELEASE_TREE:?}"
+: "${WORKFLOW_REF:?}" "${WORKFLOW_SHA:?}" "${PREDECESSOR_RUN_ID:?}"
+: "${APPROVAL_RECORD_REF:?}" "${APPROVAL_RECORD_SHA:?}" "${APPROVED_AUTH_POSTURE:?}"
 
 git fetch origin --prune --tags
 test "$(git rev-parse origin/main)" = "$RELEASE_SHA"
@@ -547,7 +554,7 @@ gh workflow run release.yml \
   --ref "$WORKFLOW_REF" \
   -f mode=resume \
   -f ref="$RELEASE_SHA" \
-  -f artifact_run_id=<prior-publish-or-resume-run-id> \
+  -f artifact_run_id="$PREDECESSOR_RUN_ID" \
   -f approved_sha="$RELEASE_SHA" \
   -f approved_tree="$RELEASE_TREE" \
   -f approved_version="$VERSION" \
@@ -557,8 +564,10 @@ gh workflow run release.yml \
   -f approved_auth_posture="$APPROVED_AUTH_POSTURE"
 ```
 
-The source artifact must contain `state.json`, the event/receipt evidence, and
-the matching `.shipper/release-identity.json`. The resume job validates source
+The source artifact must contain `state.json`, `events.jsonl`,
+`auth-evidence.json` and `release-identity.json`. A terminal receipt can be
+absent after interruption. The resume job checks the original auth receipt
+against the producing job, run and attempt. It also validates source
 SHA/tree, version, tag, registry, approval record, and approved auth posture
 before minting a fresh token or doing work. Record both the source artifact run
 and the resume run. Before resuming, inspect events and state; after resuming,
@@ -569,10 +578,15 @@ requested run; the download consumes its immutable artifact ID. Missing, expired
 ambiguous, or mismatched evidence stops the job without falling back to another
 run. The job summary records the selected predecessor run and artifact ID. A
 `shipper-state-preflight` artifact is not a resume input. If another interruption
-occurs, start a new resume dispatch with the just-interrupted resume run's ID;
-do not reuse the original publication artifact or rename a download manually.
-Use separate dispatches for continuation rather than rerunning the same workflow
-run, whose immutable artifact name may already have been uploaded.
+occurs, record and approve the new checkpoint before a new dispatch. Never
+reuse the original publication artifact or rename a download manually.
+Both fresh publication and resume refuse reruns. The resume job checks
+every page of the repository checkpoint
+listing for a newer or simultaneous artifact on this source. It never chooses
+a replacement. Publication and recovery share one concurrency group. Let each
+run finish and reconcile its evidence before dispatching the next attempt.
+The workflow attempts to preserve partial evidence once it invokes Shipper.
+A missing or incomplete upload requires a release-owner investigation.
 
 Do not create a new tag or start a fresh publish workflow to recover an interrupted train.
 

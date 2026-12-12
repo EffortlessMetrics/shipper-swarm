@@ -309,10 +309,11 @@ history.
 
 ### Resume mode
 
-If a release is interrupted, manually trigger the release authority's resume
-workflow (a `workflow_dispatch` with `mode: resume` and
-`artifact_run_id: <failed run id>`) — or adapt the resume job from the linked
-production workflow while preserving its artifact and identity checks.
+For Shipper's own release workflow, [approve the immediate checkpoint](../release/release-preparation-checklist.md#approve-the-immediate-recovery-checkpoint)
+before a fresh `mode=resume` dispatch. The `artifact_run_id` must match
+the protected approval for the last run, attempt, artifact ID and archive
+digest. The approval also sets the cumulative per-crate attempt limit.
+After another interruption, review the latest checkpoint again.
 
 The generated fresh-publication recipe does not download or cache mutable
 execution state. For recovery, explicitly select the source run and the named

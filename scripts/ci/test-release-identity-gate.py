@@ -356,7 +356,9 @@ def test_auth_evidence(workflow):
             assert job.index("cargo xtask release-identity") < mint < emitter, name
             step = job[emitter:].split("\n      - ", 1)[0]
             before, body = step.split("        run: |\n", 1)
-            assert "        if: always()" in before, name
+            assert re.findall(r"^        if: (.+)$", before, re.M) == [
+                "always() && (steps.auth.outcome == 'success' || steps.auth.outcome == 'failure')"
+            ], name
             assert dict(re.findall(r"^          ([A-Z_]+): (.+)$", before, re.M)) == expressions, name
             if name == "release-resume":
                 assert "steps.auth-evidence.outcome != 'success' && '!.shipper/auth-evidence.json'" in job
@@ -367,7 +369,7 @@ def test_auth_evidence(workflow):
             for selected, outcome, minted, fallback in [
                 ("trusted_publishing", "success", "true", "true"),
                 ("fallback_secret", "failure", "false", "true"),
-                ("missing", "", "", ""),
+                ("missing", "failure", "false", "false"),
             ]:
                 inputs = {**common, "SHIPPER_RELEASE_AUTH_ACTION_OUTCOME": outcome,
                           "SHIPPER_RELEASE_AUTH_TOKEN_MINTED": minted,
@@ -384,7 +386,7 @@ def test_auth_evidence(workflow):
                 count += 1
             for field, wrong in [("APPROVED_SHA", event), ("APPROVED_TREE", event_tree)]:
                 for value in (None, wrong):
-                    inputs = dict(common, SHIPPER_RELEASE_AUTH_ACTION_OUTCOME="skipped")
+                    inputs = dict(common, SHIPPER_RELEASE_AUTH_ACTION_OUTCOME="failure")
                     if value is None:
                         del inputs[field]
                     else:
@@ -574,22 +576,38 @@ def test_execution_config_drift(workflow):
         step = workflow.split("      - name: shipper " + name + "\n", 1)[1].split("\n      - ", 1)[0]
         body = step.split("        run: |\n", 1)[1]
         assert "${{" not in body
-        script = "shipper() { exit 81; }\n" + body
+        if name == "resume":
+            assert "APPROVED_MAX_ATTEMPTS: ${{ steps.predecessor.outputs.max_attempts }}" in step
+        script = r'''
+shipper() {
+    [[ "$1" = "$OPERATION" && " $* " = *" --max-attempts $EXPECTED_LIMIT "* ]] || exit 82
+    exit "$CLI_EXIT"
+}
+''' + body
         with tempfile.TemporaryDirectory(prefix="shipper-execution-") as temp:
             config = Path(temp) / ".shipper.toml"
-            for fixture in ("absent", "symlink", "file"):
+            for fixture in ("success", "failure", "blank", "symlink", "file"):
+                output = Path(temp) / fixture
                 if fixture == "symlink":
                     config.symlink_to(Path(temp) / "missing")
                 elif fixture == "file":
                     config.unlink()
                     config.write_text("[registry]\n")
+                env = dict(PATH=temp, GITHUB_OUTPUT=str(output), OPERATION=name,
+                           CLI_EXIT="0" if fixture == "success" else "81",
+                           CARGO_REGISTRY_TOKEN=" " if fixture == "blank" else "fixture",
+                           APPROVED_MAX_ATTEMPTS="13", EXPECTED_LIMIT="13" if name == "resume" else "12")
                 result = subprocess.run([shutil.which("bash"), "-c", script], cwd=temp,
-                                        env=dict(PATH=temp, CARGO_REGISTRY_TOKEN="fixture"),
+                                        env=env,
                                         text=True, capture_output=True, timeout=5)
-                assert result.returncode == (81 if fixture == "absent" else 1), (fixture, name, result)
-                if fixture != "absent":
+                if fixture in ("success", "failure"):
+                    assert result.returncode == int(env["CLI_EXIT"]), (fixture, name, result)
+                    assert output.read_text() == "invoked=true\n"
+                else:
+                    assert result.returncode == 1 and not output.exists(), (fixture, name, result)
+                if fixture in ("symlink", "file"):
                     assert "Unexpected workspace configuration" in result.stdout
-    print("Passed configuration drift checks for publish and resume.")
+    print("Passed configuration, token, cumulative ceiling and invocation checks for publish and resume.")
 
 
 def test_installed_facade(workflow):
