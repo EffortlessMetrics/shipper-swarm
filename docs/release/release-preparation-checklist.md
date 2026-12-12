@@ -394,6 +394,8 @@ gh workflow run release.yml \
 - [ ] `verify-binaries` independently validates every uploaded archive's source SHA/tree, target, retention metadata, checksum, executable payload, and matching successful native receipt; missing or skipped proof fails the gate.
 - [ ] Synthetic regression fixtures are not counted as native Shipper qualification; all four actual release-candidate archives have current native evidence.
 - [ ] Binary checksums and artifacts are retained and unexpired through publication.
+- [ ] Follow [the archive approval procedure](../release-runbook.md#approve-the-retained-archives) on the exact authority commit. Retain the verified manifest outside the checkout. Review the six artifact IDs and digests, producing jobs, expiry times and all 16 file hashes against the selected binaries dispatch.
+- [ ] An authorized reviewer records the exact run ID, attempt and manifest SHA-256. The protected release environment's `SHIPPER_APPROVED_BINARY_SET` matches that decision. No rerun or unavailable evidence supersedes it.
 - [ ] Interruption/upload and download/resume evidence is current for the approved SHA or an explicitly unchanged execution tree.
 - [ ] Auth evidence identifies Trusted Publishing, fallback configuration/use, and selected source without exposing token material.
 - [ ] Rehearsal and binary-only runs cannot publish crates or create a GitHub Release.
@@ -423,7 +425,7 @@ git push origin "v$VERSION"
 - [ ] Tag does not already exist.
 - [ ] Tag points exactly to `RELEASE_SHA`.
 - [ ] The tag push occurs only in `EffortlessMetrics/shipper`.
-- [ ] Tag-time publication is gated by the approved identity, reversible proof, and all four successful binaries.
+- [ ] Tag-time publication is gated by the approved identity, reversible proof, all four fresh native checks and successful staging of the separately approved dispatch archives. Rebuilds cannot replace the approved files.
 - [ ] The GitHub Release is bound to `RELEASE_NOTES_v<version>.md`; generated notes are not its authority.
 - [ ] Each exact `name@<version>` is verified before publication; the public install smoke is recorded in Section I after publication.
 - [ ] Publish workflow run ID is recorded above.
@@ -495,7 +497,7 @@ Do not blind-retry an ambiguous publish. Reconcile registry truth first. If the 
 - [ ] All 13 crate versions are visible on crates.io.
 - [ ] `cargo install shipper --version <version> --locked` succeeds from crates.io.
 - [ ] Installed binary reports the expected version and primary help surfaces work.
-- [ ] GitHub Release exists with the four expected binary artifacts and checksums.
+- [ ] Download the four GitHub Release archives and all sidecars. Compare every file to the independently retained manifest with `reviewed_binaries.py verify` as in [the runbook](../release-runbook.md#10-verify-and-close-the-release). Check the complete asset listing and final state separately.
 - [ ] Final `.shipper` state, event log, receipt, plan, preflight, and auth evidence are retained.
 - [ ] Release readiness record is updated with tag, run IDs, artifacts, and any bounded carry-over.
 - [ ] No credential value appears in logs or committed evidence.
