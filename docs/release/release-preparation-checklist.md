@@ -493,8 +493,10 @@ Do not blind-retry an ambiguous publish. Reconcile registry truth first. If the 
    listing for a newer or simultaneous checkpoint on the same source, even
    when the old approval still matches. It rejects missing, expired or
    ambiguous evidence without choosing a replacement. It enforces archive
-   integrity and checks the producer receipt and remaining retry budget before
-   recovery invokes Cargo. If setup fails before Shipper is invoked, no new
+   integrity and checks the producer receipt and remaining retry budget. Before
+   requesting a fresh token, it checks the original `plan.txt`, `preflight.json`
+   and `preflight_workspace_verify.txt` against the approved checkout. If
+   setup fails before Shipper starts the resume, no new
    checkpoint is created. A runner loss may prevent any upload. Treat partial
    evidence as an investigation record and stop.
 5. Retire the approval after use. A second interruption needs a fresh review

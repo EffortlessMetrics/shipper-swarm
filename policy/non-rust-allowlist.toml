@@ -602,6 +602,17 @@ created = "2026-12-12"
 review_after = "2027-03-12"
 
 [[file]]
+path = "scripts/release/live_refs.sh"
+kind = "release_identity_verifier"
+surface = "release"
+classification = "script"
+owner = "release/ci"
+reason = "Read release-authority main and tag refs and compare the exact fetched tag object and target before publication, recovery or release attachment."
+covered_by = [".github/workflows/release.yml", "cargo test -p xtask --test release_identity_workflow"]
+created = "2026-12-12"
+review_after = "2027-03-12"
+
+[[file]]
 path = "scripts/release/verify_binary.py"
 kind = "release_binary_verifier"
 surface = "release"

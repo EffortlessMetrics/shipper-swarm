@@ -94,6 +94,9 @@ pub struct ReleaseIdentity {
     pub approved_sha: String,
     pub approved_tree: String,
     pub tag: Option<String>,
+    /// Exact tag ref object, including the annotation when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_object: Option<String>,
     pub registry: String,
     pub auth_posture: String,
     pub approval_record_ref: String,
@@ -137,8 +140,18 @@ pub fn validate(args: ReleaseIdentityArgs) -> Result<()> {
     }
 
     if let Some(tag) = &args.tag {
-        let tag_sha = git_output(["rev-list", "-n", "1", &format!("refs/tags/{tag}")])?;
-        require_equal("tag commit", &tag_sha, &args.approved_sha)?;
+        identity.tag_object = Some(git_output([
+            "rev-parse",
+            "--verify",
+            &format!("refs/tags/{tag}"),
+        ])?);
+        // Read the immediate target. A peeled nested tag can also resolve
+        // to the right commit but would fail the finalization check.
+        let annotation = git_output(["cat-file", "-p", &format!("refs/tags/{tag}")])?;
+        let header = format!("object {}\ntype commit\ntag {tag}\n", args.approved_sha);
+        if !annotation.starts_with(&header) {
+            bail!("expected the named annotated release tag directly on the approved commit");
+        }
         if let Some(date) = &args.tag_date {
             let actual = git_output([
                 "for-each-ref",
@@ -156,14 +169,6 @@ pub fn validate(args: ReleaseIdentityArgs) -> Result<()> {
             .with_context(|| format!("reading release identity artifact {}", artifact.display()))?;
         let retained: ReleaseIdentity = serde_json::from_str(&content)
             .with_context(|| format!("parsing release identity artifact {}", artifact.display()))?;
-        let retained_tag = retained
-            .tag
-            .as_deref()
-            .context("release identity artifact is missing its source tag")?;
-        validate_tag(retained_tag, &args.approved_version)?;
-        if args.tag.is_none() {
-            identity.tag = retained.tag.clone();
-        }
         validate_retained_identity(&retained, &identity, artifact, &args.approved_version)?;
     }
 
@@ -197,6 +202,7 @@ fn validate_inputs(args: &ReleaseIdentityArgs) -> Result<ReleaseIdentity> {
         approved_sha: args.approved_sha.clone(),
         approved_tree: args.approved_tree.clone(),
         tag: args.tag.clone(),
+        tag_object: None,
         registry: args.registry.clone(),
         auth_posture: args.auth_posture.clone(),
         approval_record_ref: args.approval_record_ref.clone(),
@@ -209,6 +215,12 @@ fn validate_inputs(args: &ReleaseIdentityArgs) -> Result<ReleaseIdentity> {
     }
     if args.tag.is_some() && args.tag_date.is_none() {
         bail!("tag-triggered validation requires --tag-date");
+    }
+    if args.tag.is_some() && args.main_sha.is_none() {
+        bail!("tag-triggered validation requires --main-sha");
+    }
+    if args.artifact.is_some() && args.tag.is_none() {
+        bail!("release recovery requires a freshly verified --tag");
     }
     Ok(identity)
 }
@@ -545,6 +557,14 @@ mod tests {
         args.tag = Some("v0.5.0".to_string());
         let error = validate_inputs(&args).expect_err("tag without date must fail");
         assert!(error.to_string().contains("requires --tag-date"));
+        args.tag_date = Some("2026-10-28".to_string());
+        let error = validate_inputs(&args).expect_err("tag without current main must fail");
+        assert!(error.to_string().contains("requires --main-sha"));
+
+        let mut args = fixture_args();
+        args.artifact = Some(PathBuf::from(".shipper/release-identity.json"));
+        let error = validate_inputs(&args).expect_err("resume without a tag must fail");
+        assert!(error.to_string().contains("freshly verified --tag"));
         Ok(())
     }
 
@@ -573,6 +593,7 @@ mod tests {
             approved_sha: "a".repeat(40),
             approved_tree: "b".repeat(40),
             tag: Some("v0.5.0".to_string()),
+            tag_object: Some("d".repeat(40)),
             registry: "crates-io".to_string(),
             auth_posture: "trusted_publishing".to_string(),
             approval_record_ref: "shipper#477".to_string(),
@@ -609,6 +630,7 @@ mod tests {
             approved_sha: "a".repeat(40),
             approved_tree: "b".repeat(40),
             tag: Some("v0.5.0".to_string()),
+            tag_object: Some("d".repeat(40)),
             registry: "crates-io".to_string(),
             auth_posture: "trusted_publishing".to_string(),
             approval_record_ref: "shipper#477".to_string(),

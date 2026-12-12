@@ -8,23 +8,24 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
+use sha2::{Digest, Sha256};
 
 use super::{EXPECTED_PUBLISHABLE_PACKAGES, ReleaseIdentity, validate_identity};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Outcome {
     status: String,
     publication_performed: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Registry {
     name: String,
     api_base: String,
     index_base: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Plan {
     schema_version: String,
     outcome: Outcome,
@@ -34,11 +35,12 @@ struct Plan {
     packages: Vec<Planned>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Planned {
     order: usize,
     name: String,
     version: String,
+    dependencies: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +96,11 @@ fn approved_plan(directory: &Path) -> Result<Plan> {
         plan.publishable_count == remaining.len() && plan.packages.len() == remaining.len(),
         "release plan package count differs from the approved workspace"
     );
+    // Match shipper-core's compute_plan_id. A consistently reordered plan
+    // and preflight must not borrow a different train's durable identity.
+    let mut digest = Sha256::new();
+    digest.update(plan.registry.api_base.as_bytes());
+    digest.update(b"\n");
     for (index, planned) in plan.packages.iter().enumerate() {
         ensure!(
             planned.order == index + 1
@@ -101,7 +108,12 @@ fn approved_plan(directory: &Path) -> Result<Plan> {
                 && planned.version == identity.approved_version,
             "release plan contains an invalid position, name or version"
         );
+        digest.update(format!("{}@{}\n", planned.name, planned.version));
     }
+    ensure!(
+        plan.plan_id == hex::encode(digest.finalize()),
+        "plan ID does not bind the approved registry and package order"
+    );
     Ok(plan)
 }
 
@@ -114,8 +126,18 @@ pub(crate) fn verify_plan(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify(directory: &Path) -> Result<()> {
+pub(crate) fn verify(directory: &Path, current_plan: Option<&Path>) -> Result<()> {
     let plan = approved_plan(directory)?;
+    if let Some(path) = current_plan {
+        // Paths and human-readable ordering explanations vary across runners.
+        // The package sequence and workspace dependency edges must agree.
+        let current: Plan = serde_json::from_slice(&fs::read(path)?)
+            .context("invalid plan from the approved checkout")?;
+        ensure!(
+            current == plan,
+            "retained plan differs from the approved checkout"
+        );
+    }
     let report: Report = read(directory, "preflight.json")?;
     ensure!(
         report.schema_version == "shipper.preflight.v1"

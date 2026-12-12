@@ -7,6 +7,7 @@ approved package set without dependency edges. Graph verification is separate.
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,10 @@ TOKEN = "fixture-read-token-not-a-credential"
 CONSUMERS = {
     "gate": ("release-identity-gate", "Validate approved source identity", "target/policy/release-identity.json"),
     "plan": ("publish-crates-io", "shipper plan", ".shipper/release-identity.json"),
+    "resume": ("release-resume", "Inspect recovered state", "target/policy/release-identity.json"),
+    "before_publish": ("publish-crates-io", "Recheck live release refs before publish", "target/policy/release-identity.json"),
+    "before_resume": ("release-resume", "Recheck live release refs before resume", "target/policy/release-identity.json"),
+    "attach": ("create-release", "Recheck live release refs before attachment", "target/policy/release-identity.json"),
 }
 
 
@@ -37,6 +42,20 @@ def gate_step(workflow, consumer):
     job = re.search(r"(?ms)^  " + re.escape(job_name) + r":\n(.*?)(?=^  [\w-]+:|\Z)", workflow)[1]
     step = job.split("      - name: " + step_name + "\n", 1)[1].split("\n      - ", 1)[0]
     before_run, body = step.split("        run: |\n", 1)
+    if consumer in ("plan", "before_publish", "attach"):
+        assert "APPROVED_TAG_OBJECT: ${{ needs.release-identity-gate.outputs.approved_tag_object }}" in before_run
+    if consumer == "before_resume":
+        assert "APPROVED_TAG_OBJECT: ${{ steps.recovery-identity.outputs.tag_object }}" in before_run
+        assert "        id: recovery-identity" in job
+    if consumer.startswith("before_"):
+        operation = consumer.removeprefix("before_")
+        assert "CARGO_REGISTRY_TOKEN" not in step and "if:" not in before_run
+        assert job.index("uses: rust-lang/crates-io-auth-action") < job.index(step_name)
+        assert job.split("      - name: " + step_name + "\n", 1)[1].split("\n      - ", 1)[1].startswith("name: shipper " + operation + "\n")
+    if consumer == "attach":
+        assert job.index(step_name) < job.index("uses: softprops/action-gh-release")
+    elif consumer in ("plan", "resume"):
+        assert job.index(step_name) < job.index("uses: rust-lang/crates-io-auth-action")
     script = "\n".join(line[10:] if line.startswith("          ") else line for line in body.splitlines())
     environment = {}
     if "        env:\n" in before_run:
@@ -46,7 +65,9 @@ def gate_step(workflow, consumer):
                 key, value = match.groups()
                 if value == "${{ secrets.GITHUB_TOKEN }}":
                     environment[key] = TOKEN
-                elif key in ("APPROVAL_RECORD_REF", "APPROVAL_RECORD_SHA"):
+                elif key == "APPROVED_TAG_OBJECT" and consumer == "before_resume":
+                    assert value == "${{ steps.recovery-identity.outputs.tag_object }}"
+                elif key in ("APPROVAL_RECORD_REF", "APPROVAL_RECORD_SHA", "APPROVED_TAG_OBJECT"):
                     # run_case sets these to the corresponding simulated gate outputs.
                     assert value == "${{ needs.release-identity-gate.outputs." + key.lower() + " }}"
                 else:
@@ -136,7 +157,7 @@ def test_protected_handoff(workflow):
     print("Passed protected handoff, conflicting requests, missing values, source drift and record checks.")
 
 
-def run_case(workflow, xtask, *, consumer="gate", event="push", response="valid", strip_binding=False, drift=None, validator_only=False):
+def run_case(workflow, xtask, *, consumer="gate", event="push", response="valid", strip_binding=False, drift=None, validator_only=False, tag_kind="annotated"):
     script, step_environment = gate_step(workflow, consumer)
     if strip_binding:
         step_environment.pop("GH_TOKEN", None)
@@ -164,15 +185,28 @@ def run_case(workflow, xtask, *, consumer="gate", event="push", response="valid"
         checked([git, "init", "-q"], root, env)
         checked([git, "config", "commit.gpgsign", "false"], root, env)
         checked([git, "config", "tag.gpgsign", "false"], root, env)
+        checked([git, "config", "advice.nestedTag", "false"], root, env)
         (root / "CHANGELOG.md").write_text("## [0.5.0] - 2026-10-28\n", encoding="utf-8")
         (root / "RELEASE_NOTES_v0.5.0.md").write_text("Fixture release notes\n", encoding="utf-8")
         helper = root / "scripts/release/verify_binary.py"
         helper.parent.mkdir(parents=True)
         shutil.copyfile(Path(__file__).resolve().parents[1] / "release/verify_binary.py", helper)
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "release/live_refs.sh", helper.with_name("live_refs.sh"))
         (root / "Cargo.lock").write_text("version = 4\n", encoding="utf-8")
         checked([git, "add", "CHANGELOG.md", "RELEASE_NOTES_v0.5.0.md", "Cargo.lock", "scripts"], root, env)
         checked([git, "commit", "-qm", "fixture source"], root, env)
-        checked([git, "tag", "-a", "v0.5.0", "-m", "fixture tag"], root, env)
+        if tag_kind == "lightweight":
+            checked([git, "tag", "v0.5.0"], root, env)
+        elif tag_kind in ("alias", "nested"):
+            checked([git, "tag", "-a", "other", "-m", "wrong tag"], root, env)
+            if tag_kind == "alias":
+                checked([git, "tag", "v0.5.0", "refs/tags/other"], root, env)
+            else:
+                checked([git, "tag", "-a", "v0.5.0", "-m", "nested tag", "refs/tags/other"], root, env)
+        else:
+            assert tag_kind == "annotated"
+            checked([git, "tag", "-a", "v0.5.0", "-m", "fixture tag"], root, env)
+        tag_object = checked([git, "rev-parse", "refs/tags/v0.5.0"], root, env)
         sha = checked([git, "rev-parse", "HEAD"], root, env)
         tree = checked([git, "rev-parse", "HEAD^{tree}"], root, env)
         metadata = {"packages": [{"name": name, "version": "0.5.0", "dependencies": [], "publish": None} for name in PACKAGES]}
@@ -182,24 +216,32 @@ import json, os, pathlib, sys
 root = pathlib.Path(os.environ["FIXTURE_ROOT"])
 with (root / "gh-calls.jsonl").open("a") as stream:
     stream.write(json.dumps(sys.argv[1:]) + "\\n")
-assert sys.argv[1:] == ["api", "repos/EffortlessMetrics/shipper/git/ref/heads/main", "--jq", ".object.sha"]
+tag = sys.argv[2].endswith("/tags/v0.5.0")
+ref = "tags/v0.5.0" if tag else "heads/main"
+assert sys.argv[1:] == ["api", "repos/EffortlessMetrics/shipper/git/ref/" + ref, "--jq", ".object.sha"]
 if os.environ.get("GH_TOKEN") != "fixture-read-token-not-a-credential":
     print("fixture gh: missing explicit read token", file=sys.stderr)
     sys.exit(4)
 response = os.environ["FIXTURE_RESPONSE"]
+if tag != response.startswith("tag_"):
+    response = "valid"
+elif tag:
+    response = response[4:]
 if response == "auth_failure":
     print("fixture gh: HTTP 401", file=sys.stderr)
     sys.exit(1)
 if response == "api_missing":
     print("fixture gh: HTTP 404", file=sys.stderr)
     sys.exit(1)
-print({"valid": os.environ["APPROVED_SHA"], "empty": "", "null": "null", "malformed": "not-a-sha", "drift": "d" * 40}[response])
+observed = os.environ["FIXTURE_TAG_OBJECT" if tag else "APPROVED_SHA"]
+print({"valid": observed, "empty": "", "null": "null", "malformed": "not-a-sha", "drift": "d" * 40}[response])
 ''')
         write_executable(shims / "cargo", "#!" + sys.executable + "\n" + '''
 import json, os, pathlib, sys
 root = pathlib.Path(os.environ["FIXTURE_ROOT"])
 with (root / "cargo-calls.jsonl").open("a") as stream:
     stream.write(json.dumps(sys.argv[1:]) + "\\n")
+assert "GH_TOKEN" not in os.environ
 if sys.argv[1:] == ["metadata", "--format-version", "1", "--no-deps"]:
     print((root / "metadata.json").read_text())
 elif sys.argv[1:3] == ["xtask", "release-identity"]:
@@ -227,6 +269,31 @@ print('{"fixture_plan": true}')
             "APPROVED_REGISTRY": "crates-io", "APPROVED_AUTH_POSTURE": "trusted_publishing",
         })
         env.update(step_environment)
+        env.update(FIXTURE_TAG_OBJECT=tag_object, APPROVED_TAG_OBJECT=tag_object)
+        if consumer == "before_resume":
+            env.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF_NAME="main")
+        if consumer == "resume":
+            env.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF_NAME="main")
+            retained = {
+                "schema_version": "shipper.release_identity.v1", "approved_version": "0.5.0",
+                "approved_sha": sha, "approved_tree": tree, "tag": "v0.5.0", "tag_object": tag_object,
+                "registry": "crates-io", "auth_posture": "trusted_publishing",
+                "approval_record_ref": "fixture#477", "approval_record_sha": "fixture-record",
+            }
+            if drift == "retagged":
+                retained["tag_object"] = "c" * 40
+            if drift == "missing_object":
+                del retained["tag_object"]
+            if drift == "wrong_tag":
+                retained["tag"] = "v0.4.0"
+            (root / ".shipper").mkdir()
+            (root / ".shipper/release-identity.json").write_text(json.dumps(retained))
+        elif drift == "retagged":
+            env["APPROVED_TAG_OBJECT"] = "c" * 40
+        elif drift == "missing_object":
+            env["APPROVED_TAG_OBJECT"] = ""
+        elif drift == "wrong_tag":
+            env["GITHUB_REF_NAME"] = "v0.4.0"
         if drift in ("APPROVED_SHA", "APPROVED_TREE"):
             env[drift] = "c" * 40
         elif drift == "foreign":
@@ -251,7 +318,13 @@ print('{"fixture_plan": true}')
             if drift == "staged":
                 checked([git, "add", "Cargo.lock"], root, env)
                 lock.write_text("version = 4\n", encoding="utf-8")
-        if not validator_only:
+        if validator_only:
+            # Supply the fixture's observed inputs directly so a refusal in the
+            # shell cannot hide a missing check in the standalone Rust validator.
+            invocation = 'check_live_refs "$APPROVED_VERSION" "$APPROVED_SHA"'
+            assert consumer == "gate" and invocation in script
+            script = script.replace(invocation, 'tag=v0.5.0; tag_date=2026-10-28; main_sha="$APPROVED_SHA"')
+        else:
             source = workflow.split("      - name: Check source before running the validator\n", 1)[1]
             source = source.split("        run: &check_release_source |\n", 1)[1].split("\n      - ", 1)[0]
             assert "${{" not in source
@@ -269,6 +342,15 @@ print('{"fixture_plan": true}')
 
 def test(workflow, xtask):
     test_protected_handoff(workflow)
+    assert "approved_tag_object: ${{ steps.identity.outputs.approved_tag_object }}" in workflow
+    for tag_kind in ("annotated", "lightweight", "alias", "nested"):
+        result, identity, outputs, calls, _ = run_case(workflow, xtask, validator_only=True, tag_kind=tag_kind)
+        assert not calls["gh"] and not calls["shipper"]
+        if tag_kind == "annotated":
+            assert result.returncode == 0 and identity and outputs, result.stderr
+        else:
+            assert result.returncode != 0 and "annotated release tag" in result.stderr, result.stderr
+            assert not identity and not outputs and len(calls["cargo"]) == 1
     for drift in ("foreign", "unstaged", "staged", "hidden", "assumed"):
         result, identity, outputs, calls, _ = run_case(workflow, xtask, drift=drift, validator_only=True)
         assert result.returncode != 0 and not identity and not outputs and not calls["shipper"]
@@ -278,29 +360,51 @@ def test(workflow, xtask):
         result, identity, outputs, calls, _ = run_case(workflow, xtask, drift=drift)
         assert result.returncode != 0 and not identity and not outputs and not any(calls.values())
     for consumer in CONSUMERS:
-        result, identity, outputs, calls, sha = run_case(workflow, xtask, consumer=consumer)
-        assert result.returncode == 0, (consumer, result.stderr)
-        assert identity["approved_sha"] == sha and identity["tag"] == "v0.5.0"
-        assert (f"approved_sha={sha}\n" in outputs) == (consumer == "gate")
-        assert len(calls["shipper"]) == (1 if consumer == "plan" else 0)
-        assert len(calls["gh"]) == 1
-        assert "--main-sha" in calls["cargo"][0] and "--tag-date" in calls["cargo"][0]
+        for tag_kind in ("annotated", "lightweight", "alias", "nested"):
+            result, identity, outputs, calls, sha = run_case(workflow, xtask, consumer=consumer, tag_kind=tag_kind)
+            if tag_kind != "annotated":
+                assert result.returncode != 0 and "annotated release tag" in result.stderr, (consumer, tag_kind, result.stderr)
+                assert not identity and not outputs and not calls["shipper"] and not calls["cargo"]
+                continue
+            assert result.returncode == 0, (consumer, result.stderr)
+            assert len(calls["gh"]) == 2
+            assert len(calls["shipper"]) == (1 if consumer == "plan" else 0)
+            if consumer == "attach" or consumer.startswith("before_"):
+                assert not calls["cargo"] and not outputs and not identity
+                continue
+            assert identity["approved_sha"] == sha and identity["tag"] == "v0.5.0"
+            assert identity["tag_object"] != sha
+            assert (f"approved_sha={sha}\n" in outputs) == (consumer == "gate")
+            assert (f'approved_tag_object={identity["tag_object"]}\n' in outputs) == (consumer == "gate")
+            if consumer == "resume":
+                assert outputs == f'tag_object={identity["tag_object"]}\n'
+            assert "--main-sha" in calls["cargo"][0] and "--tag-date" in calls["cargo"][0]
+        for drift in ("wrong_tag", "retagged", "missing_object"):
+            if consumer == "gate" and drift != "wrong_tag":
+                continue
+            if consumer == "before_resume" and drift == "wrong_tag":
+                continue  # Dispatch runs on main. The retained tag was validated by the prior step.
+            result, identity, outputs, calls, _ = run_case(workflow, xtask, consumer=consumer, drift=drift)
+            assert result.returncode != 0 and not identity and not outputs and not calls["shipper"], (consumer, drift)
         for response, needle in [
             ("auth_failure", "HTTP 401"), ("api_missing", "HTTP 404"),
             ("empty", "40-character hexadecimal SHA"), ("null", "40-character hexadecimal SHA"),
             ("malformed", "40-character hexadecimal SHA"), ("drift", "release-authority main mismatch"),
+            ("tag_auth_failure", "HTTP 401"), ("tag_api_missing", "HTTP 404"),
+            ("tag_empty", "Live tag differs"), ("tag_null", "Live tag differs"),
+            ("tag_malformed", "Live tag differs"), ("tag_drift", "Live tag differs"),
         ]:
             result, identity, outputs, calls, _ = run_case(workflow, xtask, consumer=consumer, response=response)
             assert result.returncode != 0 and needle in result.stderr, (consumer, response, result.stderr)
             assert identity is None and not outputs and not calls["shipper"], (consumer, response)
-            assert len(calls["gh"]) == 1, (consumer, response)
+            assert len(calls["gh"]) == (1 if response in ("auth_failure", "api_missing") else 2)
         result, identity, outputs, calls, _ = run_case(workflow, xtask, consumer=consumer, strip_binding=True)
         assert result.returncode != 0 and "missing explicit read token" in result.stderr
         assert identity is None and not outputs and not calls["cargo"] and not calls["shipper"]
     result, identity, outputs, calls, _ = run_case(workflow, xtask, event="workflow_dispatch", strip_binding=True)
     assert result.returncode == 0 and identity["tag"] is None, result.stderr
     assert not calls["gh"] and "--main-sha" not in calls["cargo"][0]
-    print("Passed 31 checkout, Git context, tag-read and non-tag controls, including standalone validator refusals.")
+    print("Passed checkout, tag-object, resume, attachment and non-tag controls, including standalone validator refusals.")
 
 
 def test_auth_evidence(workflow):
@@ -405,6 +509,57 @@ def test_auth_evidence(workflow):
     print(f"Passed {count} actual auth-emitter cases for checkout attribution, fallback and stale receipts.")
 
 
+def test_retained_preflight(workflow, xtask, state, bash):
+    """Exercise the real resume guard on the validated publish fixture, before any auth."""
+    job = workflow.split("  release-resume:\n", 1)[1]
+    title = "      - name: Verify retained plan and preflight before resume\n"
+    assert job.index("--artifact .shipper/release-identity.json") < job.index(title)
+    assert job.index(title) < job.index("uses: rust-lang/crates-io-auth-action")
+    step = job.split(title, 1)[1].split("\n      - ", 1)[0]
+    before, body = step.split("        run: |\n", 1)
+    assert before.strip() == "shell: bash" and "CARGO_REGISTRY_TOKEN" not in body
+    shims = r'''
+shipper() {
+    [[ "$*" == "plan --registry crates-io --state-dir $RUNNER_TEMP/shipper-current --format json" ]] || exit 81
+    printf '%s' "$CURRENT"
+}
+cargo() {
+    [[ "$*" == "xtask verify-release-preflight --current-plan $RUNNER_TEMP/shipper-current.json" ]] || exit 82
+    "$XTASK" "${@:2}"
+}
+'''
+    command = shims + "\n".join(line[10:] for line in body.splitlines() if line.startswith("          "))
+    for case in ("match", "missing", "failed", "workspace", "order", "edge", "config", "trailing"):
+        with tempfile.TemporaryDirectory(prefix="shipper-resume-") as temp:
+            root = Path(temp) / ".shipper"
+            # Copy only the checkpoint data. The test PATH may contain host tool symlinks.
+            root.mkdir()
+            for name in ("release-identity.json", "plan.txt", "preflight.json", "preflight_workspace_verify.txt"):
+                if case != "missing" or name != "preflight.json":
+                    (root / name).write_bytes((state / name).read_bytes())
+            current = json.loads((root / "plan.txt").read_text())
+            current["packages"][0]["manifest_path"] = "/fresh/checkout/Cargo.toml"
+            if case == "failed":
+                (root / "preflight.json").write_text("{}")
+            elif case == "workspace":
+                (root / "preflight_workspace_verify.txt").write_text("exit_code=1")
+            elif case == "order":
+                current["packages"].reverse()
+            elif case == "edge":
+                current["packages"][-1]["dependencies"] = [current["packages"][0]["name"]]
+            elif case == "config":
+                (Path(temp) / ".shipper.toml").symlink_to("absent")
+            env = dict(PATH=temp, RUNNER_TEMP=temp, XTASK=str(xtask),
+                       CURRENT=json.dumps(current) + ("{}" if case == "trailing" else ""))
+            original = {p.name: p.read_bytes() for p in root.iterdir()}
+            result = subprocess.run([bash, "--noprofile", "--norc", "-c", command], env=env,
+                                    cwd=temp, text=True, capture_output=True, timeout=10)
+            assert result.returncode not in (81, 82, 127), (case, result)
+            assert (result.returncode == 0) == (case == "match"), (case, result)
+            assert {p.name: p.read_bytes() for p in root.iterdir()} == original
+    print("Passed eight recovered preflight and approved-checkout controls.")
+
+
 def test_release_preflight(workflow, xtask):
     """Execute both production steps, with an exit-zero reporting CLI and the actual validator."""
     bash = shutil.which("bash")
@@ -463,6 +618,7 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
         cases = [
             "pass", "fallback", "auth_drift", "missing_token", "blank_token", "nonzero", "malformed",
             "empty", "trailing", "failed", "not_proven", "status", "schema", "plan_id",
+            "matching_invalid_id", "renumbered",
             "token", "failed_checks", "gaps", "published", "wrong_order", "wrong_version",
             "same_duplicate", "incomplete", "wrong_registry", "missing_field", "plan_count",
             "dry_run", "new", "owner", "missing_workspace", "failed_workspace", "stale", "retained",
@@ -477,9 +633,12 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
                                 approved_sha="a" * 40, approved_tree="b" * 40, registry="crates-io",
                                 auth_posture="trusted_publishing", approval_record_ref="record",
                                 approval_record_sha="ref")
-                packages = [dict(name=p, version="0.5.0", order=i) for i, p in enumerate(PACKAGES, 1)]
+                packages = [dict(name=p, version="0.5.0", order=i, dependencies=[])
+                            for i, p in enumerate(PACKAGES, 1)]
                 summary = "workspace dry-run: exit_code=0; sidecar=.shipper/preflight_workspace_verify.txt"
-                plan = dict(schema_version="shipper.plan.v1", plan_id="c" * 64, packages=packages,
+                material = "https://crates.io\n" + "".join(f"{p}@0.5.0\n" for p in PACKAGES)
+                plan_id = hashlib.sha256(material.encode()).hexdigest()
+                plan = dict(schema_version="shipper.plan.v1", plan_id=plan_id, packages=packages,
                             outcome=dict(status="planned", publication_performed=False),
                             registry=dict(name="crates-io", api_base="https://crates.io"),
                             publishable_count=len(packages))
@@ -496,6 +655,13 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
                     report["schema_version"] = "unknown"
                 elif case == "plan_id":
                     report["plan_id"] = "1" * 64
+                elif case == "matching_invalid_id":
+                    report["plan_id"] = plan["plan_id"] = "1" * 64
+                elif case == "renumbered":
+                    for items in (packages, checked):
+                        items.reverse()
+                        for position, item in enumerate(items, 1):
+                            item["order"] = position
                 elif case == "token":
                     report["token_detected"] = False
                 elif case in ("failed_checks", "gaps"):
@@ -564,8 +730,11 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
                 assert result.returncode not in (81, 82, 83), (name, case, result)
                 if case in ("auth_drift", "missing_token", "blank_token", "stale", "retained",
                             "api", "index", "wrong_registry", "late_config", "bad_record", "bad_sha",
-                            "bad_tree", "bad_auth", "plan_count", "both_reversed"):
+                            "bad_tree", "bad_auth", "plan_count", "both_reversed",
+                            "matching_invalid_id", "renumbered"):
                     assert not (state / "preflight.json").exists()
+                if name == "publish-crates-io" and case in ("pass", "authority_gap_allowed"):
+                    test_retained_preflight(workflow, xtask, state, bash)
                 if case in ("stale", "retained"):
                     assert (state / path).read_text() == "old"
                 count += 1
