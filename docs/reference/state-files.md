@@ -2,6 +2,21 @@
 
 One-page cheat sheet. For the full contract see [INVARIANTS.md](../INVARIANTS.md); for triage recipes see [inspect-a-stalled-run.md](../how-to/inspect-a-stalled-run.md).
 
+## Before the first run
+
+Keep release evidence out of Git. At the workspace root, add `/.shipper/` to
+`.gitignore` and commit the rule before preflight. If you use a custom
+directory inside the checkout, ignore that directory instead. In CI the
+rule must travel with the checkout. For the default path, check it with
+`git check-ignore -v .shipper/plan.txt` and confirm that
+`git status --porcelain` is empty. Review and commit the intended configuration
+in `.shipper.toml` without credentials.
+
+Preflight writes an event before it checks Git cleanliness. Even an
+untracked event file can make that check fail. Keep the checks enabled.
+Preserve ignored evidence outside the checkout before replacing a runner
+or cleaning a workspace.
+
 ## Authority order
 
 **`events.jsonl` > `state.json` > `receipt.json`**
@@ -39,7 +54,15 @@ An older run's encryption setting alone does not identify its artifact format.
 | `events.jsonl` | **Truth** (append-only) | Every state transition with timestamp | Per event | JSONL (one event per line) |
 | `state.json` | Projection | Serialized `ExecutionState` for fast resume | Per package state change | JSON |
 | `receipt.json` | Summary | End-of-run audit artifact with evidence | Once, at run completion | JSON |
-| `lock` | — | Concurrent-publish guard and optional process-identity evidence | Held during the run | JSON-compatible `LockInfo` metadata plus optional process identity on supported Linux hosts; legacy text remains readable but cannot prove liveness |
+| `receipt.prior.<sha256>.json` | History | Exact bytes of a superseded receipt for audit | Before starting unfinished work or changing plans | JSON |
+| `lock` or `lock_<workspace hash>` | Owner metadata | Identify the current writer | On claim, removed only by the matching owner | JSON with an ownership identifier and optional Linux process identity. Legacy text cannot prove liveness. |
+| Lock path plus `.guard` | OS lock | Serialize publication, cleanup and containment | Created on first use, retained after release | The handle holds the lock. The file can exist with no active publisher. |
+
+Keep different workspaces in separate state directories. The workspace
+root participates in the lock key, so sharing a path does not serialize
+all writers. Leave the guard file in place. Writers must acquire the OS lock before
+claiming ownership. A timeout alone cannot authorize replacing an old lock.
+See [recovery and liveness](../release/0.5.0-migration.md#recovery-and-liveness).
 
 Additional evidence artifacts may appear when the related command or workflow
 runs:
@@ -247,9 +270,12 @@ persistence fallback can retain the observed attempt end instead. These
 wall-clock fields need not increase, and rebuilt `updated_at` can precede
 `created_at`.
 
-`plan_id` binds the registry API base and ordered package names/versions. It
-does not bind source bytes, workspace path, or a unique execution. Resume uses
-it as one guard, not as provenance for the checkout restored by an operator.
+`plan_id` binds the registry API base and ordered package names/versions.
+Publish and resume also compare the retained Cargo registry name, API base
+and effective index before reusing state. Even `--force-resume` cannot
+redirect a retry. Restore the original registry settings and preserve the
+evidence if this check fails. Neither check establishes source bytes,
+workspace path or execution identity for a restored checkout.
 
 Affirmative lock-holder liveness currently depends on Linux `/proc` process
 identity. Unsupported platforms, legacy locks, missing/corrupt locks, and
@@ -271,6 +297,26 @@ Per-attempt recovery fields are under `.attempt_history[]`, keyed by:
 - `attempt`, `max_attempts`
 - `started_at`, `ended_at`
 - `error_class`, `next_attempt_at`, `redacted_message`
+
+### Receipt history
+
+When the previous run ended in partial failure, a new publish or resume
+preserves the previous `receipt.json` as `receipt.prior.<sha256>.json`.
+The lowercase digest covers the original bytes. Shipper also preserves a
+success receipt this way when an admitted plan changes, even if all
+packages in the new plan are complete. Replaying the same fully completed
+plan leaves its success receipt in place until a new receipt is ready.
+
+Use these files for audit only. A controlled stop has no active receipt.
+History never authorizes another upload. Keep it with the protected state
+directory when collecting evidence. `shipper clean` leaves history in place,
+including when it removes the active receipt.
+
+This transition requires a local filesystem with hard links in the state
+directory. An occupied history path or a failed link stops the invocation
+before an upload. If both names remain after an interruption, preserve them
+and inspect the journal before recovery. Never promote a historical receipt
+to `receipt.json` to manufacture completion.
 
 ### `receipt.json`
 

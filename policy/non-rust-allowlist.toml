@@ -602,6 +602,17 @@ created = "2026-10-28"
 review_after = "2027-01-28"
 
 [[file]]
+path = "scripts/release/reviewed_binaries.py"
+kind = "release_binary_verifier"
+surface = "release"
+classification = "script"
+owner = "release/ci"
+reason = "Check the approved binary dispatch against the six retained GitHub bundles and their native receipts. Stage and recheck only reviewed assets before attachment."
+covered_by = [".github/workflows/release.yml", "cargo test -p xtask --test release_binary_workflow"]
+created = "2026-12-12"
+review_after = "2027-03-12"
+
+[[file]]
 path = "scripts/ci/test-release-binary-proof.py"
 kind = "ci_policy_script"
 surface = "ci"

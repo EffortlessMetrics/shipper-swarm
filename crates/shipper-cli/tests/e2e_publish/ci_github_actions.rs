@@ -368,6 +368,7 @@ fn run_script(
         )
         .env("SHIPPER_STATE_DIR", state_dir)
         .env("CARGO_REGISTRY_TOKEN", SECRET)
+        .env("CARGO_REGISTRIES_CI_FIXTURE_TOKEN", SECRET)
         .env("SHIPPER_FAKE_PUBLISH_LOG", root.join("cargo-publish-calls"))
         .env("SHIPPER_FAKE_PUBLISH_EXIT", exit)
         .env(
@@ -385,7 +386,7 @@ fn configure_registry(root: &Path, base: &str) -> Result<()> {
             r#"
 [flags]
 allow_dirty = true
-skip_ownership_check = true
+skip_ownership_check = false
 [verify]
 mode = "none"
 [readiness]
@@ -427,6 +428,31 @@ fn files_below(root: &Path) -> Result<Vec<(std::path::PathBuf, Vec<u8>)>> {
 }
 
 #[cfg(unix)]
+fn documented_step(name: &str) -> Result<String> {
+    let workflow = documented_workflow()?;
+    Ok(workflow["jobs"]["publish"]["steps"]
+        .as_sequence()
+        .context("workflow steps")?
+        .iter()
+        .find(|step| step["name"] == name)
+        .context("documented step")?["run"]
+        .as_str()
+        .context("step script")?
+        .to_owned())
+}
+
+#[cfg(unix)]
+fn run_plan(root: &Path, state_dir: &str, environment: &(String, String, String)) -> Result<()> {
+    let output = run_script(root, &documented_step("Plan")?, state_dir, environment, "0")?;
+    ensure!(
+        output.status.success(),
+        "documented plan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 fn generated_publication(state_dir: &str, success: bool) -> Result<()> {
     let generator = tempdir()?;
     create_single_crate_workspace(generator.path());
@@ -439,25 +465,14 @@ fn generated_publication(state_dir: &str, success: bool) -> Result<()> {
     let runner = tempdir()?;
     create_single_crate_workspace(runner.path());
     let environment = install_shippershim(runner.path())?;
-    // Preflight version + new-crate probes; publish version + readiness/failure probe.
-    let statuses = if success {
-        vec![404, 404, 404, 200]
-    } else {
-        vec![404; 4]
-    };
-    let registry = spawn_bounded_registry(statuses, 4);
+    // Preflight version, existing crate and owner list, then publication probes.
+    let statuses = vec![404, 200, 200, 404, if success { 200 } else { 404 }];
+    let registry = spawn_bounded_registry(statuses, 5);
     configure_registry(runner.path(), &registry.base_url)?;
-    let workflow = documented_workflow()?;
-    let preflight = workflow["jobs"]["publish"]["steps"]
-        .as_sequence()
-        .context("workflow steps")?
-        .iter()
-        .find(|step| step["name"] == "Preflight")
-        .context("documented preflight")?["run"]
-        .as_str()
-        .context("preflight script")?;
     let normalized = format!("./{state_dir}");
-    let preflight_output = run_script(runner.path(), preflight, &normalized, &environment, "0")?;
+    run_plan(runner.path(), &normalized, &environment)?;
+    let preflight = documented_step("Preflight")?;
+    let preflight_output = run_script(runner.path(), &preflight, &normalized, &environment, "0")?;
     ensure!(
         preflight_output.status.success(),
         "documented preflight failed: {}",
@@ -491,8 +506,16 @@ fn generated_publication(state_dir: &str, success: bool) -> Result<()> {
     registry.finish(Duration::from_secs(3))?;
     let calls = fs::read_to_string(runner.path().join("cargo-publish-calls"))?;
     ensure!(
-        calls.lines().count() == 1,
-        "generated invocation changed Cargo count: {calls}"
+        calls.lines().count() == 2
+            && calls
+                .lines()
+                .next()
+                .is_some_and(|call| call.contains("--workspace --dry-run"))
+            && calls
+                .lines()
+                .nth(1)
+                .is_some_and(|call| !call.contains("--dry-run")),
+        "expected one workspace dry run and one real attempt: {calls}"
     );
     ensure!(
         runner.path().join(artifact_path) == evidence,
@@ -648,18 +671,10 @@ fn ci_github_actions_ordinary_preflight_is_not_fresh_publication_authority() -> 
     create_single_crate_workspace(workspace.path());
     let (_, steps) = generate(workspace.path(), ".shipper")?;
     let environment = install_shippershim(workspace.path())?;
-    let registry = spawn_bounded_registry(vec![404; 2], 2);
+    let registry = spawn_bounded_registry(vec![404, 200, 200], 3);
     configure_registry(workspace.path(), &registry.base_url)?;
-    let workflow = documented_workflow()?;
-    let preflight = workflow["jobs"]["publish"]["steps"]
-        .as_sequence()
-        .context("steps")?
-        .iter()
-        .find(|step| step["name"] == "Preflight")
-        .context("preflight")?["run"]
-        .as_str()
-        .context("script")?
-        .replace("--preflight-only ", "");
+    run_plan(workspace.path(), "./.shipper", &environment)?;
+    let preflight = documented_step("Preflight")?.replace("--preflight-only ", "");
     ensure!(
         run_script(
             workspace.path(),
@@ -672,6 +687,9 @@ fn ci_github_actions_ordinary_preflight_is_not_fresh_publication_authority() -> 
         .success()
     );
     registry.finish(Duration::from_secs(3))?;
+    let calls = workspace.path().join("cargo-publish-calls");
+    let dry_run = fs::read_to_string(&calls)?;
+    ensure!(dry_run.lines().count() == 1 && dry_run.contains("--workspace --dry-run"));
     let events = workspace.path().join(".shipper/events.jsonl");
     let before = fs::read(&events)?;
     install_refusal_spy(workspace.path())?;
@@ -684,6 +702,39 @@ fn ci_github_actions_ordinary_preflight_is_not_fresh_publication_authority() -> 
             .success()
     );
     ensure!(fs::read(events)? == before);
-    ensure!(!workspace.path().join("cargo-publish-calls").exists());
+    ensure!(fs::read_to_string(calls)? == dry_run);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+#[serial]
+fn ci_github_actions_preflight_refuses_failed_or_inconclusive_reports() -> Result<()> {
+    for (verdict, statuses, exit) in [
+        ("failed", vec![404, 200, 200], "1"),
+        ("not_proven", vec![404, 404], "0"),
+    ] {
+        let workspace = tempdir()?;
+        create_single_crate_workspace(workspace.path());
+        let environment = install_shippershim(workspace.path())?;
+        let count = statuses.len();
+        let registry = spawn_bounded_registry(statuses, count);
+        configure_registry(workspace.path(), &registry.base_url)?;
+        run_plan(workspace.path(), "./.shipper", &environment)?;
+        let output = run_script(
+            workspace.path(),
+            &documented_step("Preflight")?,
+            "./.shipper",
+            &environment,
+            exit,
+        )?;
+        ensure!(!output.status.success(), "accepted {verdict}");
+        registry.finish(Duration::from_secs(3))?;
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(workspace.path().join(".shipper/preflight.json"))?)?;
+        ensure!(report["finishability"] == verdict);
+        let calls = fs::read_to_string(workspace.path().join("cargo-publish-calls"))?;
+        ensure!(calls.lines().count() == 1 && calls.contains("--workspace --dry-run"));
+    }
     Ok(())
 }

@@ -7,6 +7,7 @@
 pub(super) mod admission;
 pub(super) mod bootstrap;
 pub(super) mod finalize;
+mod receipt_history;
 pub(super) mod resume;
 
 use crate::engine::parallel::webhook::{self, WebhookEvent};

@@ -4,6 +4,8 @@
 //! the candidate tree. The command deliberately writes only a sanitized
 //! identity record: it never copies credentials or token material.
 
+pub(crate) mod preflight;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -99,36 +101,55 @@ pub struct ReleaseIdentity {
 }
 
 pub fn validate(args: ReleaseIdentityArgs) -> Result<()> {
-    validate_inputs(&args)?;
+    let mut identity = validate_inputs(&args)?;
 
+    if !git_output(["rev-parse", "--show-prefix"])?.is_empty() {
+        bail!("run release identity validation at the checkout root");
+    }
     let current_sha = git_output(["rev-parse", "HEAD"])?;
     let current_tree = git_output(["rev-parse", "HEAD^{tree}"])?;
     require_equal("checked-out commit", &current_sha, &args.approved_sha)?;
     require_equal("checked-out tree", &current_tree, &args.approved_tree)?;
+
+    // Both diff checks can miss files marked assume-unchanged or skip-worktree.
+    let flags = git_output(["ls-files", "-v", "-z", "--"])?;
+    if flags
+        .split_terminator('\0')
+        .any(|entry| !entry.starts_with("H "))
+    {
+        bail!("release index flags prevent verification of tracked files");
+    }
+    git_output([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--quiet",
+        "--cached",
+        "HEAD",
+        "--",
+    ])
+    .context("release index differs from the approved tree")?;
+    git_output(["diff", "--no-ext-diff", "--no-textconv", "--quiet", "--"])
+        .context("tracked release files differ from the index")?;
 
     if let Some(main_sha) = &args.main_sha {
         require_equal("release-authority main", main_sha, &args.approved_sha)?;
     }
 
     if let Some(tag) = &args.tag {
-        validate_tag(tag, &args.approved_version)?;
         let tag_sha = git_output(["rev-list", "-n", "1", &format!("refs/tags/{tag}")])?;
         require_equal("tag commit", &tag_sha, &args.approved_sha)?;
+        if let Some(date) = &args.tag_date {
+            let actual = git_output([
+                "for-each-ref",
+                "--format=%(creatordate:short)",
+                &format!("refs/tags/{tag}"),
+            ])?;
+            require_equal("tag date", &actual, date)?;
+        }
     }
 
     validate_workspace(&args.approved_version, args.tag_date.as_deref())?;
-
-    let mut identity = ReleaseIdentity {
-        schema_version: IDENTITY_SCHEMA_VERSION.to_string(),
-        approved_version: args.approved_version.clone(),
-        approved_sha: args.approved_sha.clone(),
-        approved_tree: args.approved_tree.clone(),
-        tag: args.tag.clone(),
-        registry: args.registry.clone(),
-        auth_posture: args.auth_posture.clone(),
-        approval_record_ref: args.approval_record_ref.clone(),
-        approval_record_sha: args.approval_record_sha.clone(),
-    };
 
     if let Some(artifact) = &args.artifact {
         let content = fs::read_to_string(artifact)
@@ -169,31 +190,59 @@ pub fn validate(args: ReleaseIdentityArgs) -> Result<()> {
     Ok(())
 }
 
-fn validate_inputs(args: &ReleaseIdentityArgs) -> Result<()> {
-    validate_hex("approved commit", &args.approved_sha)?;
-    validate_hex("approved tree", &args.approved_tree)?;
-    if args.approved_version.trim().is_empty() {
-        bail!("approved version must not be blank");
-    }
-    if args.approval_record_ref.trim().is_empty() {
-        bail!("approval record reference must not be blank");
-    }
-    validate_hex_or_opaque("approval record identifier", &args.approval_record_sha)?;
-    if args.registry != "crates-io" {
-        bail!("release registry must be crates-io, got {}", args.registry);
-    }
-    if !AUTH_POSTURES.contains(&args.auth_posture.as_str()) {
-        bail!(
-            "unsupported release auth posture {}; expected one of {}",
-            args.auth_posture,
-            AUTH_POSTURES.join(", ")
-        );
-    }
+fn validate_inputs(args: &ReleaseIdentityArgs) -> Result<ReleaseIdentity> {
+    let identity = ReleaseIdentity {
+        schema_version: IDENTITY_SCHEMA_VERSION.to_string(),
+        approved_version: args.approved_version.clone(),
+        approved_sha: args.approved_sha.clone(),
+        approved_tree: args.approved_tree.clone(),
+        tag: args.tag.clone(),
+        registry: args.registry.clone(),
+        auth_posture: args.auth_posture.clone(),
+        approval_record_ref: args.approval_record_ref.clone(),
+        approval_record_sha: args.approval_record_sha.clone(),
+    };
+
+    validate_identity(&identity)?;
     if let Some(main_sha) = &args.main_sha {
         validate_hex("release-authority main", main_sha)?;
     }
     if args.tag.is_some() && args.tag_date.is_none() {
         bail!("tag-triggered validation requires --tag-date");
+    }
+    Ok(identity)
+}
+
+fn validate_identity(identity: &ReleaseIdentity) -> Result<()> {
+    if identity.schema_version != IDENTITY_SCHEMA_VERSION {
+        bail!("unsupported release identity schema");
+    }
+    if let Some(tag) = &identity.tag {
+        validate_tag(tag, &identity.approved_version)?;
+    }
+    validate_hex("approved commit", &identity.approved_sha)?;
+    validate_hex("approved tree", &identity.approved_tree)?;
+    if identity.approved_version.trim().is_empty() {
+        bail!("approved version must not be blank");
+    }
+    if identity.approval_record_ref.trim().is_empty()
+        || identity.approval_record_ref.contains(['\r', '\n'])
+    {
+        bail!("approval record reference must be a single nonblank line");
+    }
+    validate_hex_or_opaque("approval record identifier", &identity.approval_record_sha)?;
+    if identity.registry != "crates-io" {
+        bail!(
+            "release registry must be crates-io, got {}",
+            identity.registry
+        );
+    }
+    if !AUTH_POSTURES.contains(&identity.auth_posture.as_str()) {
+        bail!(
+            "unsupported release auth posture {}; expected one of {}",
+            identity.auth_posture,
+            AUTH_POSTURES.join(", ")
+        );
     }
     Ok(())
 }
@@ -375,7 +424,26 @@ fn cargo_metadata() -> Result<Value> {
 }
 
 fn git_output<const N: usize>(args: [&str; N]) -> Result<String> {
-    let output = Command::new("git")
+    // Read the checkout containing the workspace under validation, even
+    // when invoked from a linked worktree or an ambient Git hook.
+    let mut git = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key
+            .as_encoded_bytes()
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"GIT_"))
+        {
+            git.env_remove(key);
+        }
+    }
+    let output = git
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["--no-replace-objects", "-c", "core.fsmonitor=false"])
         .args(args)
         .output()
         .context("running git identity command")?;
@@ -426,7 +494,13 @@ mod tests {
                     && !line.trim_start().starts_with('#')
             })
             .map_or(lines.len(), |offset| start + 1 + offset);
-        lines[start..end].join("\n")
+        // Exclude the top-level introduction to the following job.
+        lines[start..end]
+            .iter()
+            .copied()
+            .filter(|line| !line.starts_with("  #"))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
@@ -439,6 +513,16 @@ mod tests {
                 .contains("does not match approved version")
         );
         Ok(())
+    }
+
+    #[test]
+    fn approval_record_reference_cannot_add_workflow_outputs() {
+        for reference in [" ", "fixture\nother=value", "fixture\rother=value"] {
+            let mut args = fixture_args();
+            args.approval_record_ref = reference.to_string();
+            let error = validate_inputs(&args).expect_err("bad approval reference");
+            assert!(error.to_string().contains("approval record reference"));
+        }
     }
 
     #[test]
@@ -611,7 +695,7 @@ mod tests {
 
     #[test]
     fn workflow_fixture_keeps_nonpublishing_modes_nonmutating() {
-        for job in ["release-rehearse", "build-binaries"] {
+        for job in ["release-rehearse", "build-binaries", "release-proof-gate"] {
             let block = workflow_job(job);
             assert!(!block.contains("cargo publish"), "{job} must not publish");
             assert!(!block.contains("shipper publish"), "{job} must not publish");
@@ -624,6 +708,24 @@ mod tests {
         assert!(rehearse.contains("mode == 'rehearse'"));
         let binaries = workflow_job("build-binaries");
         assert!(binaries.contains("mode == 'binaries'"));
+        let proof = workflow_job("release-proof-gate");
+        let predicate = |job: &str| -> String {
+            job.split_once("    if: >-\n")
+                .map(|(_, condition)| {
+                    condition
+                        .lines()
+                        .take_while(|line| line.starts_with("      "))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert!(!predicate(&binaries).is_empty());
+        assert_eq!(predicate(&proof), predicate(&binaries));
+        assert!(proof.contains("contents: read"));
+        assert!(!proof.contains(": write") && !proof.contains("secrets."));
+        for job in ["publish-crates-io", "create-release"] {
+            assert!(predicate(&workflow_job(job)).contains("github.event_name == 'push'"));
+        }
     }
 
     #[test]

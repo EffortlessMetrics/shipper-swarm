@@ -531,6 +531,31 @@ fn rehearsal_authority_distinct_loopback_runs_selected_catalog_entry() {
     );
     assert!(state_dir.join("events.jsonl").exists());
     assert!(state_dir.join("rehearsal.json").exists());
+
+    let manifest = td.path().join("Cargo.toml");
+    loopback_shipper_cmd()
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("inspect-events")
+        .env("SHIPPER_CARGO_BIN", &fake_cargo)
+        .assert()
+        .success();
+
+    // Publish must be able to replay the real rehearsal log before it
+    // admits a matching plan. All three versions are visible on loopback.
+    let mut publish = loopback_shipper_cmd();
+    common_args(&mut publish, &manifest, &live_url, &state_dir, &fake_cargo);
+    publish
+        .args(["--rehearsal-registry", "rehearsal", "publish"])
+        .env("SHIPPER_FAKE_CARGO_LOG", &cargo_log)
+        .assert()
+        .success();
+    assert!(state_dir.join("receipt.json").is_file());
+    assert_eq!(fs::read_to_string(&cargo_log).unwrap(), cargo_calls);
+    assert!(live_requests.load(Ordering::SeqCst) >= 3);
+    assert_eq!(rehearsal_requests.load(Ordering::SeqCst), 3);
     let _ = live_stop.send(());
     let _ = rehearsal_stop.send(());
 }

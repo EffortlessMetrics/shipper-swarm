@@ -332,24 +332,95 @@ fn preflight_skip_ownership_check_succeeds_without_token() {
 }
 
 #[test]
+fn malformed_credentials_never_reach_preflight_diagnostics_or_evidence() {
+    const MARKER: &str = "synthetic-credential-must-stay-private";
+    for filename in ["credentials.toml", "credentials"] {
+        for format in ["text", "json"] {
+            let td = tempdir().expect("tempdir");
+            create_simple_workspace(td.path());
+            let home = td.path().join("cargo-home");
+            write_file(
+                &home.join(filename),
+                &format!("[registry]\ntoken = \"{MARKER}\" unexpected\n"),
+            );
+            let output = shipper_cmd()
+                .arg("--manifest-path")
+                .arg(td.path().join("Cargo.toml"))
+                .args(["--api-base", "http://127.0.0.1:9"])
+                .args([
+                    "--format",
+                    format,
+                    "--allow-dirty",
+                    "--strict-ownership",
+                    "preflight",
+                ])
+                .env("CARGO_HOME", home)
+                .env_remove("CARGO_REGISTRY_TOKEN")
+                .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+                .output()
+                .expect("preflight");
+            assert!(!output.status.success());
+            let diagnostics = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                !diagnostics.contains(MARKER),
+                "credential reached CLI output"
+            );
+            assert!(diagnostics.contains(filename), "missing credentials path");
+            let state = td.path().join(".shipper");
+            let events = fs::read_to_string(state.join("events.jsonl")).expect("events");
+            assert!(!events.contains(MARKER));
+            assert!(events.contains("preflight_complete") && events.contains("failed"));
+            assert!(!events.contains("registry_policy_applied"));
+            assert!(!state.join("preflight_workspace_verify.txt").exists());
+            assert!(!state.join("state.json").exists());
+        }
+    }
+}
+
+#[test]
 fn preflight_strict_ownership_fails_without_token() {
     let td = tempdir().expect("tempdir");
     create_simple_workspace(td.path());
     fs::create_dir_all(td.path().join("cargo-home")).expect("mkdir");
 
-    // --strict-ownership without a token should fail
-    loopback_shipper_cmd()
-        .arg("--manifest-path")
-        .arg(td.path().join("Cargo.toml"))
-        .arg("--allow-dirty")
-        .arg("--strict-ownership")
-        .arg("preflight")
-        .env("CARGO_HOME", td.path().join("cargo-home"))
-        .env_remove("CARGO_REGISTRY_TOKEN")
-        .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+    // A forbidden endpoint would fail policy validation if the registry
+    // client were initialized before the local strict-ownership check.
+    let strict_command = || {
+        let mut cmd = shipper_cmd();
+        cmd.arg("--manifest-path")
+            .arg(td.path().join("Cargo.toml"))
+            .args(["--api-base", "http://127.0.0.1:9"])
+            .args(["--allow-dirty", "--strict-ownership", "preflight"])
+            .env("CARGO_HOME", td.path().join("cargo-home"))
+            .env_remove("CARGO_REGISTRY_TOKEN")
+            .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN");
+        cmd
+    };
+    strict_command()
         .assert()
         .failure()
         .stderr(contains("strict ownership requested but no token found"));
+
+    let events = fs::read_to_string(td.path().join(".shipper/events.jsonl")).expect("events");
+    let events = events
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event"))
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event_type"]["type"], "preflight_started");
+    assert_eq!(events[1]["event_type"]["type"], "preflight_complete");
+    assert_eq!(events[1]["event_type"]["finishability"], "failed");
+
+    // A token still cannot bypass registry policy.
+    strict_command()
+        .env("CARGO_REGISTRY_TOKEN", "fixture-token")
+        .assert()
+        .failure()
+        .stderr(contains("must use https"));
 }
 
 // ── preflight with custom manifest path ─────────────────────────────

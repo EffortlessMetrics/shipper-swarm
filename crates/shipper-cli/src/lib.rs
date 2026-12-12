@@ -39,6 +39,7 @@ use serde::Serialize;
 use shipper_core::config::{CliOverrides, ShipperConfig};
 use shipper_core::engine::{self, Reporter};
 use shipper_core::plan;
+use shipper_core::registry::{RegistryPolicy, ValidatedRegistry};
 use shipper_core::runtime::execution::pkg_key;
 use shipper_core::types::{
     ErrorClass, EventType, ExecutionResult, ExecutionState, Finishability, PackageProgress,
@@ -162,7 +163,7 @@ struct Cli {
     #[arg(long, global = true)]
     verify_poll: Option<String>,
 
-    /// Readiness check method: api (default, fast), index (slower, more accurate), both (slowest, most reliable)
+    /// Check visibility with api (default), index, or both. With both, either can confirm a version and both must confirm absence
     #[arg(long, global = true)]
     readiness_method: Option<String>,
 
@@ -228,7 +229,7 @@ struct Cli {
 
     /// Target registries for multi-registry publishing (comma-separated list)
     /// Example: --registries crates-io,my-registry
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "all_registries")]
     registries: Option<String>,
 
     /// Publish to all configured registries
@@ -380,7 +381,77 @@ fn hide_args_from_help(command: Command, hidden_ids: &[&str]) -> Command {
     })
 }
 
+// Rehearsal deliberately keeps the live plan. Its catalog selection is the
+// alternate destination whose isolation the engine checks.
+fn uses_catalog_targets(cli: &Cli) -> bool {
+    matches!(
+        cli.cmd.as_ref(),
+        Some(
+            Commands::Plan
+                | Commands::Preflight { .. }
+                | Commands::Publish
+                | Commands::Resume
+                | Commands::Status { .. }
+                | Commands::Doctor
+        )
+    )
+}
+
+// Clap has already validated option syntax, but a repeated global option on
+// the other side of the command replaces its earlier value in ArgMatches.
+// Reject this ambiguity before interpreting the surviving destination.
+fn validate_destination_occurrences(
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> std::result::Result<(), clap::Error> {
+    let mut seen = BTreeSet::new();
+    for arg in args.take_while(|arg| arg != "--") {
+        let Some(value) = arg.to_str() else { continue };
+        let flag = value.split_once('=').map_or(value, |(flag, _)| flag);
+        if matches!(
+            flag,
+            "--registry" | "--registries" | "--api-base" | "--rehearsal-registry"
+        ) && !seen.insert(flag.to_owned())
+        {
+            return Err(cli_command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("{flag} cannot be used multiple times"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_cli_combinations(cli: &Cli) -> std::result::Result<(), clap::Error> {
+    // Global flags can appear on opposite sides of a subcommand. Check the
+    // combined values as well as clap's per-command conflict rules.
+    if cli.all_registries && (cli.registries.is_some() || cli.registry.is_some()) {
+        return Err(cli_command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--all-registries cannot be used with --registry or --registries",
+        ));
+    }
+    if uses_catalog_targets(cli)
+        && (cli.registries.is_some() || cli.all_registries)
+        && (cli.registry.is_some() || cli.api_base.is_some())
+    {
+        return Err(cli_command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--registries and --all-registries select catalog targets and cannot be used with --registry or --api-base",
+        ));
+    }
+    if let Some(list) = &cli.registries {
+        let mut seen = BTreeSet::new();
+        if list
+            .split(',')
+            .map(str::trim)
+            .any(|name| name.is_empty() || !seen.insert(name))
+        {
+            return Err(cli_command().error(
+                clap::error::ErrorKind::InvalidValue,
+                "--registries requires distinct, nonempty registry names separated by commas",
+            ));
+        }
+    }
     let containment = matches!(
         &cli.cmd,
         Some(Commands::Yank { .. } | Commands::Remediate { .. })
@@ -420,6 +491,83 @@ fn validate_cli_combinations(cli: &Cli) -> std::result::Result<(), clap::Error> 
         ));
     }
     Ok(())
+}
+
+// Preserve the configured index when the caller repeats the same API. A
+// different explicit API must not carry the previous target's sparse URL.
+fn apply_single_registry_config(
+    target: &mut Registry,
+    cli: &Cli,
+    config: &ShipperConfig,
+    opts: &RuntimeOptions,
+) {
+    if let Some(registry) = &config.registry {
+        if cli.registry.is_none() {
+            target.name.clone_from(&registry.name);
+        }
+        if cli.api_base.is_none() {
+            target.api_base.clone_from(&registry.api_base);
+            target.index_base.clone_from(&registry.index_base);
+            return;
+        }
+        if registry.name == target.name && same_configured_api(registry, target, opts) {
+            target.index_base.clone_from(&registry.index_base);
+            return;
+        }
+    }
+
+    // The registry policy owns the implicit crates.io index. Other explicit
+    // API overrides retain the CLI's single-endpoint behavior.
+    if cli.api_base.is_some()
+        && ValidatedRegistry::new(target.clone(), RegistryPolicy::secure()).is_err()
+    {
+        target.index_base = Some(target.api_base.clone());
+    }
+}
+
+fn same_configured_api(
+    configured: &shipper_config::RegistryConfig,
+    target: &Registry,
+    opts: &RuntimeOptions,
+) -> bool {
+    if configured.api_base.trim_end_matches('/') == target.api_base.trim_end_matches('/') {
+        return true;
+    }
+    // Compare parsed endpoints without DNS or requests. Preserve path case
+    // and never normalize the API spelling used in the historical plan hash.
+    let policy = registry_policy(opts, &target.name);
+    let parsed = |api_base: &str| {
+        ValidatedRegistry::new(
+            Registry {
+                name: configured.name.clone(),
+                api_base: api_base.to_owned(),
+                index_base: configured.index_base.clone(),
+            },
+            policy,
+        )
+    };
+    matches!((parsed(&configured.api_base), parsed(&target.api_base)), (Ok(a), Ok(b))
+        if a.api_base().as_str().trim_end_matches('/') == b.api_base().as_str().trim_end_matches('/'))
+}
+
+// Explicit catalog selection cannot use the library's missing-name and
+// empty-catalog defaults. Reject the whole list before planning any target.
+fn selected_catalog_names(cli: &Cli, config: &ShipperConfig) -> Result<Option<Vec<String>>> {
+    let catalog = &config.registries.registries;
+    if cli.all_registries && catalog.is_empty() {
+        bail!("--all-registries requires a nonempty [[registries.registries]] catalog");
+    }
+    let Some(list) = &cli.registries else {
+        return Ok(None);
+    };
+    let mut names = Vec::new();
+    for name in list.split(',').map(str::trim) {
+        if name != "crates-io" && !catalog.iter().any(|entry| entry.name == name) {
+            bail!("--registries target '{name}' is missing from [[registries.registries]]");
+        }
+        names.push(name.to_owned());
+    }
+    Ok(Some(names))
 }
 
 #[derive(Subcommand, Debug)]
@@ -1359,7 +1507,7 @@ fn mark_recoverable_publish_stop(
                 ActionKind::InspectEvents
             },
             if evidence_consistent {
-                "resume only with the same plan, registry, workspace, and state directory"
+                "resume only with the same plan, registry, workspace, state directory and readiness settings"
             } else {
                 "inspect retained events, state, and reconciliation evidence; do not resume while evidence is missing or inconsistent"
             },
@@ -1368,6 +1516,43 @@ fn mark_recoverable_publish_stop(
     }
     .into()
 }
+
+fn precheck_method(error: &anyhow::Error) -> Option<&'static str> {
+    use shipper_core::config::ReadinessMethod;
+    let method = match engine::inconclusive_precheck_method(error)? {
+        ReadinessMethod::Index => "index",
+        ReadinessMethod::Both => "both",
+        ReadinessMethod::Api => "api",
+    };
+    Some(method)
+}
+
+fn recovery_hint(error: &anyhow::Error, guidance: &str) -> String {
+    let mut hint = guidance.to_owned();
+    if let Some(method) = precheck_method(error) {
+        hint.push_str(&format!(
+            " Registry visibility was inconclusive before upload with --readiness-method {method}."
+        ));
+    }
+    hint
+}
+
+const FAILED_STOP_RECOVERY: &str = "Stop and inspect the retained state, events and reconciliation. The stop evidence could not be verified or saved. Do not retry until the evidence is consistent.";
+
+fn inconclusive_precheck_hint(error: &anyhow::Error) -> Option<String> {
+    let method = precheck_method(error)?;
+    let sources = if method == "api" {
+        "registry access"
+    } else {
+        "registry access and any enabled index checks"
+    };
+    Some(format!(
+        "inspect retained events and restore {sources} before retrying. \
+         Keep the same registry, state directory and readiness settings including --readiness-method {method} on resume"
+    ))
+}
+
+const INTERRUPTED_RECOVERY: &str = "Preserve and inspect retained evidence. If resumable, use a fresh invocation with the same plan, registry, workspace, state directory and readiness settings. Each ambiguous package is reconciled before retrying its upload.";
 
 fn mark_publish_engine_error(
     error: anyhow::Error,
@@ -1409,7 +1594,45 @@ fn mark_publish_engine_error(
         }
         .into();
     }
+    if engine::is_stop_evidence_failure(&error) {
+        let interrupted = matches!(
+            engine::classify_publish_stop(&error),
+            Some(engine::PublishStopClassification::Interrupted)
+        );
+        return PublishEarlyError {
+            format: format.to_string(),
+            category: if interrupted {
+                "interrupted"
+            } else {
+                "state_conflict"
+            },
+            summary: "publication stopped and recovery evidence could not be preserved",
+            rendered_error: shipper_output_sanitizer::redact_sensitive(&format_error(&error)),
+            safe_to_rerun: PublishEarlySafeRerun {
+                value: Some(false),
+                reason: "recovery evidence is unproven",
+            },
+            next_action: OperatorAction::posture(
+                ActionKind::InspectEvents,
+                recovery_hint(&error, FAILED_STOP_RECOVERY),
+            ),
+            evidence: still_unknown_evidence(evidence_state_dir, true),
+        }
+        .into();
+    }
     let Some(stop) = engine::classify_publish_stop(&error) else {
+        if let Some(hint) = inconclusive_precheck_hint(&error) {
+            return mark_publish_early_error_with_next_action(
+                error,
+                format,
+                (
+                    "registry_unreachable",
+                    "registry visibility is inconclusive before upload",
+                    ActionKind::StopAndInvestigate,
+                ),
+                &hint,
+            );
+        }
         let classification = classify_publish_early_error(&error);
         return mark_publish_early_error(
             error.context(publish_failure_hint(configured_state_dir)),
@@ -1428,8 +1651,7 @@ fn mark_publish_engine_error(
                     value: Some(false),
                     reason: "the current process is stopping; retained evidence must be preserved for a fresh invocation",
                 },
-                next_action: OperatorAction::posture(ActionKind::InspectEvents,
-                    "inspect retained evidence, then use a fresh resume invocation with the same plan, registry, workspace, and state directory; ambiguous attempts reconcile before any new upload"),
+                next_action: OperatorAction::posture(ActionKind::InspectEvents, recovery_hint(&error, INTERRUPTED_RECOVERY)),
                 evidence: still_unknown_evidence(evidence_state_dir, false),
             }.into()
         }
@@ -1489,17 +1711,25 @@ fn mark_resume_engine_error(
             evidence_state_dir,
         );
     }
+    if engine::is_stop_evidence_failure(&error) {
+        let hint = recovery_hint(&error, FAILED_STOP_RECOVERY);
+        return error.context(hint);
+    }
     if matches!(
         engine::classify_publish_stop(&error),
         Some(engine::PublishStopClassification::Interrupted)
     ) {
-        return error.context("resume was interrupted; preserve the retained evidence for a fresh invocation; ambiguous attempts reconcile before any new upload");
+        let hint = recovery_hint(&error, INTERRUPTED_RECOVERY);
+        return error.context(format!("resume was interrupted. {hint}"));
     }
     let Some(budget) = engine::classify_resume_retry_budget(&error) else {
         if engine::is_publish_admission_error(&error) {
             return error.context(
                 "resume was refused before changing retained evidence or dispatching a publish attempt; inspect the lock, state, events, and reconciliation evidence before retrying",
             );
+        }
+        if let Some(hint) = inconclusive_precheck_hint(&error) {
+            return error.context(hint);
         }
         return error.context(resume_failure_hint(configured_state_dir));
     };
@@ -1509,7 +1739,7 @@ fn mark_resume_engine_error(
             true,
             ActionKind::Resume,
             format!(
-                "retry ceilings are cumulative; rerun resume with --max-attempts {minimum} or greater while preserving the same plan, registry, workspace, and state directory"
+                "retry ceilings are cumulative; rerun resume with --max-attempts {minimum} or greater while preserving the same plan, registry, workspace, state directory and readiness settings"
             ),
         ),
         None => (
@@ -1694,10 +1924,6 @@ fn is_registry_destination_validation_error(error: &anyhow::Error) -> bool {
     })
 }
 
-/// CLI entry point. Exposed for the `shipper` crate's binary target
-/// and for the `shipper-cli` crate's own `shipper-cli` binary — both
-/// are three-line `fn main() { shipper_cli::run_process() }` wrappers over
-/// this function.
 /// Executable-only entry point with process-lifetime termination handling.
 /// Embedders should call [`run`] and retain ownership of their signal policy.
 pub fn run_process() -> Result<std::process::ExitCode> {
@@ -1759,7 +1985,9 @@ pub fn run() -> Result<std::process::ExitCode> {
         return Ok(std::process::ExitCode::SUCCESS);
     }
 
-    if let Err(error) = validate_cli_combinations(&cli) {
+    if let Err(error) = validate_destination_occurrences(std::env::args_os().skip(1))
+        .and_then(|()| validate_cli_combinations(&cli))
+    {
         error.exit();
     }
 
@@ -1788,8 +2016,6 @@ pub fn run() -> Result<std::process::ExitCode> {
         .api_base
         .clone()
         .unwrap_or_else(|| "https://crates.io".to_string());
-    let index_base = cli.api_base.as_ref().map(|_| api_base.clone());
-
     let mut spec = ReleaseSpec {
         manifest_path: cli.manifest_path.clone(),
         registry: Registry {
@@ -1798,7 +2024,7 @@ pub fn run() -> Result<std::process::ExitCode> {
                 .clone()
                 .unwrap_or_else(|| "crates-io".to_string()),
             api_base,
-            index_base,
+            index_base: None,
         },
         selected_packages: if cli.packages.is_empty() {
             None
@@ -1922,19 +2148,8 @@ pub fn run() -> Result<std::process::ExitCode> {
         })?;
     }
 
-    // Resolve the single-target registry before building any plan. CLI fields
-    // retain their existing precedence over the workspace configuration.
-    if let Some(ref cfg) = config
-        && let Some(ref reg_config) = cfg.registry
-    {
-        if cli.registry.is_none() {
-            spec.registry.name = reg_config.name.clone();
-        }
-        if cli.api_base.is_none() {
-            spec.registry.api_base = reg_config.api_base.clone();
-            spec.registry.index_base = reg_config.index_base.clone();
-        }
-    }
+    let config_for_merge = config.unwrap_or_default();
+    let registries = selected_catalog_names(&cli, &config_for_merge)?;
 
     // Build CLI overrides
     let cli_overrides = CliOverrides {
@@ -2001,12 +2216,7 @@ pub fn run() -> Result<std::process::ExitCode> {
         webhook_secret: cli.webhook_secret.clone(),
         encrypt: cli.encrypt,
         encrypt_passphrase: cli.encrypt_passphrase.clone(),
-        registries: cli.registries.as_ref().map(|s| {
-            s.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        }),
+        registries,
         all_registries: cli.all_registries,
         resume_from: cli.resume_from.clone(),
         rehearsal_registry: cli.rehearsal_registry.clone(),
@@ -2015,26 +2225,12 @@ pub fn run() -> Result<std::process::ExitCode> {
     };
 
     // Merge CLI overrides with config (or defaults if no config)
-    let config_for_merge = config.clone().unwrap_or_default();
     let opts: RuntimeOptions = config_for_merge.build_runtime_options(cli_overrides);
+    apply_single_registry_config(&mut spec.registry, &cli, &config_for_merge, &opts);
 
     check_execution_encryption(&cli, opts.encryption.enabled)?;
 
-    // Rehearsal deliberately keeps the live plan: its selected registry is the
-    // alternate destination whose isolation the engine checks. Other secondary
-    // commands retain their single-target planning contract.
-    let uses_selected_registries = matches!(
-        cli.cmd.as_ref(),
-        Some(
-            Commands::Plan
-                | Commands::Preflight { .. }
-                | Commands::Publish
-                | Commands::Resume
-                | Commands::Status { .. }
-                | Commands::Doctor
-        )
-    );
-    let target_registries = if uses_selected_registries && !opts.registries.is_empty() {
+    let target_registries = if uses_catalog_targets(&cli) && !opts.registries.is_empty() {
         opts.registries.clone()
     } else {
         vec![spec.registry.clone()]
@@ -2471,6 +2667,7 @@ pub fn run() -> Result<std::process::ExitCode> {
                     yank_plan.plan_id
                 ));
 
+                let _owner = context.acquire_owner()?;
                 context.prepare_events()?;
 
                 let mut succeeded = 0usize;
@@ -2565,6 +2762,7 @@ pub fn run() -> Result<std::process::ExitCode> {
                 anyhow::anyhow!("--reason is required when --plan is not supplied")
             })?;
 
+            let _owner = context.acquire_owner()?;
             if mark_compromised {
                 context.prepare_receipt_amendment(&crate_name, &version)?;
             }
@@ -2755,6 +2953,7 @@ pub fn run() -> Result<std::process::ExitCode> {
 
                 let plan = remediation::load_plan_from_path(&expected_plan_path)?;
                 context.validate_plan_registry("remediation plan", &plan.registry)?;
+                let _owner = context.acquire_owner()?;
                 context.prepare_events()?;
 
                 reporter.warn(&format!(
@@ -2893,32 +3092,18 @@ pub fn run() -> Result<std::process::ExitCode> {
 
 /// Map an [`ExecutionResult`] to a process exit code.
 ///
-/// This gives CI systems a machine-readable way to distinguish publish
-/// outcomes without parsing stderr or the JSON envelope:
+/// Finalization returns success (0) only when every planned package is
+/// published or skipped. All other finalized results are partial (2),
+/// including plans with no successful packages. The reserved complete
+/// failure (1) is currently unreachable from finalization. An operational
+/// error can still reach the executable through the error path and exit 1.
 ///
-/// | Code | Meaning |
-/// |-----:|---------|
-/// | 0 | All packages published/skipped (`Success`) |
-/// | 1 | All packages failed (`CompleteFailure`) |
-/// | 2 | Some package did not reach a successful terminal state (`PartialFailure`) |
-///
-/// The `PartialFailure → 2` mapping is the key integration improvement: a CI
-/// pipeline can check `if exit_code == 2` to trigger a `shipper resume` step
-/// rather than treating the run as a hard failure.
-///
-/// Note that finalization does not currently produce `CompleteFailure`:
-/// the shared whole-plan classifier treats every plan with a nonterminal
-/// package as `PartialFailure`, so an all-failed
-/// run also exits 2. Exit 1 reaches the process from the `Err` path in
-/// `main` instead — an error that ended the run before a receipt was
-/// finalized. Changing that classification is a behavior change for CI
-/// consumers and is deliberately not made here.
+/// Clap also uses 2 for usage errors. Before any retry, inspect the current
+/// invocation's outcome, safety fields, next action and retained evidence.
 fn exit_code_for_result(result: &ExecutionResult) -> std::process::ExitCode {
     use std::process::ExitCode;
     match result {
         ExecutionResult::Success => ExitCode::SUCCESS,
-        // Partial failure: some packages published, some didn't. Resume is
-        // the intended next step — distinguish from a hard error (exit 1).
         ExecutionResult::PartialFailure => ExitCode::from(2),
         ExecutionResult::CompleteFailure => ExitCode::FAILURE,
     }
@@ -2987,7 +3172,7 @@ fn publish_failure_hint(state_dir: &Path) -> String {
         "publish failed — next steps:\n  \
          * inspect {dir}/events.jsonl (authoritative) and {dir}/state.json (projection)\n  \
          * run `shipper status` to compare local versions to the registry\n  \
-         * run `shipper resume` after fixing the root cause to continue from the failed crate\n  \
+         * after fixing the root cause, use `shipper resume` with the same registry, state directory and readiness settings\n  \
          * run `shipper doctor` if auth / network is suspect",
         dir = state_dir.display()
     );
@@ -4707,7 +4892,7 @@ fn command_package_counts(
 
 fn resume_action(counts: &CommandJsonPackageCounts, state_dir: &Path) -> OperatorAction {
     let mut reason = format!(
-        "resume from the durable state at {} using the same workspace, manifest, configuration, and registry selection",
+        "resume from the durable state at {} using the same workspace, manifest, configuration, registry selection and readiness settings",
         state_dir.display()
     );
     if let Some(package) = &counts.first_omitted_resumable {
@@ -5460,16 +5645,20 @@ struct StatusPackageReport {
     exists: bool,
 }
 
+fn registry_policy(opts: &RuntimeOptions, name: &str) -> RegistryPolicy {
+    let trust = opts.registry_policies.get(name);
+    RegistryPolicy::secure()
+        .with_private(trust.is_some_and(|policy| policy.allow_private))
+        .with_loopback(trust.is_some_and(|policy| policy.allow_loopback))
+}
+
 fn build_status_registry_report(
     ws: &plan::PlannedWorkspace,
     reporter: &mut dyn Reporter,
     opts: &RuntimeOptions,
 ) -> Result<StatusRegistryReport> {
     reporter.info("initializing registry client...");
-    let trust = opts.registry_policies.get(&ws.plan.registry.name);
-    let policy = shipper_core::registry::RegistryPolicy::secure()
-        .with_private(trust.is_some_and(|policy| policy.allow_private))
-        .with_loopback(trust.is_some_and(|policy| policy.allow_loopback));
+    let policy = registry_policy(opts, &ws.plan.registry.name);
     let reg =
         shipper_core::registry::RegistryClient::with_policy(ws.plan.registry.clone(), policy)?;
 
@@ -6997,6 +7186,7 @@ mod tests {
 
         assert!(outcome.next_action.command.is_empty());
         assert!(outcome.next_action.reason.contains("custom-state"));
+        assert!(outcome.next_action.reason.contains("readiness settings"));
     }
 
     #[test]
@@ -7267,6 +7457,18 @@ mod tests {
         assert_eq!(cli.verify_mode.as_deref(), Some("package"));
         assert_eq!(cli.policy.as_deref(), Some("safe"));
         assert_eq!(cli.format, "json");
+    }
+
+    #[test]
+    fn destination_occurrences_ignore_attached_values_and_positional_text() {
+        let args = [
+            "--package=--registry",
+            "--registry",
+            "private",
+            "--",
+            "--registry=other",
+        ];
+        assert!(validate_destination_occurrences(args.into_iter().map(Into::into)).is_ok());
     }
 
     #[test]

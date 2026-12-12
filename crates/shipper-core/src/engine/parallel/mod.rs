@@ -282,12 +282,13 @@ pub fn run_publish_parallel(
         crate::engine::publish::admission::validate_fresh_parallel_state(ws, st)
             .context(crate::engine::PublishAdmissionError)?;
     }
-    let (reservation, retained) = crate::engine::publish::admission::reserve_and_admit(
-        ws,
-        &admission_opts,
-        state_dir,
-        require_existing,
-    )?;
+    let (reservation, retained, prior_evidence) =
+        crate::engine::publish::admission::reserve_and_admit(
+            ws,
+            &admission_opts,
+            state_dir,
+            require_existing,
+        )?;
     let fresh = retained.is_none();
     let admitted = retained.unwrap_or_else(|| st.clone());
     let _lock = reservation
@@ -303,13 +304,16 @@ pub fn run_publish_parallel(
     let mut event_log = events::EventLog::new();
     crate::engine::publish::bootstrap::record_execution_start(
         ws,
-        opts,
+        prior_evidence,
         &events_path,
         &mut event_log,
         chrono::Utc::now(),
         &crate::ops::auth::collect_auth_evidence(&ws.plan.registry.name),
         &reg.policy_evidence(),
     )?;
+    if crate::engine::publish::bootstrap::changes_projection_identity(ws, st) {
+        crate::engine::publish::bootstrap::ensure_plan_package_entries(ws, state_dir, st)?;
+    }
     crate::engine::publish::notify_publish_started(ws, opts);
     match run_publish_parallel_without_start(ws, opts, st, state_dir, reg, reporter) {
         Ok(receipts) => Ok(receipts),
