@@ -80,9 +80,11 @@ pub(in crate::engine) fn run(
 
     // Strict ownership has a local prerequisite. A resolver or registry
     // failure must not mask missing credentials or imply policy was applied.
-    let token = auth::resolve_token(&ws.plan.registry.name)?;
-    match require_strict_ownership_token(&effects, token.as_deref()) {
-        Ok(()) => {}
+    let token = match auth::resolve_token(&ws.plan.registry.name).and_then(|token| {
+        require_strict_ownership_token(&effects, token.as_deref())?;
+        Ok(token)
+    }) {
+        Ok(token) => token,
         Err(error) => {
             event_log.record(PublishEvent {
                 timestamp: Utc::now(),
@@ -94,7 +96,7 @@ pub(in crate::engine) fn run(
             flush_events(&event_log, &events_path)?;
             return Err(error);
         }
-    }
+    };
 
     reporter.info("initializing registry client...");
     let reg = init_registry_client(ws.plan.registry.clone(), &state_dir, opts)?;

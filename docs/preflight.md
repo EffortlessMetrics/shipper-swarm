@@ -75,7 +75,9 @@ short-lived token minted by `rust-lang/crates-io-auth-action@v1`.
 
 When the effective policy requires strict ownership, a missing token stops
 preflight before registry client initialization, DNS resolution for registry
-checks, or a Cargo dry run. The event log records a failed preflight.
+checks, or a Cargo dry run. A malformed Cargo credentials file also stops
+preflight. The error identifies the file and the line when available, without
+printing the source. The event log records a failed preflight.
 
 **Error on failure (strict mode only):**
 
