@@ -289,7 +289,11 @@ Record an immutable release-workflow ref and its definition SHA in the release
 record. If the GitHub CLI accepts the approved commit as a workflow ref, use
 `RELEASE_SHA`; otherwise use a protected release-preparation tag and record its
 definition SHA before dispatching. The workflow definition, event and
-approved release must resolve to the same commit.
+approved release must resolve to the same commit. Choose a preparation tag
+such as `release-preparation-0.5.0` outside the `v*.*.*` release trigger.
+Keep that tag fixed through finalization. Use the exact same workflow ref
+for the binary dispatch and every resume. A branch, the release tag and a
+different preparation tag at the same commit are refused.
 
 Run the section 3 commands again in the release-authority checkout, including `cargo changelog-roundtrip`.
 

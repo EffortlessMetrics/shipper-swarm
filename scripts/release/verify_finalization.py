@@ -77,12 +77,11 @@ def check_refs(sha, tag, tag_oid):
     require(check_tag(tag, sha) == tag_oid, "tag does not match the recorded tag object")
     ref = os.environ["WORKFLOW_REF"]
     require(os.environ["WORKFLOW_SHA"] == sha, "wrong workflow definition")
-    if ref == sha:
-        return dict(ref=ref, sha=sha)
-    name = ref.removeprefix("refs/tags/")
-    require(not name.startswith("refs/") and name not in ("main", tag)
-            and re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]*(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)*", name),
-            "expected an immutable workflow ref")
+    definition = ref if ref == sha or ref.startswith("refs/") else "refs/tags/" + ref
+    name = binary["immutable_ref"](definition, sha)
+    if name == sha:
+        return dict(ref=sha, sha=sha)
+    require(name != tag, "the release tag cannot be a preparation workflow ref")
     return dict(ref=name, sha=sha, tag_oid=check_tag(name, sha, preparation=True))
 
 
@@ -136,19 +135,33 @@ def checkpoint_files(item, workflow, tag, first, last):
     )
     jobs = binary["listing"](f"runs/{run_id}/attempts/1/jobs", "jobs")
     job = binary["unique_named"](jobs, job_name)
-    step = binary["unique_named"](job["steps"], upload)
     require(job["run_id"] == run_id and job["run_attempt"] == 1 and job["head_sha"] == workflow["sha"]
-            and job["status"] == step["status"] == "completed" and step["conclusion"] == "success"
-            and instant(step["started_at"]) <= instant(item["created_at"]) <= instant(step["completed_at"])
-            and binary["unique_named"](job["steps"], "Record recovery checkpoint")["conclusion"] == "success",
-            "missing checkpoint upload evidence")
-    if first:
-        require(binary["unique_named"](job["steps"], "shipper preflight")["conclusion"] == "success",
-                "original release preflight failed")
-    # A subsequent public install or release step may itself be what failed.
-    if last:
-        require(binary["unique_named"](job["steps"], command)["conclusion"] == "success",
-                "latest train invocation did not succeed")
+            and job["status"] == "completed", "wrong checkpoint job")
+    # Failed setup can also leave diagnostic artifacts. Require the completed
+    # first-attempt chain through the invocation, upload and recorded receipt.
+    before = ("shipper preflight",) if first else (
+        "Bind approved recovery predecessor", "Recheck predecessor after transfer",
+        "Record release auth evidence", "Enforce approved authentication posture",
+    )
+    names = (*before, command, upload, "Record recovery checkpoint")
+    previous = None
+    for name in names:
+        step = binary["unique_named"](job["steps"], name)
+        # An interrupted command can produce the immediate predecessor of a
+        # successful recovery. The last invocation itself must have succeeded.
+        if name == command:
+            allowed = ("success",) if last else ("success", "failure", "cancelled", "timed_out")
+            require(step["status"] == "completed" and step["conclusion"] in allowed,
+                    "missing or unsuccessful release invocation")
+        else:
+            require(step["status"] == "completed" and step["conclusion"] == "success", "unproven recovery step")
+        start, end = instant(step["started_at"]), instant(step["completed_at"])
+        require(start <= end and (previous is None or
+                (previous["number"] < step["number"] and instant(previous["completed_at"]) <= start)),
+                "incorrect recovery step order")
+        if name == upload:
+            require(start <= instant(item["created_at"]) <= end, "missing checkpoint upload evidence")
+        previous = step
     size = item["size_in_bytes"]
     require(0 < size <= LIMIT, "invalid checkpoint size")
     raw = binary["api"](f'artifacts/{item["id"]}/zip')

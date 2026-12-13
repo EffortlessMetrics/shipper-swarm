@@ -104,8 +104,11 @@ class Finalization(unittest.TestCase):
                                               event="workflow_dispatch" if index else "push", head_branch=PREP if index else TAG_NAME)
         job, verb, upload = (("Release resume", "shipper resume", "Upload .shipper/ (post-resume state)") if index else
                              ("Publish to crates.io (via shipper)", "shipper publish", "Upload .shipper/ (final state)"))
-        steps = [dict(name=name, conclusion="success", status="completed", started_at=when, completed_at=when)
-                 for name in (verb, upload, "Record recovery checkpoint", "shipper preflight")]
+        before = ("Bind approved recovery predecessor", "Recheck predecessor after transfer",
+                  "Record release auth evidence", "Enforce approved authentication posture") if index else ("shipper preflight",)
+        names = [*before, verb, upload, "Record recovery checkpoint"]
+        steps = [dict(number=i, name=name, conclusion="success", status="completed", started_at=when, completed_at=when)
+                 for i, name in enumerate(names, 1)]
         self.api_data[f"runs/{run_id}/attempts/1/jobs?per_page=100"] = dict(total_count=1, jobs=[
             dict(id=300 + index, name=job, steps=steps, run_id=run_id, run_attempt=1, status="completed", head_sha=SHA)])
         auth = dict(schema_version="shipper.release_auth_evidence.v1", workflow="Release", environment="release",
@@ -273,6 +276,29 @@ class Finalization(unittest.TestCase):
         self.check()
         self.public.pop(name)
         self.assertEqual(self.check("upload_missing")["missing"], [name])
+
+    def test_every_historical_command_precedes_its_own_checkpoint(self):
+        self.add_checkpoint()
+        self.add_checkpoint()
+        for run, command in [(51, "shipper publish"), (52, "shipper resume")]:
+            job = self.api_data[f"runs/{run}/attempts/1/jobs?per_page=100"]["jobs"][0]
+            steps = job["steps"]
+            action = next(s for s in steps if s["name"] == command)
+            upload = steps[-2]
+            with patch.dict(action, conclusion="failure"):
+                self.check()  # A real interrupted producer can precede recovery.
+            for change in (dict(status="in_progress"), dict(conclusion="skipped"),
+                           dict(number=upload["number"]), dict(completed_at=FUTURE)):
+                with self.subTest(run=run, change=change), patch.dict(action, change):
+                    self.refuse("invocation|order")
+            with patch.dict(job, steps=[s for s in steps if s != action]):
+                self.refuse("missing or ambiguous")
+            with patch.dict(job, steps=[*steps, action]):
+                self.refuse("missing or ambiguous")
+            with patch.dict(steps[0], number=steps[-1]["number"]):
+                self.refuse("order")
+            with patch.dict(steps[-1], number=upload["number"]):
+                self.refuse("order")
 
     def test_immutable_dispatch_ref_and_definition(self):
         self.add_checkpoint()
@@ -489,7 +515,7 @@ class Finalization(unittest.TestCase):
             with patch.dict(self.outcome, change):
                 self.refuse("full-plan")
         self.assertNotIn("public download", self.calls)
-        self.api_data["runs/51/attempts/1/jobs?per_page=100"]["jobs"][0]["steps"][0]["conclusion"] = "failure"
+        self.api_data["runs/51/attempts/1/jobs?per_page=100"]["jobs"][0]["steps"][1]["conclusion"] = "failure"
         self.refuse("invocation")
 
     def test_auth_must_match_mint_and_fallback_for_each_posture(self):

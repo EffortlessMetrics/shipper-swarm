@@ -639,7 +639,7 @@ sys.stdout.buffer.write((Path(os.environ["RESPONSE_DIR"]) / path).read_bytes())
         env = {**self.env, "PATH": str(folder) + os.pathsep + os.environ["PATH"], "RESPONSE_DIR": str(folder),
                "APPROVAL_RECORD_REF": "review", "APPROVAL_RECORD_SHA": "fixture", "APPROVED_REGISTRY": "crates-io",
                "GITHUB_REPOSITORY": repo, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_SHA": self.sha,
-               "GITHUB_WORKFLOW_REF": f"{repo}/{workflow}@refs/heads/review", "GITHUB_WORKFLOW_SHA": self.sha,
+               "GITHUB_WORKFLOW_REF": f"{repo}/{workflow}@refs/tags/review", "GITHUB_WORKFLOW_SHA": self.sha,
                "GITHUB_RUN_ID": "89", "GITHUB_RUN_ATTEMPT": "1", "DISPATCH_MODE": "binaries"}
         env["APPROVED_AUTH_POSTURE"] = "trusted_publishing"
         stage = self.repo / "target/reviewed-binaries"
@@ -684,6 +684,9 @@ sys.stdout.buffer.write((Path(os.environ["RESPONSE_DIR"]) / path).read_bytes())
         for field, value in (("DISPATCH_MODE", "rehearse"), ("GITHUB_EVENT_NAME", "push"),
                              ("GITHUB_WORKFLOW_SHA", "b" * 40), ("GITHUB_REPOSITORY", "wrong/repo")):
             command("record", success=False, **{field: value})
+        for ref in ("refs/heads/main", "refs/heads/review", "refs/tags/main", "refs/tags/v0.5.0",
+                    "refs/tags/refs/heads/main", "refs/tags/" + self.sha, "b" * 40):
+            command("record", success=False, GITHUB_WORKFLOW_REF=f"{repo}/{workflow}@" + ref)
         command("record")
         identity = dict(schema_version="shipper.release_identity.v1", approved_sha=self.sha, approved_tree=self.tree,
                         approved_version=VERSION, tag=None, registry="crates-io", approval_record_ref="review",
