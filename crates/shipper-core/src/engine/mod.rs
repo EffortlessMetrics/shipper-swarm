@@ -854,6 +854,9 @@ pub fn run_rehearsal(
         .map(|package| tempfile::tempdir().map(|root| (package, root)))
         .transpose()
         .context("cannot prepare a temporary rehearsal smoke-install directory")?;
+    if let Some((_, root)) = &smoke_install {
+        cargo::smoke_install_root_arg(root.path())?;
+    }
     let _lock = reservation
         .claim(Some(&ws.plan.plan_id))
         .context(PublishAdmissionError)?;
