@@ -246,7 +246,9 @@ impl UploadWitness {
 
     pub(crate) fn observe(self, event: &EventType) -> Self {
         match (self, event) {
-            (Self::ConflictingAttempt, EventType::PackageSkipped { .. }) => self,
+            // Later completion or registry visibility cannot establish
+            // that starting the conflicting attempt was safe at the time.
+            (Self::ConflictingAttempt, _) => self,
             // A skip records prior completion. It cannot settle a newer call.
             (Self::Terminal, EventType::PackageAttempted { .. }) => Self::ConflictingAttempt,
             (
@@ -257,7 +259,7 @@ impl UploadWitness {
                     outcome: ReconciliationOutcome::Published { .. },
                 },
             ) => Self::Terminal,
-            (Self::Terminal | Self::ConflictingAttempt, _) => self,
+            (Self::Terminal, _) => self,
             // An acceptance belongs to an open call. Keep compatibility
             // with a standalone checkpoint when no attempt was recorded.
             (

@@ -1,4 +1,4 @@
-//! A v0.4 sequential writer could close a Cargo attempt without the events
+//! A v0.4 writer could close a Cargo attempt without the events
 //! the current writer emits. Recognize only the sequences that prove it.
 use std::collections::BTreeMap;
 
@@ -37,13 +37,22 @@ pub(in crate::state) fn continuations(log: &EventLog) -> BTreeMap<(&str, u32), C
     result
 }
 
+// The parallel writer could release its log lock for Cargo or a registry
+// request. Ignore only peer work, never the same package, a new writer
+// or an execution boundary. Ordinary sequential retries stay contiguous.
 fn after_attempt(key: &str, number: u32, rest: &[PublishEvent]) -> Option<Continuation> {
-    if visibility_after_save(key, rest) {
-        return Some(Continuation::Visibility);
-    }
-    // Only the old sequential writer needed these retry exceptions.
-    // Its per-attempt sequence was contiguous.
-    let (output, rest) = rest.split_first()?;
+    let mut relevant = rest.iter().enumerate().filter(|(_, event)| {
+        event.package == key
+            || event.package == "all"
+            || marks_modern_writer(&event.event_type)
+            || matches!(
+                event.event_type,
+                EventType::ExecutionStarted
+                    | EventType::ExecutionFinished { .. }
+                    | EventType::PlanCreated { .. }
+            )
+    });
+    let (_, output) = relevant.next()?;
     if output.package != key || !matches!(output.event_type, EventType::PackageOutput { .. }) {
         return None;
     }
@@ -59,17 +68,24 @@ fn after_attempt(key: &str, number: u32, rest: &[PublishEvent]) -> Option<Contin
         event.package == key && Some(attempt) == number.checked_add(1)
     };
 
-    match &rest.first()?.event_type {
-        // At exhaustion v0.4 repeated the same failure after recording
-        // registry absence. A later old invocation could raise the budget.
+    let (index, first) = relevant.next()?;
+    match &first.event_type {
+        // v0.4 saved Uploaded just before recording readiness.
+        EventType::ExecutionStarted => {
+            let probe = resumed_operation(key, rest.get(index..)?, true)?;
+            matches!(probe.event_type, EventType::ReadinessStarted { .. })
+                .then_some(Continuation::Visibility)
+        }
+        // At exhaustion both writers repeated the same failure after
+        // confirmed absence. A later sequential run could raise the budget.
         EventType::PackageFailed {
             class: ErrorClass::Ambiguous,
             message,
-        } => {
-            let [failure, checking, result, repeated, tail @ ..] = rest else {
-                return None;
-            };
-            if [failure, checking, result, repeated]
+        } if first.package == key => {
+            let (_, checking) = relevant.next()?;
+            let (_, result) = relevant.next()?;
+            let (_, repeated) = relevant.next()?;
+            if [checking, result, repeated]
                 .iter()
                 .any(|event| event.package != key)
                 || !matches!(checking.event_type, EventType::PublishReconciling { .. })
@@ -85,55 +101,28 @@ fn after_attempt(key: &str, number: u32, rest: &[PublishEvent]) -> Option<Contin
             {
                 return None;
             }
-            next_attempt(resumed_operation(key, tail, false)?)
+            let (start, _) = relevant.next()?;
+            next_attempt(resumed_operation(key, rest.get(start..)?, false)?)
                 .then_some(Continuation::ReconciledRetry)
         }
-        _ => {
-            let (record, rest) = rest.split_first()?;
-            let (schedule, rest) =
-                if matches!(record.event_type, EventType::RateLimitObserved { .. })
-                    && record.package == key
+        _ if index == 1 => {
+            let tail = rest.get(index + 1..)?;
+            let (schedule, tail) =
+                if matches!(first.event_type, EventType::RateLimitObserved { .. })
+                    && first.package == key
                 {
-                    rest.split_first()?
+                    tail.split_first()?
                 } else {
-                    (record, rest)
+                    (first, tail)
                 };
-            let [wait, backoff, next, ..] = rest else {
+            let [wait, backoff, next, ..] = tail else {
                 return None;
             };
             (next_attempt(next) && retry_wait_matches(key, number, schedule, wait, backoff))
                 .then_some(Continuation::Retry)
         }
+        _ => None,
     }
-}
-
-// v0.4 could save Uploaded just before recording readiness. Its parallel
-// writer released the log lock during Cargo. Ignore other packages here,
-// but never skip a same-key event, a new writer or an execution boundary.
-fn visibility_after_save(key: &str, rest: &[PublishEvent]) -> bool {
-    let mut relevant = rest.iter().enumerate().filter(|(_, event)| {
-        event.package == key
-            || event.package == "all"
-            || marks_modern_writer(&event.event_type)
-            || matches!(
-                event.event_type,
-                EventType::ExecutionStarted
-                    | EventType::ExecutionFinished { .. }
-                    | EventType::PlanCreated { .. }
-            )
-    });
-    let Some((_, output)) = relevant.next() else {
-        return false;
-    };
-    if output.package != key || !matches!(output.event_type, EventType::PackageOutput { .. }) {
-        return false;
-    }
-    let Some((index, _)) = relevant.next() else {
-        return false;
-    };
-    rest.get(index..)
-        .and_then(|tail| resumed_operation(key, tail, true))
-        .is_some_and(|probe| matches!(probe.event_type, EventType::ReadinessStarted { .. }))
 }
 
 fn retry_wait_matches(

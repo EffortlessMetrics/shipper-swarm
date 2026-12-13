@@ -299,9 +299,12 @@ needs evidence that its publisher has stopped before status can recommend
 resume. Each package must have evidence compatible with its next operation.
 A retry that requires a controlled stop must retain its matching stop marker.
 Durable status reads this evidence without acquiring
-writer ownership or changing the retained files. Corrupt or unreadable
-evidence is a command error (exit `1`, empty stdout, diagnostic on stderr)
-before a durable envelope can be classified.
+writer ownership or changing the retained files. If Shipper cannot load the
+run evidence, such as a malformed events file, it exits with code `1`,
+leaves stdout empty and writes a diagnostic to stderr. A malformed lock
+record alone leaves publisher liveness uncertain. For an otherwise consistent
+unfinished run, durable status returns `unknown` and recommends
+`inspect_events`. Confirm the publisher has stopped before resuming.
 
 If Cargo accepted an upload and the registry has yet to show the version,
 the publish summary can report `wait_for_registry`. With matching upload
@@ -403,7 +406,7 @@ workspace publishing and recovery.
 | `shipper status` | Mixed registry state read succeeds | `0` |
 | `shipper status` | Registry/query failure | `1` |
 | `shipper status --durable` | Valid local evidence posture, including fail-closed classified outcomes | `0` |
-| `shipper status --durable` | Malformed or unreadable evidence | `1` |
+| `shipper status --durable` | Cannot load run evidence, such as an invalid events file | `1` |
 
 Non-watch `status` is a read-only registry observation. Its additive
 `shipper.status.v1.outcome` reports `all_published`, `partially_published`,

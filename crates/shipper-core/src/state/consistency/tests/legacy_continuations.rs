@@ -207,6 +207,37 @@ fn legacy_retry_after_repeated_ambiguity_needs_absence_and_another_execution() -
         readiness(),
     ];
     second_attempt(valid.clone(), true)?;
+    // A v0.4 parallel run may have other packages in flight through
+    // reconciliation. A later sequential invocation can retry this key.
+    for index in 2..=7 {
+        let mut interleaved = valid.clone();
+        interleaved.insert(
+            index,
+            event(
+                "b@1.0.0",
+                EventType::PackageSkipped {
+                    reason: "already published".into(),
+                },
+            ),
+        );
+        second_attempt(interleaved, true)?;
+        for boundary in [
+            output(),
+            event("all", EventType::ExecutionStarted),
+            event(
+                "all",
+                EventType::ExecutionFinished {
+                    result: ExecutionResult::PartialFailure,
+                },
+            ),
+            event("b@1.0.0", EventType::PackageUploaded),
+        ] {
+            let mut damaged = valid.clone();
+            damaged.insert(index, boundary);
+            let proof = crate::state::upload_evidence::legacy::continuations;
+            assert!(!proof(&journal(damaged)).contains_key(&(A, 1)));
+        }
+    }
     for index in [2, 3, 4, 5, 7, 8, 9] {
         let mut damaged = valid.clone();
         damaged.remove(index);

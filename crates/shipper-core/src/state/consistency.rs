@@ -1453,6 +1453,74 @@ mod tests {
     }
 
     #[test]
+    fn completing_a_later_attempt_cannot_repair_an_earlier_upload_conflict() -> Result<()> {
+        let key = "a@1.0.0";
+        let event = |event_type| PublishEvent {
+            timestamp: Utc::now(),
+            package: key.into(),
+            event_type,
+        };
+        let attempt = |attempt| {
+            event(EventType::PackageAttempted {
+                attempt,
+                max_attempts: 2,
+                command: "cargo publish -p a".into(),
+            })
+        };
+        for disposed in [true, false] {
+            let td = tempdir()?;
+            let path = td.path().join(EVENTS_FILE);
+            let mut events = vec![plan_created_event(), attempt(1)];
+            if disposed {
+                events.push(event(EventType::PackageFailed {
+                    class: ErrorClass::Retryable,
+                    message: "connection refused".into(),
+                }));
+            }
+            events.extend([
+                attempt(2),
+                event(EventType::PackageUploaded),
+                published_event("a", "1.0.0"),
+            ]);
+            write_events(td.path(), events);
+            let mut package = package_receipt("a", "1.0.0", PackageState::Published);
+            package.attempts = 2;
+            let receipt = receipt(vec![package]);
+            let mut log = EventLog::read_from_file(&path)?;
+            let state = rebuild_state_from_log(
+                &path,
+                &log,
+                StateRebuildOptions::new(receipt.registry.clone()),
+            )?;
+            assert_eq!(state.packages[key].attempts, 2);
+            assert_eq!(state.packages[key].state, PackageState::Published);
+            let result = verify_finalization_consistency(&path, &state, &receipt, None);
+            if disposed {
+                result?;
+            } else {
+                let error = result.expect_err("the first attempt has no disposition");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("a@1.0.0: conflicting upload evidence"),
+                    "{error:#}"
+                );
+                log.record(event(EventType::PublishReconciled {
+                    outcome: ReconciliationOutcome::Published {
+                        attempts: 1,
+                        elapsed_ms: 1,
+                    },
+                }));
+                assert!(matches!(
+                    UploadWitness::by_package(&log, &state)[key],
+                    UploadWitness::ConflictingAttempt
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn receipt_cannot_finish_an_unconfirmed_attempt_with_a_resume_marker() -> Result<()> {
         let td = tempdir()?;
         let path = td.path().join(EVENTS_FILE);

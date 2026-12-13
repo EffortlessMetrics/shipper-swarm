@@ -1543,16 +1543,18 @@ mod tests {
             attempts: 1,
             elapsed_ms: 1,
         };
-        for (key, outcome, unresolved) in [
-            ("demo@0.1.0", unknown.clone(), true),
-            ("demo@0.2.0", absent.clone(), true),
-            ("other@0.1.0", absent.clone(), true),
-            ("demo@0.1.0", absent, false),
-            ("demo@0.1.0", unknown, true),
+        // A clock adjustment can make later appends look older. Journal
+        // order still decides the current outcome of each version.
+        for (key, outcome, unresolved, seconds) in [
+            ("demo@0.1.0", unknown.clone(), true, 5),
+            ("demo@0.2.0", absent.clone(), true, 4),
+            ("other@0.1.0", absent.clone(), true, 3),
+            ("demo@0.1.0", absent, false, 2),
+            ("demo@0.1.0", unknown, true, 1),
         ] {
             let mut batch = EventLog::new();
             batch.record(PublishEvent {
-                timestamp: Utc::now(),
+                timestamp: chrono::DateTime::from_timestamp(seconds, 0).context("fixture time")?,
                 package: key.into(),
                 event_type: EventType::PublishReconciled { outcome },
             });
