@@ -34,14 +34,20 @@ resume skip records the omission without adding a receipt entry.
 
 ### Which attempt count to compare
 
-For a given `name@version`, compare the highest numbered `package_attempted`
-in the full journal with `attempts` in state and in the active receipt row.
+For each `name@version`, read `package_attempted` in append order across all
+executions. The first recorded number may exceed one if older history is
+unavailable. Zero, repeated or decreasing numbers block further work, even
+when the largest number matches `attempts` in state and the active receipt.
+For ordinary Cargo attempts, compare the last number with both counts.
 A precheck that finds a version already visible can skip it at zero attempts.
 A retry that succeeds on attempt two has a cumulative count of two even if
 the current receipt's `evidence.attempts` lists just one call. Readiness and
 reconciliation poll counts measure registry observations separately.
 A Pending package with no matching journal row has zero attempts. A positive
 count in that position blocks admission even with a higher retry limit.
+Without a numbered attempt, only a conclusive `NotPublished` reconciliation
+can explain a positive historical count on a Pending package. A visibility
+check alone cannot justify another upload.
 Retryable and permanent failures with a positive count require a numbered
 attempt. A package start alone cannot justify another registry check or
 Cargo invocation for such a failure.

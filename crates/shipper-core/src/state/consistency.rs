@@ -986,6 +986,21 @@ fn verify_attempt_counts(
     rebuilt: &ExecutionState,
     log: &EventLog,
 ) -> Result<()> {
+    // Replay retains the maximum. That alone cannot detect a writer
+    // restarting its counter in a later execution of the same package.
+    // Earlier attempts may predate the journal, so the first can exceed 1.
+    let mut last_attempt = BTreeMap::new();
+    for event in log.all_events() {
+        if let EventType::PackageAttempted { attempt, .. } = event.event_type {
+            let key = event.package.as_str();
+            let prior = last_attempt.entry(key).or_insert(0);
+            if attempt <= *prior {
+                bail!("{key} attempt count drift: attempt {attempt} must be greater than {prior}");
+            }
+            *prior = attempt;
+        }
+    }
+
     for (key, live) in &state.packages {
         if live.attempts > 0
             && matches!(
@@ -1114,12 +1129,22 @@ fn retained_count_predates_journal(
                 reconciled_absence = matches!(outcome, ReconciliationOutcome::NotPublished { .. });
                 recovery = true;
             }
-            EventType::ReadinessComplete { .. } => recovery = true,
+            EventType::ReadinessComplete { .. } => {
+                recovery = true;
+                reconciled_absence = false;
+            }
             EventType::PackagePublished { .. } if !recovery => return false,
+            EventType::PackagePublished { .. } => reconciled_absence = false,
             _ => {}
         }
     }
-    recovery
+    // A successful visibility check cannot authorize a pending upload.
+    // Only a conclusive absence can return earlier unnumbered work to Pending.
+    if *state == PackageState::Pending {
+        reconciled_absence
+    } else {
+        recovery
+    }
 }
 
 fn verify_receipt_matches_state(
@@ -2512,7 +2537,18 @@ mod tests {
             let path = td.path().join(EVENTS_FILE);
             let mut state =
                 rebuild_state_from_events(&path, StateRebuildOptions::new(Registry::crates_io()))?;
-            verify_unfinished_consistency(&path, &state, None)?;
+            let baseline = verify_unfinished_consistency(&path, &state, None);
+            if name == "duplicate attempt identity" {
+                // Replay can reproduce a reset counter exactly. The duplicate
+                // itself is invalid even before the timing mutation below.
+                let error = baseline.expect_err(name);
+                assert!(
+                    error.to_string().contains("attempt count drift"),
+                    "{error:#}"
+                );
+            } else {
+                baseline?;
+            }
             let original = state
                 .attempt_history
                 .iter_mut()
