@@ -1,5 +1,5 @@
 kind: fixed
-body: Use the latest reconciliation for each crate version in `status --durable`, retaining the full history. Resume can verify accepted uploads without submitting them again. Withhold resume advice for incomplete evidence, missing stop markers, omitted unfinished work and encrypted runs.
+body: Use the latest reconciliation per version. Resume can verify accepted uploads without repeating them. Refuse retries that hide an unresolved upload. Preserve verifiable 0.4 retry and visibility records.
 time: 2026-12-12T15:05:20.799244239-05:00
 custom:
     Audience: Operators

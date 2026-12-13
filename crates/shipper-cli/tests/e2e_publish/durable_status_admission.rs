@@ -94,10 +94,14 @@ fn produced_boundary(parallel: bool, retry: bool) -> Result<ScopeFixture> {
     Ok(fixture)
 }
 
+#[derive(Clone, Copy)]
 enum Boundary {
     PendingAfterAbsence,
     MissingStopMarker,
     UploadWithoutOutcome,
+    HiddenByNoLaunch { provisional: bool },
+    ReclassifiedAmbiguous,
+    AcceptedAfterAbsence,
 }
 
 fn retain_boundary(fixture: &ScopeFixture, boundary: Boundary) -> Result<()> {
@@ -110,6 +114,95 @@ fn retain_boundary(fixture: &ScopeFixture, boundary: Boundary) -> Result<()> {
     let mut report: ReconciliationReport =
         serde_json::from_value(fixture.read("reconciliation.json")?)?;
     match boundary {
+        Boundary::HiddenByNoLaunch { provisional } => {
+            let second = events
+                .iter()
+                .rposition(|event| {
+                    matches!(
+                        event.event_type,
+                        EventType::PackageAttempted { attempt: 2, .. }
+                    )
+                })
+                .context("second attempted upload")?;
+            let end = if provisional {
+                events
+                    .iter()
+                    .rposition(|event| {
+                        matches!(
+                            event.event_type,
+                            EventType::PackageUploadUnconfirmed {
+                                class: shipper_core::types::ErrorClass::Ambiguous,
+                                ..
+                            }
+                        )
+                    })
+                    .context("unconfirmed second upload")?
+            } else {
+                second
+            };
+            ensure!(end >= second);
+            events.truncate(end + 1);
+            report.records.pop().context("second absence")?;
+            for event_type in [
+                EventType::PackageAttempted {
+                    attempt: 3,
+                    max_attempts: 4,
+                    command: "cargo publish -p alpha".into(),
+                },
+                EventType::PackageNotLaunched {
+                    attempt: 3,
+                    message: "could not start Cargo".into(),
+                },
+            ] {
+                events.push(PublishEvent {
+                    timestamp: chrono::Utc::now(),
+                    package: "alpha@0.1.0".into(),
+                    event_type,
+                });
+            }
+        }
+        Boundary::ReclassifiedAmbiguous => {
+            use shipper_core::types::ErrorClass;
+            ensure!(matches!(
+                events.pop().context("stop")?.event_type,
+                EventType::ExecutionStopped { .. }
+            ));
+            let last = events.pop().context("retryable after confirmed absence")?;
+            ensure!(matches!(
+                last.event_type,
+                EventType::PackageFailed {
+                    class: ErrorClass::Retryable,
+                    ..
+                }
+            ));
+            let provisional = events
+                .iter()
+                .rposition(|event| {
+                    matches!(
+                        event.event_type,
+                        EventType::PackageUploadUnconfirmed {
+                            class: ErrorClass::Ambiguous,
+                            ..
+                        }
+                    )
+                })
+                .context("second provisional upload")?;
+            events.truncate(provisional + 1);
+            events.push(last);
+            report.records.pop().context("second absence")?;
+            // Keep the original state, including its ambiguous attempt detail.
+        }
+        Boundary::AcceptedAfterAbsence => {
+            ensure!(matches!(
+                events.pop().context("stop")?.event_type,
+                EventType::ExecutionStopped { .. }
+            ));
+            events.push(PublishEvent {
+                timestamp: chrono::Utc::now(),
+                package: "alpha@0.1.0".into(),
+                event_type: EventType::PackageUploaded,
+            });
+        }
         Boundary::PendingAfterAbsence => {
             ensure!(matches!(
                 events.pop().context("terminal marker")?.event_type,
@@ -142,7 +235,12 @@ fn retain_boundary(fixture: &ScopeFixture, boundary: Boundary) -> Result<()> {
         retained_events.push('\n');
     }
     fs::write(&events_path, retained_events)?;
-    let retained_state = if matches!(boundary, Boundary::UploadWithoutOutcome) {
+    let retained_state = if matches!(
+        boundary,
+        Boundary::UploadWithoutOutcome
+            | Boundary::HiddenByNoLaunch { .. }
+            | Boundary::AcceptedAfterAbsence
+    ) {
         rebuild_state_from_events(
             &events_path,
             StateRebuildOptions::new(state.registry).with_fallback_plan_id(&state.plan_id),
@@ -183,6 +281,43 @@ fn retain_boundary(fixture: &ScopeFixture, boundary: Boundary) -> Result<()> {
     retain_dead_publisher(fixture, &retained_state.plan_id)
 }
 
+fn refuse_damaged_outcome(boundary: Boundary) -> Result<()> {
+    for parallel in [false, true] {
+        let fixture = produced_boundary(parallel, true)?;
+        retain_boundary(&fixture, boundary)?;
+        check_advice(&fixture, parallel, boundary)?;
+        let before = evidence_bytes(&fixture.state_dir)?;
+        let refused = producer_command(&fixture, parallel, "4")
+            .arg("resume")
+            .output()?;
+        ensure!(refused.status.code() == Some(1), "{refused:?}");
+        ensure!(read_publish_log(&fixture.cargo_log).len() == 2);
+        ensure!(evidence_bytes(&fixture.state_dir)? == before);
+    }
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
+fn durable_status_refuses_no_launch_hiding_an_open_attempt() -> Result<()> {
+    for provisional in [false, true] {
+        refuse_damaged_outcome(Boundary::HiddenByNoLaunch { provisional })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
+fn durable_status_refuses_ambiguous_downgrade_without_absence() -> Result<()> {
+    refuse_damaged_outcome(Boundary::ReclassifiedAmbiguous)
+}
+
+#[test]
+#[serial_test::serial]
+fn durable_status_refuses_acceptance_after_absence_without_a_new_call() -> Result<()> {
+    refuse_damaged_outcome(Boundary::AcceptedAfterAbsence)
+}
+
 fn evidence_bytes(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     let mut bytes = BTreeMap::new();
     for entry in fs::read_dir(root)? {
@@ -196,10 +331,10 @@ fn evidence_bytes(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     Ok(bytes)
 }
 
-fn check_advice(fixture: &ScopeFixture, parallel: bool, safe: bool) -> Result<()> {
+fn check_advice(fixture: &ScopeFixture, parallel: bool, boundary: Boundary) -> Result<()> {
     let before = evidence_bytes(&fixture.state_dir)?;
     let uploads = fs::read(&fixture.cargo_log)?;
-    let output = producer_command(fixture, parallel, "3")
+    let output = producer_command(fixture, parallel, "4")
         .args(["status", "--durable"])
         .output()?;
     ensure!(output.status.success(), "{output:?}");
@@ -213,26 +348,20 @@ fn check_advice(fixture: &ScopeFixture, parallel: bool, safe: bool) -> Result<()
         "status launched an upload"
     );
     ensure!(status["outcome"]["publication_performed"] == false);
+    let (safe, expected_status, action) = match boundary {
+        Boundary::PendingAfterAbsence => (true, "interrupted", "resume"),
+        // An Uploaded snapshot without positive evidence still requires
+        // reconciliation even when the projection matches the journal.
+        Boundary::AcceptedAfterAbsence => (false, "ambiguous", "reconcile"),
+        _ => (false, "evidence_disagreement", "stop_and_investigate"),
+    };
     ensure!(
         status["outcome"]["safe_to_resume"]["value"] == safe,
         "{status}"
     );
+    ensure!(status["outcome"]["status"] == expected_status, "{status}");
     ensure!(
-        status["outcome"]["status"]
-            == if safe {
-                "interrupted"
-            } else {
-                "evidence_disagreement"
-            },
-        "{status}"
-    );
-    ensure!(
-        status["outcome"]["next_action"]["kind"]
-            == if safe {
-                "resume"
-            } else {
-                "stop_and_investigate"
-            },
+        status["outcome"]["next_action"]["kind"] == action,
         "{status}"
     );
     Ok(())
@@ -244,7 +373,7 @@ fn durable_status_refuses_missing_stop_marker_after_resolved_upload() -> Result<
     for parallel in [false, true] {
         let fixture = produced_boundary(parallel, true)?;
         retain_boundary(&fixture, Boundary::MissingStopMarker)?;
-        check_advice(&fixture, parallel, false)?;
+        check_advice(&fixture, parallel, Boundary::MissingStopMarker)?;
     }
     Ok(())
 }
@@ -255,7 +384,7 @@ fn durable_status_refuses_upload_without_outcome_after_resolved_upload() -> Resu
     for parallel in [false, true] {
         let fixture = produced_boundary(parallel, true)?;
         retain_boundary(&fixture, Boundary::UploadWithoutOutcome)?;
-        check_advice(&fixture, parallel, false)?;
+        check_advice(&fixture, parallel, Boundary::UploadWithoutOutcome)?;
     }
     Ok(())
 }
@@ -266,7 +395,7 @@ fn durable_status_allows_unfinished_pending_after_conclusive_absence() -> Result
     for parallel in [false, true] {
         let fixture = produced_boundary(parallel, false)?;
         retain_boundary(&fixture, Boundary::PendingAfterAbsence)?;
-        check_advice(&fixture, parallel, true)?;
+        check_advice(&fixture, parallel, Boundary::PendingAfterAbsence)?;
     }
     Ok(())
 }

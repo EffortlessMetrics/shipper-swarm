@@ -170,6 +170,35 @@ fn unresolved_peer_attempt(
     resume_marker: bool,
     checkpoints: Vec<EventType>,
 ) -> Result<()> {
+    peer_attempt(prior_skip, resume_marker, checkpoints, 2)
+}
+
+#[test]
+#[serial_test::serial]
+fn durable_status_rejects_legacy_peer_in_a_modern_tail() -> Result<()> {
+    peer_attempt(false, true, vec![], 0)?;
+    peer_attempt(
+        false,
+        true,
+        vec![
+            EventType::PackageOutput {
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+            },
+            EventType::ReadinessStarted {
+                method: shipper_core::types::ReadinessMethod::Api,
+            },
+        ],
+        0,
+    )
+}
+
+fn peer_attempt(
+    prior_skip: bool,
+    resume_marker: bool,
+    checkpoints: Vec<EventType>,
+    max_attempts: u32,
+) -> Result<()> {
     let fixture = accepted_upload(true)?;
     let path = fixture.state_dir.join("events.jsonl");
     let before: ExecutionState = serde_json::from_value(fixture.read("state.json")?)?;
@@ -195,7 +224,7 @@ fn unresolved_peer_attempt(
         package: "beta@0.1.0".into(),
         event_type: EventType::PackageAttempted {
             attempt: 1,
-            max_attempts: 2,
+            max_attempts,
             command: "cargo publish -p beta".into(),
         },
     });

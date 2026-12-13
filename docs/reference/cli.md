@@ -314,9 +314,15 @@ original manifest, registry and state directory.
 
 An `Uploaded` state alone cannot prove Cargo accepted the upload. Neither
 an older acceptance nor a resume marker that repeats a saved decision
-can settle a newer attempt. Shipper withholds resume advice
-for unfinished packages outside the plan, conflicting identities, or an
-unfinished run whose publisher may still be live. Encrypted evidence is
+can settle a newer attempt. Proof that Cargo never started applies only
+to the named attempt. An ambiguous upload needs a conclusive registry
+result before a retry. Once a journal contains current-format events, a
+later attempt without a retry limit cannot claim the historical format.
+Keep the original files and investigate these conflicts before retrying.
+
+Shipper also withholds resume advice for unfinished packages outside
+the plan, conflicting identities, or an unfinished run whose publisher
+may still be live. Encrypted evidence is
 available for [inspection only](state-files.md). Preserve the encrypted
 files and use a workflow that meets your encryption requirements.
 
