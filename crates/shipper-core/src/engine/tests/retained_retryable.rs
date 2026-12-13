@@ -487,7 +487,7 @@ fn indexed_retry(
             let requested = server.seen.lock().unwrap().clone();
             assert_eq!(requested.len(), expected);
             assert_eq!(
-                requested[if index_first { initial } else { initial + 1 }].0,
+                requested[if index_first { initial } else { initial + 1 }],
                 "/de/mo/demo"
             );
             server.join();
@@ -1065,9 +1065,7 @@ fn retained_ambiguity_absent_from_index_rechecks_api_before_cargo() {
             // Publish probes the API, then reconciles an unknown upload.
             // Resume reconciles via the index, then checks both sources.
             assert_eq!(
-                seen.iter()
-                    .map(|(path, _)| path.as_str())
-                    .collect::<Vec<_>>(),
+                seen.iter().map(String::as_str).collect::<Vec<_>>(),
                 [api, api, index, index, api]
             );
             server.join();
