@@ -619,6 +619,37 @@ fn publish_and_resume_raise_the_same_cumulative_ceiling_without_resetting_histor
 
 #[test]
 #[serial]
+fn exhausted_retry_advice_cannot_omit_pending_work_on_a_forced_plan() -> Result<()> {
+    let mut fixture = Fixture::new(false, true);
+    let mut supplied = fixture.seed_stop()?;
+    ensure!(supplied.packages["later-sibling@0.1.0"].state == PackageState::Pending);
+    fixture.ws.plan.packages.pop().context("later sibling")?;
+    fixture.ws.plan.plan_id = "smaller".into();
+    fixture.opts.force_resume = true;
+    let retained = fixture.snapshot()?;
+    for entry in [Entry::Publish, Entry::Resume, Entry::DirectParallel] {
+        for limit in [1, 2] {
+            fixture.opts.max_attempts = limit;
+            let error = invoke(&fixture, entry, &fixture.opts, &mut supplied)
+                .expect_err("omitting a pending sibling must prevent retry advice");
+            ensure!(
+                is_publish_admission_error(&error)
+                    && classify_resume_retry_budget(&error).is_none(),
+                "{entry:?}: {error:#}"
+            );
+            ensure!(
+                format!("{error:#}").contains("restore the original plan"),
+                "{error:#}"
+            );
+            ensure!(fixture.snapshot()? == retained);
+            ensure!(fixture.cargo_calls() == 1 && fixture.registry.hits() == 2);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn direct_parallel_uses_level_scope_even_when_the_parallel_flag_is_false() -> Result<()> {
     let fixture = Fixture::new(false, true);
     let mut supplied = fixture.seed_stop()?;

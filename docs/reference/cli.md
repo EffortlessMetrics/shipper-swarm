@@ -321,9 +321,10 @@ resume invocation is rejected because its cumulative `--max-attempts` ceiling
 is exhausted. Human stderr reports the package and current, requested, and
 minimum usable attempt counts. JSON stderr emits the same fields in
 `shipper.resume.error.v1`, with `safe_to_resume`, a typed next action, and the
-unchanged retained evidence paths. Increase the explicit ceiling only after
-reviewing that evidence; the rejected command does not consume the controlled
-resume authorization.
+unchanged retained evidence paths. Check that evidence before increasing
+the ceiling. A rejected command preserves the controlled stop. Conflicting
+upload records or a plan that omits unfinished work block retry advice.
+Resolve the conflict or restore the original plan before trying again.
 
 Resume's plan guard compares the stored and recomputed `plan_id`. That ID is a
 hash of the registry API base and ordered package names/versions. It does not
