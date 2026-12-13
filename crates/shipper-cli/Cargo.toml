@@ -44,14 +44,13 @@ humantime = "2.3.0"
 shipper-types.workspace = true
 shipper-config.workspace = true
 shipper-duration.workspace = true
-shipper-retry.workspace = true
 shipper-output-sanitizer.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-signal-hook = { version = "0.3.18", default-features = false }
+signal-hook = { version = "0.4.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-ctrlc = "=3.5.2"
+ctrlc = "=3.5.4"
 
 [lints]
 workspace = true
