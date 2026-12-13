@@ -1,4 +1,4 @@
-//! Canonical-looking registry directories must not become parent lock metadata.
+//! A parent clean must respect all child registries, even with reserved-looking names.
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -150,4 +150,50 @@ fn clean_refuses_a_held_legacy_guard_beside_a_canonical_registry_directory() {
         assert_preserved(&artifacts);
     }
     guard.unlock().unwrap();
+}
+
+#[test]
+#[serial_test::serial]
+fn clean_preserves_a_child_guard_across_refusal_and_success() {
+    for name in ["cache", "smoke-install"] {
+        let td = tempdir().unwrap();
+        let root = fs::canonicalize(td.path()).unwrap();
+        workspace(&root);
+        let base = root.join(".shipper");
+        let child = base.join(name);
+        let mut retained = evidence(&base);
+        retained.extend(evidence(&child));
+        let unrelated = child.join("index");
+        fs::write(&unrelated, b"opaque data").unwrap();
+        let guard = child.join("lock.guard");
+        let open_guard = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&guard)
+                .unwrap()
+        };
+        fs::write(&guard, b"persistent").unwrap();
+        let original = open_guard();
+        original.try_lock().unwrap();
+        for force in [false, true] {
+            clean(&root, &base, force)
+                .assert()
+                .failure()
+                .stderr(contains("OS ownership is active"));
+            assert_preserved(&retained);
+        }
+        original.unlock().unwrap();
+        clean(&root, &base, false).assert().success();
+        assert!(!child.join("state.json").exists());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"opaque data");
+        assert_eq!(fs::read(&guard).unwrap(), b"persistent");
+
+        // Byte equality alone would miss an unlink followed by a replacement.
+        original.try_lock().unwrap();
+        assert!(matches!(
+            open_guard().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+    }
 }
