@@ -1075,6 +1075,88 @@ fn retained_ambiguity_absent_from_index_rechecks_api_before_cargo() {
 
 #[test]
 #[serial]
+fn ordinary_indexed_failure_after_a_state_only_absence_can_resume() {
+    for parallel in [false, true] {
+        for repaired in [false, true] {
+            let td = tempdir().unwrap();
+            let bin = td.path().join("bin");
+            write_fake_tools(&bin);
+            let log = td.path().join("cargo.log");
+            temp_env::with_vars(retry_cargo_env(&bin, &log, "connection refused"), || {
+                let index = "/de/mo/demo";
+                let api = "/api/v1/crates/demo/0.1.0";
+                let mut replies = vec![(404, String::new()); if repaired { 4 } else { 3 }];
+                replies.push((200, VISIBLE_INDEX.to_owned()));
+                let server = spawn_registry_server(
+                    std::collections::BTreeMap::from([
+                        (api.to_owned(), vec![(404, "{}".into())]),
+                        (index.to_owned(), replies),
+                    ]),
+                    if repaired { 9 } else { 6 },
+                );
+                let ws = planned_workspace(td.path(), server.base_url.clone());
+                let dir = td.path().join(".shipper");
+                let mut opts = default_opts(dir.clone());
+                opts.readiness.max_total_wait = Duration::ZERO;
+                opts.readiness.method = crate::types::ReadinessMethod::Index;
+                opts.parallel.enabled = parallel;
+                opts.max_attempts = 2;
+                // The original attempt predates this journal. Reconciliation
+                // establishes absence before the first numbered event.
+                let mut prior = init_state(&ws, &dir).unwrap();
+                let key = "demo@0.1.0";
+                let progress = prior.packages.get_mut(key).unwrap();
+                progress.state = PackageState::Ambiguous {
+                    message: "prior upload".into(),
+                };
+                progress.attempts = 1;
+                state::save_state(&dir, &prior).unwrap();
+                let mut expected = vec![index, index, api, api];
+                if repaired {
+                    temp_env::with_var("SHIPPER_CARGO_STDERR", Some("permission denied"), || {
+                        run_resume(&ws, &opts, &mut CollectingReporter::default())
+                    })
+                    .expect_err("retain the permanent failure");
+                    opts.max_attempts += 1;
+                    expected.extend([index, api, api]);
+                }
+                let failed = run_resume(&ws, &opts, &mut CollectingReporter::default());
+                let retained = state::load_state(&dir).unwrap().unwrap();
+                let count = opts.max_attempts;
+                assert!(
+                    matches!(
+                        retained.packages[key].state,
+                        PackageState::Failed {
+                            class: ErrorClass::Retryable,
+                            ..
+                        }
+                    ),
+                    "{failed:?}"
+                );
+                assert_eq!(retained.packages[key].attempts, count);
+                assert_eq!(retained.attempt_history.len(), (count - 1) as usize);
+                expected.push(index);
+                assert_eq!(*server.seen.lock().unwrap(), expected);
+                opts.max_attempts += 1;
+                let receipt = run_resume(&ws, &opts, &mut CollectingReporter::default())
+                    .expect("a later ordinary failure did not create a controlled stop");
+                assert_eq!(receipt.execution_result, ExecutionResult::Success);
+                assert_eq!(receipt.packages[0].attempts, count);
+                assert_eq!(cargo_invocations(&log), (count - 1) as usize);
+                assert_eq!(
+                    state::load_state(&dir).unwrap().unwrap().attempt_history,
+                    retained.attempt_history
+                );
+                expected.push(index);
+                assert_eq!(*server.seen.lock().unwrap(), expected);
+                server.join();
+            });
+        }
+    }
+}
+
+#[test]
+#[serial]
 fn later_retry_after_operator_repair_supersedes_an_older_absence() {
     for parallel in [false, true] {
         let td = tempdir().unwrap();
