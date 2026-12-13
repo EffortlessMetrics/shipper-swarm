@@ -9513,7 +9513,7 @@ mod tests {
         fs::write(&old_guard, b"persistent").unwrap();
         // A registry named smoke-install may already own this directory.
         let other = tempdir().unwrap();
-        let _owner = crate::lock::LockFile::acquire(&install, Some(other.path())).unwrap();
+        let owner = crate::lock::LockFile::acquire(&install, Some(other.path())).unwrap();
         let prior = crate::lock::lock_path(&install, Some(other.path()));
         let prior_bytes = fs::read(&prior).unwrap();
         let log = td.path().join("smoke-args.txt");
@@ -9543,8 +9543,10 @@ mod tests {
             let mut reporter = CollectingReporter::default();
             let outcome = run_rehearsal(&ws, &opts, &mut reporter).expect("rehearse");
             assert!(outcome.passed, "outcome: {outcome:?}");
-            assert_eq!(fs::read(&old_guard).unwrap(), b"persistent");
             assert_eq!(fs::read(&prior).unwrap(), prior_bytes);
+            // Verify guard bytes only after releasing the exclusive Windows range lock.
+            owner.release().unwrap();
+            assert_eq!(fs::read(&old_guard).unwrap(), b"persistent");
             let args = fs::read_to_string(&log).unwrap();
             let install_args = args
                 .lines()

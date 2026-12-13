@@ -811,7 +811,11 @@ fn held_legacy_workspace_guard_refuses_other_workspace_even_with_force() {
         );
         assert_evidence_unchanged(&evidence);
         assert_eq!(bytes(&legacy_metadata), b"retained legacy metadata");
-        assert_eq!(bytes(&legacy_guard), b"persistent legacy inode");
+        // Leave the byte check below until the child releases its Windows range lock.
+        assert_eq!(
+            fs::metadata(&legacy_guard).unwrap().len(),
+            b"persistent legacy inode".len() as u64
+        );
         assert!(!lock_path(&state_dir, Some(&current_workspace)).exists());
     }
     fs::write(directory.path().join("release"), b"release").unwrap();

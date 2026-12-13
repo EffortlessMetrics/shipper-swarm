@@ -133,7 +133,6 @@ fn clean_refuses_a_held_legacy_guard_beside_a_canonical_registry_directory() {
     artifacts.extend(evidence(&state_dir.join("peer")));
     let guard_path = state_dir.join("lock_0123456789abcdef.guard");
     fs::write(&guard_path, b"persistent legacy guard").unwrap();
-    artifacts.push((guard_path.clone(), b"persistent legacy guard".to_vec()));
     let guard = OpenOptions::new()
         .read(true)
         .write(true)
@@ -148,8 +147,14 @@ fn clean_refuses_a_held_legacy_guard_beside_a_canonical_registry_directory() {
             .stderr(contains("OS ownership is active"));
         assert!(!shipper_core::lock::lock_path(&state_dir, Some(&root)).exists());
         assert_preserved(&artifacts);
+        // Windows denies reads through another handle while the guard is locked.
+        assert_eq!(
+            fs::metadata(&guard_path).unwrap().len(),
+            b"persistent legacy guard".len() as u64
+        );
     }
     guard.unlock().unwrap();
+    assert_eq!(fs::read(&guard_path).unwrap(), b"persistent legacy guard");
 }
 
 #[test]
