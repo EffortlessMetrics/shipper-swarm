@@ -7165,15 +7165,9 @@ fn run_mode_parity_case(
     cargo_bin: &str,
 ) -> ModeRunOutcome {
     let (routes, expected_requests) = mode_parity_routes(scenario);
-    let server = if expected_requests == 0 {
-        None
-    } else {
-        Some(spawn_registry_server(routes, expected_requests))
-    };
-    let api_base = server
-        .as_ref()
-        .map(|s| s.base_url.clone())
-        .unwrap_or_else(|| "http://127.0.0.1:9".to_string());
+    // A discarded error from an unexpected probe must also fail a zero-call case.
+    let server = spawn_registry_server(routes, expected_requests);
+    let api_base = server.base_url.clone();
 
     let label = if parallel { "par" } else { "seq" };
     let state_dir = workspace_root.join(format!(".shipper-{label}"));
@@ -7254,9 +7248,7 @@ fn run_mode_parity_case(
     let ok = result.is_ok();
     let receipts = result.as_ref().ok().cloned().unwrap_or_default();
 
-    if let Some(server) = server {
-        server.join();
-    }
+    server.join();
 
     ModeRunOutcome {
         ok,
