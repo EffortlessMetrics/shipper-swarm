@@ -397,28 +397,51 @@ fn uses_catalog_targets(cli: &Cli) -> bool {
     )
 }
 
-// Clap has already validated option syntax, but a repeated global option on
-// the other side of the command replaces its earlier value in ArgMatches.
-// Reject this ambiguity before interpreting the surviving destination.
-fn validate_destination_occurrences(
+// Clap validates each level separately, then replaces the parent's global
+// values with the child's, even for Append. Check the original occurrences
+// before planning so a wrapper and its caller cannot silently change targets.
+fn global_package_selection(
+    command: &Command,
     args: impl Iterator<Item = std::ffi::OsString>,
-) -> std::result::Result<(), clap::Error> {
+) -> std::result::Result<Vec<String>, clap::Error> {
+    let single: BTreeSet<_> = command
+        .get_arguments()
+        .filter(|arg| arg.is_global_set() && matches!(arg.get_action(), clap::ArgAction::Set))
+        .filter_map(|arg| arg.get_long())
+        .collect();
     let mut seen = BTreeSet::new();
-    for arg in args.take_while(|arg| arg != "--") {
-        let Some(value) = arg.to_str() else { continue };
-        let flag = value.split_once('=').map_or(value, |(flag, _)| flag);
-        if matches!(
-            flag,
-            "--registry" | "--registries" | "--api-base" | "--rehearsal-registry"
-        ) && !seen.insert(flag.to_owned())
-        {
+    let mut packages = Vec::new();
+    let mut args = args.take_while(|arg| arg != "--");
+    while let Some(arg) = args.next() {
+        // Keep non-UTF-8 path values opaque. Only the ASCII flag name is
+        // compared, and errors never include the supplied value.
+        let arg = arg.to_string_lossy();
+        let Some(option) = arg.strip_prefix("--") else {
+            continue;
+        };
+        let (name, attached) = option
+            .split_once('=')
+            .map_or((option, None), |(name, value)| (name, Some(value)));
+        if name == "package" {
+            // Both forms have already passed Clap's required String parser.
+            let package = attached
+                .map(String::from)
+                .or_else(|| args.next()?.into_string().ok())
+                .ok_or_else(|| {
+                    cli_command().error(
+                        clap::error::ErrorKind::InvalidValue,
+                        "expected --package <name>",
+                    )
+                })?;
+            packages.push(package);
+        } else if single.contains(name) && !seen.insert(name.to_owned()) {
             return Err(cli_command().error(
                 clap::error::ErrorKind::ArgumentConflict,
-                format!("{flag} cannot be used multiple times"),
+                format!("--{name} cannot be used multiple times"),
             ));
         }
     }
-    Ok(())
+    Ok(packages)
 }
 
 fn validate_cli_combinations(cli: &Cli) -> std::result::Result<(), clap::Error> {
@@ -823,6 +846,7 @@ EXAMPLES:
     /// Clean state files (state.json, receipt.json, events.jsonl, preflight-only-*.events.jsonl).
     #[command(long_about = "\
 Delete the run artifacts under `state_dir` (default `.shipper`).
+Keep sparse-index data and guard files, including in a registry named `cache`.
 
 Removes `state.json`, `receipt.json`, `events.jsonl`, and any
 `preflight-only-*.events.jsonl` sidecars. This discards the authoritative
@@ -1980,17 +2004,18 @@ pub fn run() -> Result<std::process::ExitCode> {
     // help flags) so the manual Command can carry long_help-only arg scoping
     // that derive-only Cli::parse() cannot express. Return ExitCode (PR #417:
     // exit-code vocabulary) so the process can exit 2 on PartialFailure.
-    let matches = cli_command().get_matches();
-    let cli = Cli::from_arg_matches(&matches)?;
+    let mut command = cli_command();
+    let matches = command.get_matches_mut();
+    let mut cli = Cli::from_arg_matches(&matches)?;
 
     if cli.version {
         print_version(cli.verbose);
         return Ok(std::process::ExitCode::SUCCESS);
     }
 
-    if let Err(error) = validate_destination_occurrences(std::env::args_os().skip(1))
-        .and_then(|()| validate_cli_combinations(&cli))
-    {
+    cli.packages = global_package_selection(&command, std::env::args_os().skip(1))
+        .unwrap_or_else(|error| error.exit());
+    if let Err(error) = validate_cli_combinations(&cli) {
         error.exit();
     }
 
@@ -6628,16 +6653,13 @@ fn run_clean(
         return Ok(());
     }
 
-    // Identify all directories to clean (base + any registry subdirs)
+    // Every immediate subdirectory can be a registry, including "cache".
+    // Never descend through symlinks or recursively erase an evidence tree.
     let mut dirs_to_clean = vec![abs_state.clone()];
-    if let Ok(entries) = std::fs::read_dir(&abs_state) {
-        for entry in entries.flatten() {
-            if let Ok(file_type) = entry.file_type()
-                && file_type.is_dir()
-                && entry.file_name() != "cache"
-            {
-                dirs_to_clean.push(entry.path());
-            }
+    for entry in std::fs::read_dir(&abs_state)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            dirs_to_clean.push(entry.path());
         }
     }
 
@@ -6645,13 +6667,16 @@ fn run_clean(
     // acquired owner alive through the entire deletion pass, so a cooperating
     // publisher cannot add a hold after validation or enter an earlier directory
     // while a later directory is still being cleaned.
-    let prepared = dirs_to_clean
+    let mut prepared = dirs_to_clean
         .into_iter()
         .map(|dir| PreparedCleanDirectory::acquire(dir, workspace_root, force))
         .collect::<Result<Vec<_>>>()?;
     let mut actions = Vec::new();
     for directory in &prepared {
         actions.extend(directory.clean(keep_receipt)?);
+    }
+    for directory in &mut prepared {
+        directory.owner.finish()?;
     }
 
     if json {
@@ -6685,32 +6710,27 @@ fn print_clean_report(state_dir: &Path, existed: bool, actions: Vec<CleanAction>
 
 struct PreparedCleanDirectory {
     path: PathBuf,
-    _owner: shipper_core::lock::LockFile,
+    owner: shipper_core::lock::CleanupReservation,
 }
 
 impl PreparedCleanDirectory {
     fn acquire(dir: PathBuf, workspace_root: &Path, force: bool) -> Result<Self> {
-        let lock_path = shipper_core::lock::lock_path(&dir, Some(workspace_root));
-
         // Ownership spans every deletion, even if the advisory JSON is missing.
         // Never unlink the persistent OS guard or steal it with --force.
-        let owner = if force {
-            if lock_path.exists() {
-                eprintln!(
-                    "[warn] --force assumes any legacy or foreign publisher is quiescent; acquiring ownership before cleaning {}",
+        let owner = shipper_core::lock::CleanupReservation::acquire(&dir, workspace_root, force)
+            .with_context(|| {
+                format!(
+                    "cannot clean: active lock exists or ownership is unavailable in {}",
                     dir.display()
-                );
-            }
-            shipper_core::lock::LockFile::acquire_with_timeout_and_force(
-                &dir,
-                Some(workspace_root),
-                Duration::ZERO,
-                true,
-            )
-        } else {
-            shipper_core::lock::LockFile::acquire(&dir, Some(workspace_root))
+                )
+            })?;
+
+        if force && owner.has_predecessor() {
+            eprintln!(
+                "[warn] --force assumes any legacy or foreign publisher is quiescent before cleaning {}",
+                dir.display()
+            );
         }
-        .with_context(|| format!("cannot clean: active lock exists or ownership is unavailable in {}", dir.display()))?;
 
         // The absence of a live publisher owner does not prove that a prior
         // process's descendants were contained. Clean is not a hold-clearing
@@ -6727,10 +6747,7 @@ impl PreparedCleanDirectory {
             ));
         }
 
-        Ok(Self {
-            path: dir,
-            _owner: owner,
-        })
+        Ok(Self { path: dir, owner })
     }
 
     fn clean(&self, keep_receipt: bool) -> Result<Vec<CleanAction>> {
@@ -6788,15 +6805,6 @@ impl PreparedCleanDirectory {
             actions.push(CleanAction::Kept(reconciliation_path.display().to_string()));
         }
 
-        // Remove cache directory if exists
-        let cache_dir = dir.join("cache");
-        if cache_dir.exists() {
-            std::fs::remove_dir_all(&cache_dir).with_context(|| {
-                format!("failed to remove cache directory {}", cache_dir.display())
-            })?;
-            actions.push(CleanAction::Removed(cache_dir.display().to_string()));
-        }
-
         Ok(actions)
     }
 }
@@ -6817,7 +6825,10 @@ fn clean_single_dir(
     keep_receipt: bool,
     force: bool,
 ) -> Result<Vec<CleanAction>> {
-    PreparedCleanDirectory::acquire(dir.to_path_buf(), workspace_root, force)?.clean(keep_receipt)
+    let mut prepared = PreparedCleanDirectory::acquire(dir.to_path_buf(), workspace_root, force)?;
+    let actions = prepared.clean(keep_receipt)?;
+    prepared.owner.finish()?;
+    Ok(actions)
 }
 
 fn run_config_with_loopback(cmd: ConfigCommands, allow_loopback: bool, quiet: bool) -> Result<()> {
@@ -7484,7 +7495,10 @@ mod tests {
             "--",
             "--registry=other",
         ];
-        assert!(validate_destination_occurrences(args.into_iter().map(Into::into)).is_ok());
+        assert_eq!(
+            global_package_selection(&cli_command(), args.into_iter().map(Into::into)).unwrap(),
+            ["--registry"]
+        );
     }
 
     #[test]
