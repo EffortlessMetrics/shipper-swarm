@@ -437,6 +437,17 @@ impl LockReservation {
 pub struct CleanupReservation(LockReservation);
 
 impl CleanupReservation {
+    /// Reserve this directory for cleanup without replacing predecessor metadata.
+    ///
+    /// Keep all selected reservations until cleanup finishes. Dropping one
+    /// before [`Self::finish`] leaves any retained owner record in place.
+    /// Set `force` only after checking that older and foreign writers are idle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if ownership cannot be established. Even with `force`,
+    /// a held guard, a positively live legacy owner or conflicting records
+    /// prevent cleanup.
     pub fn acquire(state_dir: &Path, workspace_root: &Path, force: bool) -> Result<Self> {
         LockReservation::reserve(
             state_dir,
