@@ -2764,10 +2764,13 @@ mod status_all_missing {
 
         let stdout = String::from_utf8(output).expect("utf8");
 
-        assert!(
-            stdout.contains("missing"),
-            "expected 'missing' in status output, got: {stdout}"
-        );
+        registry.join();
+        for name in ["core-lib", "utils-lib", "top-app"] {
+            assert!(
+                stdout.contains(&format!("{name}@0.1.0: missing")),
+                "expected {name} to be missing in status output, got: {stdout}"
+            );
+        }
         assert!(
             !stdout
                 .lines()
