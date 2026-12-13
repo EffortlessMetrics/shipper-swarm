@@ -83,15 +83,17 @@ When `--from-receipt` is omitted, `plan-yank` and `fix-forward` read
 ### Containment evidence failures
 
 Direct yanks, yank-plan execution and remediation execution take the same
-lock as publishing for the selected workspace and state directory. They
+directory-wide lock as publishing for the selected state directory. They
 hold it through the Cargo calls and evidence updates. A competing owner
-or retained lock record for that key blocks execution before any yank.
+or retained lock record from any workspace key blocks execution before any yank.
 Check the holder and preserve the evidence. Read-only plans and dry runs
 do not require this ownership.
 
-Use a separate state directory for each workspace. Different workspace
-roots can acquire separate locks even when they share an absolute
-`--state-dir` path.
+Use separate state directories for unrelated release evidence. Different
+workspace roots sharing an absolute `--state-dir` path share ownership of
+that directory; serialization does not make another plan's retained evidence
+valid for the current plan. Stop older writers before upgrading a shared
+directory; concurrent mixed-version writing is unsupported.
 
 Before starting a yank, Shipper prepares the event-log destination. A requested
 `--mark-compromised` amendment also requires a readable receipt for the selected
@@ -132,7 +134,7 @@ execution does not define another JSON result envelope.
 | `shipper doctor` | Environment / auth / connectivity diagnostics | No retained state (disposable directory-access probe) |
 | `shipper inspect-events` | View the event log | No |
 | `shipper inspect-receipt` | View the end-of-run receipt | No |
-| `shipper clean` | Clean `.shipper/` state files | Yes (destructive) |
+| `shipper clean` | Clean run evidence in the state directory and immediate registry directories. Retain sparse-index data and guard files. | Yes (destructive) |
 | `shipper yank` | Yank one `crate@version`, or execute a reviewed yank plan — containment, not undo | Yes (events; registry-mutating) |
 | `shipper plan-yank` | Generate a reverse-topological yank plan from a receipt | No (prints the plan) |
 | `shipper fix-forward` | Generate a supersession plan from a receipt marked compromised | No (prints the plan) |
@@ -290,11 +292,51 @@ The singular `--registry` flag changes the name without looking up endpoints
 in the multi-registry list. All three modes run Cargo metadata during discovery.
 Durable status reports one of `no_evidence`, `terminal`, `interrupted`,
 `ambiguous`, `identity_mismatch`, `live`, `unknown`, or
-`evidence_disagreement`. All but a coherent `interrupted` result are commandless
-and fail closed. A `NotLive` process
-observation is necessary but is not by itself permission to resume. Corrupt or
-unreadable evidence is a command error (exit `1`, empty stdout, diagnostic on
-stderr) before a durable envelope can be classified.
+`evidence_disagreement`. Check `outcome.safe_to_resume.value` and
+`outcome.next_action.kind` together. A `terminal` result describes a finalized
+invocation. A partial failure can still have pending work. An unfinished run
+needs evidence that its publisher has stopped before status can recommend
+resume. Each package must have evidence compatible with its next operation.
+A retry that requires a controlled stop must retain its matching stop marker.
+Durable status reads this evidence without acquiring
+writer ownership or changing the retained files. If Shipper cannot load the
+run evidence, such as a malformed events file, it exits with code `1`,
+leaves stdout empty and writes a diagnostic to stderr. A malformed lock
+record alone leaves publisher liveness uncertain. For an otherwise consistent
+unfinished run, durable status returns `unknown` and recommends
+`inspect_events`. Confirm the publisher has stopped before resuming.
+
+If Cargo accepted an upload and the registry has yet to show the version,
+the publish summary can report `wait_for_registry`. With matching upload
+evidence, `status --durable` can then recommend `resume`. For that package
+Shipper checks visibility and preserves the original Cargo attempt. It
+does not submit it again. A missing version or an unavailable registry
+leaves the upload pending verification. Other packages can still need a
+first upload or a retry. Check the whole plan before resuming with the
+original manifest, registry and state directory.
+
+An `Uploaded` state alone cannot prove Cargo accepted the upload. Neither
+an older acceptance nor a resume marker that repeats a saved decision
+can settle a newer attempt. Proof that Cargo never started applies only
+to the named attempt. An ambiguous upload needs a conclusive registry
+result before a retry. Once a journal contains current-format events, a
+later attempt without a retry limit cannot claim the historical format.
+Keep the original files and investigate these conflicts before retrying.
+
+Shipper also withholds resume advice for unfinished packages outside
+the plan, conflicting identities, or an unfinished run whose publisher
+may still be live. Encrypted evidence is
+available for [inspection only](state-files.md). Preserve the encrypted
+files and use a workflow that meets your encryption requirements.
+
+Durable status checks each crate version’s ordered reconciliation outcomes
+against the event log.
+The last appended outcome for each `name@version` determines whether that
+version still has an unresolved `still_unknown` result. A later `published`
+or `not_published` for the same version resolves that uncertainty. Preserve
+the earlier records. An unresolved outcome for another crate or version
+still requires reconciliation. A mismatched package identity or an operator
+action that contradicts its recorded outcome yields `evidence_disagreement`.
 
 ### Parallel
 
@@ -364,7 +406,7 @@ workspace publishing and recovery.
 | `shipper status` | Mixed registry state read succeeds | `0` |
 | `shipper status` | Registry/query failure | `1` |
 | `shipper status --durable` | Valid local evidence posture, including fail-closed classified outcomes | `0` |
-| `shipper status --durable` | Malformed or unreadable evidence | `1` |
+| `shipper status --durable` | Cannot load run evidence, such as an invalid events file | `1` |
 
 Non-watch `status` is a read-only registry observation. Its additive
 `shipper.status.v1.outcome` reports `all_published`, `partially_published`,
