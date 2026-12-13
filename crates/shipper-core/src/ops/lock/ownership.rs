@@ -431,6 +431,43 @@ impl LockReservation {
     }
 }
 
+/// CLI clean holds every directory without claiming publisher metadata.
+/// Dropping a reservation on a later refusal preserves all predecessors.
+#[doc(hidden)]
+pub struct CleanupReservation(LockReservation);
+
+impl CleanupReservation {
+    pub fn acquire(state_dir: &Path, workspace_root: &Path, force: bool) -> Result<Self> {
+        LockReservation::reserve(
+            state_dir,
+            Some(workspace_root),
+            force.then_some((Duration::ZERO, true)),
+        )
+        .map(Self)
+    }
+
+    /// Report the predecessor discovered under the directory guard, even
+    /// when it was written from a different workspace.
+    pub fn has_predecessor(&self) -> bool {
+        self.0.predecessor.is_some()
+    }
+
+    /// Only a successful forced cleanup can retire the predecessor that was
+    /// validated under this reservation. Keep holding the guard afterwards.
+    pub fn finish(&mut self) -> Result<()> {
+        if let Some(record) = self.0.predecessor.as_ref() {
+            ensure!(
+                fs::read(&record.path)? == record.bytes,
+                "retained lock changed during cleanup; preserving its replacement"
+            );
+            fs::remove_file(&record.path)
+                .context("failed to remove retained lock after cleanup")?;
+            self.0.predecessor = None;
+        }
+        Ok(())
+    }
+}
+
 impl LockFile {
     /// Acquire exclusive ownership, refusing any retained JSON metadata.
     ///

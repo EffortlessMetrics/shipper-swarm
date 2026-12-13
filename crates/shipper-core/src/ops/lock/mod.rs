@@ -42,6 +42,8 @@ use serde::{Deserialize, Serialize};
 
 mod ownership;
 
+#[doc(hidden)]
+pub use ownership::CleanupReservation;
 pub use ownership::LockFile;
 pub(crate) use ownership::LockReservation;
 
