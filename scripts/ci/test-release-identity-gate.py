@@ -321,6 +321,9 @@ else:
                 "registry": "crates-io", "auth_posture": "trusted_publishing",
                 "approval_record_ref": "fixture#477", "approval_record_sha": "fixture-record",
             }
+            if drift != "missing_policy":
+                retained["preflight_authority_policy"] = (
+                    "public_owners_unverified" if drift == "changed_policy" else env["APPROVED_PREFLIGHT_AUTHORITY"])
             if drift == "retagged":
                 retained["tag_object"] = "c" * 40
             if drift == "missing_object":
@@ -404,6 +407,9 @@ def test(workflow, xtask):
     for drift in ("APPROVED_SHA", "APPROVED_TREE", "foreign", "staged", "unstaged", "hidden", "assumed", "config", "symlink"):
         result, identity, outputs, calls, _ = run_case(workflow, xtask, drift=drift)
         assert result.returncode != 0 and not identity and not outputs and not any(calls.values())
+    for drift in ("missing_policy", "changed_policy"):
+        result, identity, outputs, calls, _ = run_case(workflow, xtask, consumer="resume", drift=drift)
+        assert result.returncode != 0 and not identity and not outputs and not calls["shipper"], drift
     for consumer in CONSUMERS:
         for tag_kind in ("annotated", "lightweight", "alias", "nested"):
             result, identity, outputs, calls, sha = run_case(workflow, xtask, consumer=consumer, tag_kind=tag_kind)

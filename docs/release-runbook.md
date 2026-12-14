@@ -517,7 +517,9 @@ the API URL and the ordered package names and versions. The public release
 checkout must have no `.shipper.toml`, including symlinks. The workflow checks
 the plan and identity digests again after preflight.
 
-On resume, preserve the downloaded checkpoint. Before requesting a new
+On resume, preserve the downloaded checkpoint. The tagged identity must
+contain exactly the approved fields, including `preflight_authority_policy`,
+even for `require_proven`. Before requesting a new
 publishing token, the workflow generates a separate plan in the approved
 checkout. It runs `cargo xtask verify-release-preflight --current-plan <path>`
 to compare the retained selection, order and dependency edges with that plan

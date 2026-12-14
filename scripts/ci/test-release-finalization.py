@@ -485,6 +485,37 @@ class Finalization(unittest.TestCase):
         self.pack()
         self.refuse("unexpected checkpoint member")
 
+    def test_authority_policy_survives_manifest_and_checkpoint_transfer(self):
+        field = "preflight_authority_policy"
+        for policy in ("require_proven", "public_owners_unverified"):
+            os.environ["APPROVED_PREFLIGHT_AUTHORITY"] = policy
+            self.identity[field] = policy
+            self.rows.clear()
+            self.checkpoints.clear()
+            self.add_checkpoint()
+            self.add_checkpoint()
+            self.approve()
+            self.check()
+            original = self.files["release-identity.json"]
+            for change in (None, "require_proven" if policy != "require_proven" else "public_owners_unverified"):
+                altered = dict(self.identity)
+                if change is None:
+                    del altered[field]
+                else:
+                    altered[field] = change
+                with patch.dict(self.manifest, identity=altered):
+                    self.approve()
+                    self.refuse("reviewed release identity")
+                self.approve()
+                self.files["release-identity.json"] = f.encoded(dict(altered, tag=TAG_NAME, tag_object=TAG))
+                self.pack()
+                self.refuse("retained approval")
+                self.files["release-identity.json"] = original
+                self.pack()
+            self.files["release-identity.json"] = b'{"preflight_authority_policy":"require_proven",' + original[1:]
+            self.pack()
+            self.refuse("duplicate JSON fields")
+
     def test_each_checkpoint_requires_the_recorded_tag_object(self):
         self.assertNotIn("tag_object", self.identity)
         self.check()

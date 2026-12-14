@@ -194,6 +194,11 @@ pub fn validate(args: ReleaseIdentityArgs) -> Result<()> {
         let retained: ReleaseIdentity = serde_json::from_str(&content)
             .with_context(|| format!("parsing release identity artifact {}", artifact.display()))?;
         validate_retained_identity(&retained, &identity, artifact, &args.approved_version)?;
+        // The finalizer compares the entire tagged approval. A legacy default
+        // or extra field must not let a checkpoint pass resume and fail there.
+        if serde_json::from_str::<Value>(&content)? != serde_json::to_value(&identity)? {
+            bail!("retained release identity must contain exactly the approved fields");
+        }
     }
 
     if let Some(parent) = args.output.parent() {
