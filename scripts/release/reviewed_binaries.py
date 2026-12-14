@@ -58,13 +58,26 @@ def instant(value):
     return stamp.astimezone(timezone.utc)
 
 
+def immutable_ref(ref, sha):
+    """Use one accepted definition for binary review, recovery and completion."""
+    if ref == sha:
+        return sha
+    name = ref.removeprefix("refs/tags/")
+    require(ref.startswith("refs/tags/") and name not in ("main", sha) and not name.startswith("refs/")
+            and not re.fullmatch(r"v[^/]*\.[^/]*\.[^/]*", name)
+            and re.fullmatch(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]*(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)*", name),
+            "expected the approved SHA or a protected preparation tag as workflow ref")
+    return name
+
+
 def check_dispatch(context, sha, run_id, attempt):
     ref = context["workflow_ref"]
+    prefix = f"{REPOSITORY}/{WORKFLOW}@"
     require(context["repository"] == REPOSITORY and context["workflow_sha"] == sha
             and context["event"] == "workflow_dispatch" and context["mode"] == "binaries"
             and context["run_id"] == run_id and context["run_attempt"] == attempt
-            and re.fullmatch(re.escape(f"{REPOSITORY}/{WORKFLOW}@refs/") + r"(heads|tags)/\S+", ref),
-            "wrong binary dispatch or workflow identity")
+            and ref.startswith(prefix), "wrong binary dispatch or workflow identity")
+    immutable_ref(ref.removeprefix(prefix), sha)
 
 
 def record():
@@ -200,7 +213,8 @@ def inspect(run_id, attempt, identity, scratch):
     summary = decode(retained["release-binary-smoke.json"])
     context = summary.pop("dispatch")
     check_dispatch(context, sha, run_id, attempt)
-    require(context["workflow_ref"].split("@refs/", 1)[1].split("/", 1)[1] == run["head_branch"],
+    ref = context["workflow_ref"].split("@", 1)[1]
+    require(run["head_branch"] in ((None, sha) if ref == sha else (ref.split("/", 2)[2],)),
             "binary workflow ref does not match the run")
 
     for target in targets:
