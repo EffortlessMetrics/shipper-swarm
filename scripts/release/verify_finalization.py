@@ -237,6 +237,14 @@ def plan_identity(plan):
             [(p["order"], p["name"], p["version"], p["dependencies"]) for p in plan["packages"]])
 
 
+def resume_advice(status):
+    outcome = status["outcome"]
+    require(status["schema_version"] == "shipper.status.durable.v1"
+            and outcome["publication_performed"] is False and outcome["safe_to_resume"]["value"] is True
+            and outcome["next_action"]["kind"] == "resume", "unsafe predecessor advice")
+    return outcome["plan_id"], outcome["status"], outcome.get("execution_result")
+
+
 def verify_completion(files, temp, assessments=()):
     # Use the real plan validator and durable status, including trusted resume
     # skips, receipt correlation and the full-plan completion check. Never replay.
@@ -263,6 +271,10 @@ def verify_completion(files, temp, assessments=()):
             (checkpoint / name).write_bytes(prior[name])
         for name, data in assessment.items():
             (fresh / name).write_bytes(data)
+        observed = decode(run("predecessor durable status", [tools / "shipper", "status", "--durable",
+                              "--format", "json", "--state-dir", checkpoint, "--registry", "crates-io"], env=env))
+        require(resume_advice(observed) == resume_advice(decode(assessment["status.json"])),
+                "predecessor advice mismatch")
         run("retained recovery assessment", [tools / "xtask", "verify-release-preflight", "--recovery-dir", fresh],
             cwd=root, env=dict(env, APPROVED_PREFLIGHT_PLAN_ID=os.environ["APPROVED_PREFLIGHT_PLAN_ID"]))
     plan = decode(files["plan.txt"])

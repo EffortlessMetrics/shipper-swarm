@@ -1,5 +1,6 @@
 """Bind isolated resume evidence to the approved predecessor and current run."""
 
+from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,13 @@ def check_audit(fresh):
     expected = ["preflight_started", "registry_policy_applied", "preflight_workspace_verify",
                 *(["preflight_ownership_check"] * len(packages)), "preflight_complete"]
     require([row["event_type"]["type"] for row in events] == expected, "missing or repeated audit event")
+    for row in events:
+        stamp = row["timestamp"]
+        require(isinstance(stamp, str) and stamp.endswith("Z") and "T" in stamp
+                and datetime.fromisoformat(stamp[:-1] + "+00:00").tzinfo is not None,
+                "invalid recovery audit timestamp")
+        if row["event_type"]["type"] != "preflight_ownership_check":
+            require(row["package"] == "all", "wrong global audit package")
     policy = events[1]["event_type"]["evidence"]
     require(policy["posture"] == "public_default" and policy["allow_private"] is False
             and policy["allow_loopback"] is False and policy["credential_authority"] == "https://crates.io:443"

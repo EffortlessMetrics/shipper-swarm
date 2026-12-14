@@ -136,9 +136,12 @@ class Finalization(unittest.TestCase):
                 credential_authority="https://crates.io:443", index_authority="https://index.crates.io:443")),
                 dict(type="preflight_workspace_verify", status="passed", passed=True, output="ok"),
                 dict(type="preflight_complete", finishability="not_proven")]
-            fresh = {"status.json": b"{}", "preflight.json": f.encoded(report),
+            self.recovery_status = dict(schema_version="shipper.status.durable.v1", outcome=dict(
+                status="interrupted", plan_id=self.plan["plan_id"], publication_performed=False,
+                safe_to_resume=dict(value=True), next_action=dict(kind="resume")))
+            fresh = {"status.json": f.encoded(self.recovery_status), "preflight.json": f.encoded(report),
                      "preflight_workspace_verify.txt": b"sample",
-                     "audit.jsonl": b"".join(json.dumps(dict(event_type=e)).encode() + b"\n" for e in events)}
+                     "audit.jsonl": b"".join(json.dumps(dict(event_type=e, package="all", timestamp="2026-01-01T00:00:00Z")).encode() + b"\n" for e in events)}
             self.files[f"recovery-{run_id}.json"] = f.recovery["record"](
                 prior, self.files["auth-evidence.json"], run_id, self.checkpoints[-2], fresh)
         self.pack()
@@ -164,6 +167,8 @@ class Finalization(unittest.TestCase):
         self.calls.append(label)
         if label in self.errors:
             raise ValueError(label + " failed")
+        if label == "predecessor durable status":
+            return f.encoded(self.recovery_status)
         args = list(map(str, command))
         if args[0] == "gh":
             self.assertEqual(args[1:6], ["api", "--hostname", "github.com", "--method", "GET"])
@@ -487,6 +492,13 @@ class Finalization(unittest.TestCase):
         self.add_checkpoint()
         self.rows[0]["created_at"] = self.rows[1]["created_at"]
         self.refuse("ambiguous")
+
+    def test_recompute_predecessor_advice(self):
+        self.add_checkpoint()
+        self.recovery_status["outcome"]["status"] = "ambiguous"
+        self.refuse("predecessor advice mismatch")
+        self.recovery_status["outcome"]["safe_to_resume"]["value"] = False
+        self.refuse("unsafe predecessor advice")
 
     def test_resume_requires_fresh_bound_evidence_even_with_new_archive_digest(self):
         self.add_checkpoint()

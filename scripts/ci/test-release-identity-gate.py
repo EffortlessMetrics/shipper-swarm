@@ -651,7 +651,7 @@ shipper() {
     positive = ("partial", "controlled", "uploaded", "visible_upload", "acknowledged_failure")
     cases = (*positive, "unknown", "unsafe", "success", "wrong_plan", "wrong_state", "missing_package",
              "lost_completed", "visible_pending", "permanent", "ambiguous", "no_remaining",
-             "truncated", "failed", "skipped", "missing_audit", "wrong_registry", "duplicate",
+             "truncated", "failed", "skipped", "missing_audit", "wrong_global", "no_stamp", "wrong_registry", "duplicate",
              "changed_state", "changed_auth", "changed_assessment", "stale_predecessor")
     for case in cases:
         with tempfile.TemporaryDirectory() as temp:
@@ -708,7 +708,13 @@ shipper() {
             events.extend(dict(type="preflight_ownership_check", crate_name=p["name"], owners_query_status="passed",
                                verified=p["ownership_verified"]) for p in report["packages"])
             events.append(dict(type="preflight_complete", finishability=report["finishability"]))
-            audit = "".join(json.dumps(dict(event_type=e, package=e.get("crate_name", "all") + "@0.5.0")) + "\n" for e in events)
+            rows = [dict(event_type=e, timestamp="2026-01-01T00:00:00Z",
+                         package=e["crate_name"] + "@0.5.0" if "crate_name" in e else "all") for e in events]
+            if case == "wrong_global":
+                rows[0]["package"] = "shipper"
+            if case == "no_stamp":
+                del rows[-1]["timestamp"]
+            audit = "".join(json.dumps(row) + "\n" for row in rows)
             ledger = root / "ledger"
             output = root / "output"
             env = dict(PATH=os.defpath, PYTHON=sys.executable, RUNNER_TEMP=temp, XTASK=str(xtask), LEDGER=str(ledger),
