@@ -2562,8 +2562,7 @@ mod tests {
             ("CARGO_REGISTRY_TOKEN", Some("token-abc".to_string())),
         ]);
         temp_env::with_vars(env_vars, || {
-            // Run 1: non-strict ownership probes even a new crate. An
-            // unavailable owner list keeps the first audit unproven.
+            // A new crate has no owner list to query.
             let server1 = spawn_registry_server(
                 std::collections::BTreeMap::from([
                     (
@@ -2574,12 +2573,8 @@ mod tests {
                         "/api/v1/crates/demo".to_string(),
                         vec![(404, "{}".to_string())],
                     ),
-                    (
-                        "/api/v1/crates/demo/owners".to_string(),
-                        vec![(404, "{}".to_string())],
-                    ),
                 ]),
-                3,
+                2,
             );
 
             let ws1 = planned_workspace(td.path(), server1.base_url.clone());
@@ -2599,6 +2594,10 @@ mod tests {
             assert_eq!(rep1.finishability, Finishability::NotProven);
             assert!(rep1.packages[0].is_new_crate);
             assert!(!rep1.packages[0].ownership_verified);
+            assert_eq!(
+                rep1.packages[0].owners_query_status,
+                crate::types::PreflightCheckStatus::NotApplicable
+            );
             server1.join();
 
             // Authoritative events.jsonl must not exist after a fresh
@@ -2610,7 +2609,7 @@ mod tests {
                 authoritative_events.display()
             );
 
-            // Run 2: an established crate with confirmed owners is proven.
+            // The established crate now has a queryable owners list.
             // Same workspace, different registry reality. Fresh audit
             // must pick up the new state, not cache the previous run.
             let server2 = spawn_registry_server(
@@ -2648,7 +2647,8 @@ mod tests {
                 "fresh audit records current queries without treating public owners as authority"
             );
             assert!(!rep2.packages[0].is_new_crate);
-            assert!(rep2.packages[0].ownership_verified);
+            assert!(rep2.packages[0].owners_query_status.is_passed());
+            assert!(!rep2.packages[0].ownership_verified);
             server2.join();
 
             // Still no authoritative events.jsonl after two fresh runs.
