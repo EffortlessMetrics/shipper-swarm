@@ -108,6 +108,7 @@ def test_protected_handoff(workflow):
                     "APPROVED_VERSION": "APPROVED_RELEASE_VERSION"}
     assert "    environment: release\n" in env
     expected_env = {key: "${{ vars.SHIPPER_" + source_names.get(key, key) + " }}" for key in fields}
+    expected_env["APPROVED_PREFLIGHT_PLAN_ID"] = "${{ vars.SHIPPER_APPROVED_PREFLIGHT_PLAN_ID }}"
     expected_env["APPROVED_PREFLIGHT_AUTHORITY"] = "${{ vars.SHIPPER_APPROVED_PREFLIGHT_AUTHORITY || 'require_proven' }}"
     assert dict(re.findall(r"^      ([A-Z_]+): (.+)$", env, re.M)) == expected_env
     bind, checkout = steps.split("      - uses: actions/checkout@", 1)
@@ -134,7 +135,7 @@ def test_protected_handoff(workflow):
         for key, name in requested.items()
     }
     assert "${{" not in script
-    protected = dict(fields, APPROVED_PREFLIGHT_AUTHORITY="require_proven", GITHUB_SHA=fields["APPROVED_SHA"], GITHUB_WORKFLOW_SHA=fields["APPROVED_SHA"])
+    protected = dict(fields, APPROVED_PREFLIGHT_PLAN_ID="a" * 64, APPROVED_PREFLIGHT_AUTHORITY="require_proven", GITHUB_SHA=fields["APPROVED_SHA"], GITHUB_WORKFLOW_SHA=fields["APPROVED_SHA"])
     matches = {key: protected[name] for key, name in requested.items()}
 
     def check(values, success):
@@ -145,6 +146,8 @@ def test_protected_handoff(workflow):
 
     check({**protected, **matches}, True)
     check({**protected, **matches, "APPROVED_PREFLIGHT_AUTHORITY": "public_owners_unverified"}, True)
+    for invalid in ("", "a" * 63, "z" * 64, "b" * 64 + "\n"):
+        check({**protected, **matches, "APPROVED_PREFLIGHT_PLAN_ID": invalid}, False)
     for policy in ("", "unknown", "public_owners_unverified\nextra"):
         check({**protected, **matches, "APPROVED_PREFLIGHT_AUTHORITY": policy}, False)
     check({**protected, **dict.fromkeys(requested, "")}, True)
@@ -161,6 +164,7 @@ def test_protected_handoff(workflow):
     # interpolate them into script source, including on the resume path.
     for consumer in ("publish-crates-io", "release-rehearse", "release-resume"):
         block = re.search(r"(?ms)^  " + consumer + r":\n(.*?)(?=^  [\w-]+:|\Z)", workflow)[1]
+        assert "      APPROVED_PREFLIGHT_PLAN_ID: ${{ needs.release-identity-gate.outputs.approved_preflight_plan_id }}" in block
         for name in ("approval_record_ref", "approval_record_sha"):
             expression = "${{ needs.release-identity-gate.outputs." + name + " }}"
             assert block.count(expression) == 1
@@ -279,6 +283,7 @@ print('{"fixture_plan": true}')
             "APPROVED_SHA": sha, "APPROVED_TREE": tree, "APPROVED_VERSION": "0.5.0",
             "APPROVAL_RECORD_REF": "fixture#477", "APPROVAL_RECORD_SHA": "fixture-record",
             "APPROVED_REGISTRY": "crates-io", "APPROVED_AUTH_POSTURE": "trusted_publishing",
+            "APPROVED_PREFLIGHT_PLAN_ID": "a" * 64,
             "APPROVED_PREFLIGHT_AUTHORITY": "require_proven",
         })
         env.update(step_environment)
@@ -413,6 +418,8 @@ def test(workflow, xtask):
                 assert not calls["cargo"] and not outputs and not identity
                 continue
             assert identity["approved_sha"] == sha and identity["tag"] == "v0.5.0"
+            if consumer == "gate":
+                assert "approved_preflight_plan_id=" + "a" * 64 + "\n" in outputs
             assert identity["tag_object"] != sha
             assert (f"approved_sha={sha}\n" in outputs) == (consumer == "gate")
             assert (f'approved_tag_object={identity["tag_object"]}\n' in outputs) == (consumer == "gate")
@@ -571,7 +578,7 @@ cargo() {
 }
 '''
     command = shims + "\n".join(line[10:] for line in body.splitlines() if line.startswith("          "))
-    for case in ("match", "missing", "failed", "workspace", "order", "edge", "config", "trailing"):
+    for case in ("match", "unapproved", "missing", "failed", "workspace", "order", "edge", "config", "trailing"):
         with tempfile.TemporaryDirectory(prefix="shipper-resume-") as temp:
             root = Path(temp) / ".shipper"
             # Copy only the checkpoint data. The test PATH may contain host tool symlinks.
@@ -592,6 +599,7 @@ cargo() {
             elif case == "config":
                 (Path(temp) / ".shipper.toml").symlink_to("absent")
             env = dict(PATH=temp, RUNNER_TEMP=temp, XTASK=str(xtask),
+                       APPROVED_PREFLIGHT_PLAN_ID="0" * 64 if case == "unapproved" else current["plan_id"],
                        CURRENT=json.dumps(current) + ("{}" if case == "trailing" else ""))
             original = {p.name: p.read_bytes() for p in root.iterdir()}
             result = subprocess.run([bash, "--noprofile", "--norc", "-c", command], env=env,
@@ -599,7 +607,7 @@ cargo() {
             assert result.returncode not in (81, 82, 127), (case, result)
             assert (result.returncode == 0) == (case == "match"), (case, result)
             assert {p.name: p.read_bytes() for p in root.iterdir()} == original
-    print("Passed eight recovered preflight and approved-checkout controls.")
+    print("Passed nine recovered preflight and approved-checkout controls.")
 
 
 def test_release_preflight(workflow, xtask):
@@ -687,7 +695,7 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
         cases = [
             "pass", "fallback", "auth_drift", "missing_token", "blank_token", "nonzero", "malformed",
             "empty", "trailing", "failed", "not_proven", "status", "schema", "plan_id",
-            "matching_invalid_id", "renumbered",
+            "matching_invalid_id", "renumbered", "unapproved", "no_approval",
             "token", "failed_checks", "gaps", "published", "wrong_order", "wrong_version",
             "same_duplicate", "incomplete", "wrong_registry", "missing_field", "plan_count",
             "dry_run", "new", "owner", "missing_workspace", "failed_workspace", "stale", "retained",
@@ -903,6 +911,7 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
                     assert shasum, "release gate tests need sha256sum or shasum"
                     write_executable(state / "sha256sum", f'#!/bin/sh\nexec {shlex.quote(shasum)} -a 256 "$@"\n')
                 env = dict(PATH=str(state), XTASK=str(xtask), SELECTED=selected, CASE=case, RUNNER_TEMP=temp,
+                           APPROVED_PREFLIGHT_PLAN_ID={"unapproved": "0" * 64, "no_approval": ""}.get(case, plan_id),
                            PUBLISH_LEDGER=str(Path(temp) / "publish-ledger"),
                            OTHER_IDENTITY=json.dumps(dict(identity, approved_tree="d" * 40)),
                            APPROVED_AUTH_POSTURE=identity["auth_posture"],
@@ -921,7 +930,7 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
                 if case in ("auth_drift", "missing_token", "blank_token", "stale", "retained",
                             "api", "index", "wrong_registry", "late_config", "bad_record", "bad_sha",
                             "bad_tree", "bad_auth", "plan_count", "both_reversed",
-                            "matching_invalid_id", "renumbered"):
+                            "matching_invalid_id", "renumbered", "unapproved", "no_approval"):
                     assert not (state / "preflight.json").exists()
                 if name == "publish-crates-io" and case in ("pass", "authority_gap_allowed"):
                     test_retained_preflight(workflow, xtask, state, bash)

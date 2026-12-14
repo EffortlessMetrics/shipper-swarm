@@ -37,6 +37,7 @@ class Finalization(unittest.TestCase):
         os.chdir(ROOT)
         self.addCleanup(os.chdir, self.start)
         self.enterContext(patch.dict(os.environ, dict(
+            APPROVED_PREFLIGHT_PLAN_ID="d" * 64,
             APPROVED_SHA=SHA, APPROVED_TREE=TREE, APPROVED_VERSION=VERSION, APPROVAL_RECORD_REF="review-476",
             APPROVAL_RECORD_SHA="e" * 40, APPROVED_REGISTRY="crates-io", APPROVED_AUTH_POSTURE="trusted_publishing",
             WORKFLOW_REF=PREP, WORKFLOW_SHA=SHA,
@@ -191,6 +192,7 @@ class Finalization(unittest.TestCase):
         if args[:2] == ["cargo", "build"]:
             self.assertIn("--locked", args)
         elif args[1:] == ["verify-release-preflight"]:
+            self.assertEqual(env["APPROVED_PREFLIGHT_PLAN_ID"], self.plan["plan_id"])
             self.assertTrue((cwd / ".shipper/preflight.json").is_file())
         elif args[1] == "plan" and "--help" not in args:
             self.assertEqual(args[1:], ["plan", "--registry", "crates-io", "--format", "json"])
@@ -250,6 +252,15 @@ class Finalization(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, message):
             f.verify(self.checkpoints, output, TAG)
         self.assertFalse((output / "finalization.json").exists())
+
+    def test_independent_plan_approval_is_required_through_recheck(self):
+        for plan_id in ("", "0" * 64):
+            with patch.dict(os.environ, APPROVED_PREFLIGHT_PLAN_ID=plan_id):
+                self.refuse("independent approval")
+        self.check()
+        with patch.dict(os.environ, APPROVED_PREFLIGHT_PLAN_ID="0" * 64), self.assertRaisesRegex(
+                ValueError, "independent approval"):
+            self.recheck("complete")
 
     def test_push_and_resumed_completion_repeat_without_writes(self):
         first = self.check()

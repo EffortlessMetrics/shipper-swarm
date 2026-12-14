@@ -125,6 +125,12 @@ fn approved_plan(directory: &Path) -> Result<(Plan, ReleaseIdentity)> {
         plan.plan_id == hex::encode(digest.finalize()),
         "plan ID does not bind the approved registry and package order"
     );
+    let approved = std::env::var("APPROVED_PREFLIGHT_PLAN_ID")
+        .context("missing independently approved preflight plan ID")?;
+    ensure!(
+        plan.plan_id == approved,
+        "release plan differs from the independently approved plan ID"
+    );
     Ok((plan, identity))
 }
 

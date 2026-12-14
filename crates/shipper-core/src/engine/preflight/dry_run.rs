@@ -66,7 +66,8 @@ fn workspace_dry_run(
             workspace_root,
             &ws.plan.registry.name,
             opts.allow_dirty,
-            opts.output_lines,
+            // The sidecar retains both sanitized streams. Limit only the event summary below.
+            usize::MAX,
         );
         match &dry_run_result {
             Ok(output) => {

@@ -393,6 +393,7 @@ SHIPPER_APPROVAL_RECORD_REF
 SHIPPER_APPROVAL_RECORD_SHA
 SHIPPER_APPROVED_REGISTRY=crates-io
 SHIPPER_APPROVED_AUTH_POSTURE=trusted_publishing|fallback_secret
+SHIPPER_APPROVED_PREFLIGHT_PLAN_ID=<independently reviewed 64-character lowercase plan ID>
 SHIPPER_APPROVED_PREFLIGHT_AUTHORITY=require_proven|public_owners_unverified
 ```
 
@@ -503,6 +504,13 @@ gh workflow run release.yml \
   -f approved_auth_posture="$APPROVED_AUTH_POSTURE"
 ```
 
+Generate `shipper plan --registry crates-io --format json` independently at the
+approved source. Record its `plan_id` in the approval record and protected
+`SHIPPER_APPROVED_PREFLIGHT_PLAN_ID` variable. For local validation, export
+`APPROVED_PREFLIGHT_PLAN_ID` from that record. Never derive the approval from
+the checkpoint under review. The ID binds package order and versions. The
+separate checkout comparison also checks dependency edges.
+
 Before authentication, `cargo xtask verify-release-plan` checks all 13 planned
 updates, the crates.io API and the public index. It recomputes the plan ID from
 the API URL and the ordered package names and versions. The public release
@@ -581,6 +589,7 @@ set -eu
 export APPROVED_SHA="$RELEASE_SHA" APPROVED_TREE="$RELEASE_TREE"
 export APPROVED_VERSION="$VERSION" APPROVED_REGISTRY=crates-io
 export APPROVAL_RECORD_REF APPROVAL_RECORD_SHA APPROVED_AUTH_POSTURE
+export APPROVED_PREFLIGHT_PLAN_ID="${APPROVED_PREFLIGHT_PLAN_ID:?set from the independent GO record}"
 export APPROVED_PREFLIGHT_AUTHORITY="${APPROVED_PREFLIGHT_AUTHORITY:?set from the independent GO record}"
 manifest="${EVIDENCE_DIR:?}/reviewed-binaries.json"
 test ! -e "$manifest"

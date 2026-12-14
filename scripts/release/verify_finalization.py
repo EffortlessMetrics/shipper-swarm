@@ -243,7 +243,8 @@ def verify_completion(files, temp):
                                 "--bin", "shipper", "--bin", "xtask", "--target-dir", build],
         env=env, timeout=1800)
     tools = build / "debug"
-    run("retained release preflight", [tools / "xtask", "verify-release-preflight"], cwd=temp, env=env)
+    run("retained release preflight", [tools / "xtask", "verify-release-preflight"], cwd=temp,
+        env=dict(env, APPROVED_PREFLIGHT_PLAN_ID=os.environ["APPROVED_PREFLIGHT_PLAN_ID"]))
     plan = decode(files["plan.txt"])
     current = decode(run("approved checkout plan", [tools / "shipper", "plan", "--registry", "crates-io",
                                                   "--format", "json"], env=env))
@@ -426,6 +427,10 @@ def verify(checkpoints, output, tag_oid, report_sha256=None, operation=None):
     # annotated object only to the release checkpoints and final report.
     tagged_identity = dict(identity, tag=tag, tag_object=tag_oid)
     evidence = history(chain, tagged_identity, tag, workflow)
+    approved_plan = os.environ.get("APPROVED_PREFLIGHT_PLAN_ID", "")
+    require(re.fullmatch("[0-9a-f]{64}", approved_plan)
+            and decode(evidence["plan.txt"])["plan_id"] == approved_plan,
+            "checkpoint plan differs from the independent approval")
     stage = output / "assets"
     if report_sha256 is None:
         output.mkdir(mode=0o700, exist_ok=False)

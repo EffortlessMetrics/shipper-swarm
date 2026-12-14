@@ -176,6 +176,9 @@ fn shipper_cmd() -> Command {
     Command::new(assert_cmd::cargo::cargo_bin!("shipper-cli"))
 }
 
+#[path = "support/dry_run.rs"]
+mod dry_run;
+
 fn loopback_shipper_cmd() -> Command {
     let mut command = shipper_cmd();
     command.arg("--allow-loopback");
@@ -642,6 +645,7 @@ fn preflight_command_snapshot() {
 
     let mut cmd = loopback_shipper_cmd();
     let out = cmd
+        .env("SHIPPER_CARGO_BIN", dry_run::workspace_cargo(td.path()))
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("--api-base")
@@ -782,6 +786,7 @@ fn preflight_command_with_json_flag() {
 
     let mut cmd = loopback_shipper_cmd();
     let out = cmd
+        .env("SHIPPER_CARGO_BIN", dry_run::workspace_cargo(td.path()))
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("--api-base")
@@ -1500,6 +1505,7 @@ fn preflight_command_skipped_ownership_remains_not_proven() {
 
     let mut cmd = loopback_shipper_cmd();
     let out = cmd
+        .env("SHIPPER_CARGO_BIN", dry_run::workspace_cargo(td.path()))
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("--api-base")
@@ -1820,6 +1826,8 @@ fn preflight_command_json_output_structure() {
 
     let mut cmd = loopback_shipper_cmd();
     let out = cmd
+        .args(["--output-lines", "1"])
+        .env("SHIPPER_CARGO_BIN", dry_run::workspace_cargo(td.path()))
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("--api-base")
@@ -1838,6 +1846,18 @@ fn preflight_command_json_output_structure() {
         .stdout
         .clone();
 
+    let transcript = fs::read_to_string(td.path().join(".shipper/preflight_workspace_verify.txt"))
+        .expect("workspace transcript");
+    for marker in ["first", "last"] {
+        assert_eq!(transcript.matches(marker).count(), 2, "{transcript}");
+    }
+    let report: serde_json::Value = serde_json::from_slice(&out).expect("report");
+    let summary = report["dry_run_output"]
+        .as_str()
+        .expect("workspace summary");
+    assert!(summary.contains(&format!("sidecar_bytes={};", transcript.len())));
+    let (_, tail) = summary.split_once("stderr_tail_summary=").expect("summary");
+    assert!(!tail.contains("first") && tail.contains("last"));
     let stdout = String::from_utf8(out).expect("utf8");
     let json: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
 

@@ -104,6 +104,7 @@ jobs:
       approval_record_sha: ${{ steps.identity.outputs.approval_record_sha }}
       approved_registry: ${{ steps.identity.outputs.approved_registry }}
       approved_auth_posture: ${{ steps.identity.outputs.approved_auth_posture }}
+      approved_preflight_plan_id: ${{ steps.identity.outputs.approved_preflight_plan_id }}
       approved_preflight_authority: ${{ steps.identity.outputs.approved_preflight_authority }}
       approved_binary_set: ${{ steps.binary-approval.outputs.approved_binary_set }}
     env:
@@ -114,6 +115,7 @@ jobs:
       APPROVAL_RECORD_SHA: ${{ vars.SHIPPER_APPROVAL_RECORD_SHA }}
       APPROVED_REGISTRY: ${{ vars.SHIPPER_APPROVED_REGISTRY }}
       APPROVED_AUTH_POSTURE: ${{ vars.SHIPPER_APPROVED_AUTH_POSTURE }}
+      APPROVED_PREFLIGHT_PLAN_ID: ${{ vars.SHIPPER_APPROVED_PREFLIGHT_PLAN_ID }}
       APPROVED_PREFLIGHT_AUTHORITY: ${{ vars.SHIPPER_APPROVED_PREFLIGHT_AUTHORITY || 'require_proven' }}
     steps:
       - name: Bind workflow and request to protected approval
@@ -148,6 +150,10 @@ jobs:
           check_approval record_sha "$APPROVAL_RECORD_SHA" "$REQUESTED_RECORD_SHA"
           check_approval registry "$APPROVED_REGISTRY" "$REQUESTED_REGISTRY"
           check_approval auth_posture "$APPROVED_AUTH_POSTURE" "$REQUESTED_AUTH_POSTURE"
+          [[ "$APPROVED_PREFLIGHT_PLAN_ID" =~ ^[0-9a-f]{64}$ ]] || {
+            echo "::error::Missing or malformed approved preflight plan ID"
+            exit 1
+          }
           case "$APPROVED_PREFLIGHT_AUTHORITY" in
             require_proven|public_owners_unverified) ;;
             *) echo "::error::Unsupported protected preflight authority policy"; exit 1 ;;
@@ -219,6 +225,7 @@ jobs:
           printf 'approval_record_sha=%s\n' "$APPROVAL_RECORD_SHA" >> "$GITHUB_OUTPUT"
           printf 'approved_registry=%s\n' "$APPROVED_REGISTRY" >> "$GITHUB_OUTPUT"
           printf 'approved_auth_posture=%s\n' "$APPROVED_AUTH_POSTURE" >> "$GITHUB_OUTPUT"
+          printf 'approved_preflight_plan_id=%s\n' "$APPROVED_PREFLIGHT_PLAN_ID" >> "$GITHUB_OUTPUT"
           printf 'approved_preflight_authority=%s\n' "$APPROVED_PREFLIGHT_AUTHORITY" >> "$GITHUB_OUTPUT"
 
       - name: Bind reviewed binary dispatch
@@ -716,6 +723,8 @@ jobs:
   #   workflow_dispatch only after approving the final checkpoint below.
   # ---------------------------------------------------------------------------
   publish-crates-io:
+    env:
+      APPROVED_PREFLIGHT_PLAN_ID: ${{ needs.release-identity-gate.outputs.approved_preflight_plan_id }}
     name: Publish to crates.io (via shipper)
     if: >-
       github.repository == 'EffortlessMetrics/shipper' &&
@@ -1222,6 +1231,8 @@ jobs:
   # artifact is the .shipper/ directory showing exactly what would happen.
   # ---------------------------------------------------------------------------
   release-rehearse:
+    env:
+      APPROVED_PREFLIGHT_PLAN_ID: ${{ needs.release-identity-gate.outputs.approved_preflight_plan_id }}
     name: Release rehearse (plan + preflight dry-run)
     if: >-
       github.repository == 'EffortlessMetrics/shipper' &&
@@ -1464,6 +1475,8 @@ jobs:
   # Source and plan identity alone cannot distinguish successive attempts.
   # ---------------------------------------------------------------------------
   release-resume:
+    env:
+      APPROVED_PREFLIGHT_PLAN_ID: ${{ needs.release-identity-gate.outputs.approved_preflight_plan_id }}
     name: Release resume
     if: >-
       github.repository == 'EffortlessMetrics/shipper' &&
