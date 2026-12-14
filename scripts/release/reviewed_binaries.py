@@ -23,6 +23,7 @@ import zipfile
 
 proof = runpy.run_path(str(Path(__file__).with_name("verify_binary.py")))
 require = proof["require"]
+decode = proof["decode"]
 digest = proof["digest"]
 targets = proof["TARGETS"]
 archive_name = proof["canonical_archive"]
@@ -40,15 +41,6 @@ RUNNERS = {
     "aarch64-apple-darwin": "macos-15",
     "x86_64-pc-windows-msvc": "windows-2025",
 }
-
-
-def decode(data):
-    def unique(pairs):
-        values = dict(pairs)
-        require(len(values) == len(pairs), "duplicate JSON fields")
-        return values
-
-    return json.loads(data, object_pairs_hook=unique)
 
 
 def encoded(data):

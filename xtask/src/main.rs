@@ -95,7 +95,11 @@ enum Command {
 
     /// Require a proven preflight for the approved, unpublished release train.
     #[command(name = "verify-release-preflight")]
-    VerifyReleasePreflight,
+    VerifyReleasePreflight {
+        /// On resume, compare the checkpoint with a plan from the approved checkout.
+        #[arg(long)]
+        current_plan: Option<std::path::PathBuf>,
+    },
 
     /// Validate Clippy lint policy: MSRV alignment + workspace.lints coverage.
     #[command(name = "check-lint-policy")]
@@ -285,9 +289,10 @@ fn main() -> Result<()> {
         Command::VerifyReleasePlan => {
             release_identity::preflight::verify_plan(std::path::Path::new(".shipper"))?
         }
-        Command::VerifyReleasePreflight => {
-            release_identity::preflight::verify(std::path::Path::new(".shipper"))?
-        }
+        Command::VerifyReleasePreflight { current_plan } => release_identity::preflight::verify(
+            std::path::Path::new(".shipper"),
+            current_plan.as_deref(),
+        )?,
         Command::CheckLintPolicy => clippy_checks::check_lint_policy()?,
         Command::CheckClippyExceptions => clippy_checks::check_clippy_exceptions()?,
         Command::CheckDocContracts(args) => doc_contracts::check(args.mode)?,

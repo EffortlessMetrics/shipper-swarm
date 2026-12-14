@@ -139,15 +139,19 @@ cargo nextest run --workspace --all-targets --all-features --locked --profile ci
 cargo test --workspace --doc --locked
 cargo test -p xtask --all-targets --locked
 
+# Generate the advisory summary first so it cannot overwrite the blocking reports.
+cargo xtask policy-report
 cargo xtask package-surface
 cargo xtask check-lint-policy
 cargo xtask no-panic check --mode blocking
 cargo xtask check-file-policy --mode blocking-allowlist
+cargo xtask check-generated --mode blocking-allowlist
+cargo xtask check-executable-files --mode blocking-allowlist
+cargo xtask check-dependency-surfaces --mode blocking-allowlist
+cargo xtask check-workflow-surfaces --mode blocking-allowlist
 cargo xtask check-process-policy --mode blocking-allowlist
 cargo xtask check-network-policy --mode blocking-allowlist
-cargo xtask check-workflow-surfaces --mode blocking-allowlist
 cargo xtask check-doc-contracts --mode advisory
-cargo xtask policy-report
 
 PACKAGE_TARGET_DIR=$(mktemp -d)
 trap 'rm -rf "$PACKAGE_TARGET_DIR"' EXIT
@@ -407,6 +411,18 @@ values. A missing approval or conflicting input stops the run before checkout.
 The sanitized handoff is `target/policy/release-identity.json`. It contains no
 credential material.
 
+For a tag push, the identity gate reads the live `main` and tag refs from
+`EffortlessMetrics/shipper`. It records the tag object ID in `tag_object`,
+separately from the approved commit and tree. Require an annotated tag with
+the expected internal name pointing directly to the approved commit. A
+lightweight ref, an alias or a nested tag fails this check even when it
+resolves to that commit. The publication and GitHub Release workers repeat both reads and
+check the original tag object, its target commit and the approved main SHA.
+Publish and resume each repeat this check immediately before invoking Shipper
+in a separate step without registry credentials. Keep the release branch
+and tag fixed throughout the entire train.
+Pre-tag rehearsal and binary dispatches need no tag.
+
 The release-authority workflow definition and its `xtask` validator are trusted
 only when sourced from the recorded immutable `WORKFLOW_REF`/`WORKFLOW_SHA`
 pair. The approved release SHA, tree, version, tag, and artifact values are
@@ -484,9 +500,18 @@ gh workflow run release.yml \
 ```
 
 Before authentication, `cargo xtask verify-release-plan` checks all 13 planned
-updates, the crates.io API and the public index. The public release checkout
-must have no `.shipper.toml`, including symlinks. The workflow checks the plan
-and identity digests again after preflight.
+updates, the crates.io API and the public index. It recomputes the plan ID from
+the API URL and the ordered package names and versions. The public release
+checkout must have no `.shipper.toml`, including symlinks. The workflow checks
+the plan and identity digests again after preflight.
+
+On resume, preserve the downloaded checkpoint. Before requesting a new
+publishing token, the workflow generates a separate plan in the approved
+checkout. It runs `cargo xtask verify-release-preflight --current-plan <path>`
+to compare the retained selection, order and dependency edges with that plan
+and validate the original report and workspace transcript. Missing or
+inconsistent evidence stops recovery. Do not replace a missing original
+report with a fresh assessment.
 
 Retain `release-identity.json`, `plan.txt`, the authentication evidence,
 `preflight.json`, `preflight_workspace_verify.txt` and the isolated
@@ -709,12 +734,18 @@ gh workflow run release.yml \
   -f approved_auth_posture="$APPROVED_AUTH_POSTURE"
 ```
 
-The source artifact must contain `state.json`, `events.jsonl`,
-`auth-evidence.json` and `release-identity.json`. A terminal receipt can be
+The source artifact must contain seven nonempty regular files. Retain
+`state.json`, `events.jsonl`, `auth-evidence.json`, `release-identity.json`,
+`plan.txt`, `preflight.json` and `preflight_workspace_verify.txt`. Symlinks
+do not qualify. A terminal receipt can be
 absent after interruption. The resume job checks the original auth receipt
 against the producing job, run and attempt. It also validates source
 SHA/tree, version, tag, registry, approval record, and approved auth posture
-before minting a fresh token or doing work. Record both the source artifact run
+before minting a fresh token. Resume derives the tag name from the approved
+version, checks the live refs again, and compares the fetched tag object and
+date with the retained identity and dated changelog. A missing `tag_object`,
+changed annotation, moved ref or failed read stops recovery. Preserve the
+original checkpoint and return to the release owner. Record both the source artifact run
 and the resume run. Before resuming, inspect events and state; after resuming,
 verify already-published packages were skipped and no duplicate upload occurred.
 

@@ -144,15 +144,19 @@ cargo nextest run --workspace --all-targets --all-features --locked --profile ci
 cargo test --workspace --doc --locked
 cargo test -p xtask --all-targets --locked
 
+# Generate the advisory summary first so it cannot overwrite the blocking reports.
+cargo xtask policy-report
 cargo xtask package-surface
 cargo xtask check-lint-policy
 cargo xtask no-panic check --mode blocking
 cargo xtask check-file-policy --mode blocking-allowlist
+cargo xtask check-generated --mode blocking-allowlist
+cargo xtask check-executable-files --mode blocking-allowlist
+cargo xtask check-dependency-surfaces --mode blocking-allowlist
+cargo xtask check-workflow-surfaces --mode blocking-allowlist
 cargo xtask check-process-policy --mode blocking-allowlist
 cargo xtask check-network-policy --mode blocking-allowlist
-cargo xtask check-workflow-surfaces --mode blocking-allowlist
 cargo xtask check-doc-contracts --mode advisory
-cargo xtask policy-report
 
 PACKAGE_TARGET_DIR=$(mktemp -d)
 trap 'rm -rf "$PACKAGE_TARGET_DIR"' EXIT
@@ -484,7 +488,14 @@ test "$(git ls-remote --refs origin "$TAG_REF" | cut -f1)" = "$TAG_OBJECT"
 - [ ] The tag push occurs only in `EffortlessMetrics/shipper`.
 - [ ] Tag-time publication is gated by the approved identity, reversible proof, all four fresh native checks and successful staging of the separately approved dispatch archives. Rebuilds cannot replace the approved files.
 - [ ] The GitHub Release is bound to `RELEASE_NOTES_v<version>.md`; generated notes are not its authority.
-- [ ] Each exact `name@<version>` is verified before publication; the public install smoke is recorded in Section I after publication.
+- [ ] After the crate uploads and before GitHub Release creation, verify each
+  exact `name@<version>` is available and unyanked. The workflow checks the
+  crates.io API fields `version.crate`, `version.num` and `version.yanked`.
+  If the request fails, the sparse index must identify the requested crate
+  and contain exactly one record for that version with `yanked: false`.
+  Stop on a conflicting or malformed API response. Retain the checkpoint
+  and investigate before retrying any release step. Record the public
+  install smoke in Section I.
 - [ ] Publish workflow run ID is recorded above.
 
 ## H. Publication train monitoring
@@ -539,8 +550,10 @@ Do not blind-retry an ambiguous publish. Reconcile registry truth first. If the 
    listing for a newer or simultaneous checkpoint on the same source, even
    when the old approval still matches. It rejects missing, expired or
    ambiguous evidence without choosing a replacement. It enforces archive
-   integrity and checks the producer receipt and remaining retry budget before
-   recovery invokes Cargo. If setup fails before Shipper is invoked, no new
+   integrity and checks the producer receipt and remaining retry budget. Before
+   requesting a fresh token, it checks the original `plan.txt`, `preflight.json`
+   and `preflight_workspace_verify.txt` against the approved checkout. If
+   setup fails before Shipper starts the resume, no new
    checkpoint is created. A runner loss may prevent any upload. Treat partial
    evidence as an investigation record and stop.
 5. Retire the approval after use. A second interruption needs a fresh review
