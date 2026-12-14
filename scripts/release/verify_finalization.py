@@ -28,7 +28,8 @@ REPO = binary["REPOSITORY"]
 STATE = "shipper-state-final"
 PUBLIC_STATE = "shipper-release-state.tar.gz"
 LIMIT = binary["MAX_BUNDLE"]
-FIXED = ("release-identity.json", "plan.txt", "preflight.json", "preflight_workspace_verify.txt")
+recovery = runpy.run_path(str(Path(__file__).with_name("recovery.py")))
+FIXED = recovery["FIXED"]
 REQUIRED = (*FIXED, "auth-evidence.json", "state.json", "events.jsonl")
 
 
@@ -141,7 +142,9 @@ def checkpoint_files(item, workflow, tag, first, last):
     # first-attempt chain through the invocation, upload and recorded receipt.
     before = ("shipper preflight",) if first else (
         "Bind approved recovery predecessor", "Recheck predecessor after transfer",
+        "Snapshot recovery inputs", "Inspect recovered state", "Verify retained plan and preflight before resume",
         "Record release auth evidence", "Enforce approved authentication posture",
+        "Assess recovery against the approved checkpoint", "Recheck live release refs before resume",
     )
     names = (*before, command, upload, "Record recovery checkpoint")
     previous = None
@@ -201,6 +204,7 @@ def check_auth(auth, identity, run_id, first):
 
 def history(chain, identity, tag, workflow):
     previous = None
+    assessments = []
     for index, item in enumerate(chain):
         files = checkpoint_files(item, workflow, tag, index == 0, index == len(chain) - 1)
         require(decode(files["release-identity.json"]) == identity, "wrong retained approval")
@@ -214,9 +218,13 @@ def history(chain, identity, tag, workflow):
             require(old["plan_id"] == new["plan_id"] and all(
                 new["packages"][key]["attempts"] >= value["attempts"] for key, value in old["packages"].items()
             ), "resume lost retained attempts")
+            prior = chain[index - 1]
+            key = f'{prior["workflow_run"]["id"]}:1:{prior["id"]}:{prior["digest"]}'
+            fresh = recovery["retained"](previous, files, item["workflow_run"]["id"], key)
+            assessments.append((previous, fresh))
         previous = files
     require(previous.get("receipt.json"), "no final receipt")
-    return previous
+    return previous, assessments
 
 
 def clean_env():
@@ -229,7 +237,7 @@ def plan_identity(plan):
             [(p["order"], p["name"], p["version"], p["dependencies"]) for p in plan["packages"]])
 
 
-def verify_completion(files, temp):
+def verify_completion(files, temp, assessments=()):
     # Use the real plan validator and durable status, including trusted resume
     # skips, receipt correlation and the full-plan completion check. Never replay.
     state = temp / ".shipper"
@@ -245,6 +253,18 @@ def verify_completion(files, temp):
     tools = build / "debug"
     run("retained release preflight", [tools / "xtask", "verify-release-preflight"], cwd=temp,
         env=dict(env, APPROVED_PREFLIGHT_PLAN_ID=os.environ["APPROVED_PREFLIGHT_PLAN_ID"]))
+    for index, (prior, assessment) in enumerate(assessments):
+        root = temp / f"resume-{index}"
+        checkpoint = root / ".shipper"
+        fresh = root / "fresh"
+        checkpoint.mkdir(parents=True)
+        fresh.mkdir()
+        for name in recovery["inputs"](prior):
+            (checkpoint / name).write_bytes(prior[name])
+        for name, data in assessment.items():
+            (fresh / name).write_bytes(data)
+        run("retained recovery assessment", [tools / "xtask", "verify-release-preflight", "--recovery-dir", fresh],
+            cwd=root, env=dict(env, APPROVED_PREFLIGHT_PLAN_ID=os.environ["APPROVED_PREFLIGHT_PLAN_ID"]))
     plan = decode(files["plan.txt"])
     current = decode(run("approved checkout plan", [tools / "shipper", "plan", "--registry", "crates-io",
                                                   "--format", "json"], env=env))
@@ -426,7 +446,7 @@ def verify(checkpoints, output, tag_oid, report_sha256=None, operation=None):
     # The approved binary set predates the release tag. Bind the exact
     # annotated object only to the release checkpoints and final report.
     tagged_identity = dict(identity, tag=tag, tag_object=tag_oid)
-    evidence = history(chain, tagged_identity, tag, workflow)
+    evidence, assessments = history(chain, tagged_identity, tag, workflow)
     approved_plan = os.environ.get("APPROVED_PREFLIGHT_PLAN_ID", "")
     require(re.fullmatch("[0-9a-f]{64}", approved_plan)
             and decode(evidence["plan.txt"])["plan_id"] == approved_plan,
@@ -436,7 +456,7 @@ def verify(checkpoints, output, tag_oid, report_sha256=None, operation=None):
         output.mkdir(mode=0o700, exist_ok=False)
         binary["select"](stage, identity, approved)
         with tempfile.TemporaryDirectory(prefix="shipper-finalize-") as scratch:
-            plan = verify_completion(evidence, Path(scratch))
+            plan = verify_completion(evidence, Path(scratch), assessments)
             registry = verify_public(plan, version, Path(scratch))
     else:
         # The independently retained digest binds the original install and

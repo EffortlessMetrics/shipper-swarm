@@ -99,6 +99,9 @@ enum Command {
         /// On resume, compare the checkpoint with a plan from the approved checkout.
         #[arg(long)]
         current_plan: Option<std::path::PathBuf>,
+        /// Additionally validate an isolated assessment against the retained checkpoint.
+        #[arg(long)]
+        recovery_dir: Option<std::path::PathBuf>,
     },
 
     /// Validate Clippy lint policy: MSRV alignment + workspace.lints coverage.
@@ -289,9 +292,13 @@ fn main() -> Result<()> {
         Command::VerifyReleasePlan => {
             release_identity::preflight::verify_plan(std::path::Path::new(".shipper"))?
         }
-        Command::VerifyReleasePreflight { current_plan } => release_identity::preflight::verify(
+        Command::VerifyReleasePreflight {
+            current_plan,
+            recovery_dir,
+        } => release_identity::preflight::verify(
             std::path::Path::new(".shipper"),
             current_plan.as_deref(),
+            recovery_dir.as_deref(),
         )?,
         Command::CheckLintPolicy => clippy_checks::check_lint_policy()?,
         Command::CheckClippyExceptions => clippy_checks::check_clippy_exceptions()?,

@@ -527,6 +527,21 @@ and validate the original report and workspace transcript. Missing or
 inconsistent evidence stops recovery. Do not replace a missing original
 report with a fresh assessment.
 
+After authentication, the workflow reads `shipper status --durable` and runs
+a separate workspace preflight with `--preflight-only` in a new temporary
+directory. Recovery requires explicit safe-resume advice. Completed versions
+must still be visible. Pending and retryable versions must still be absent.
+A durably acknowledged upload can continue visibility checks without a new
+upload. Any other ambiguity, missing package or conflicting observation
+stops the run. Preserve the checkpoint and investigate before retrying.
+
+Keep `recovery-<run_id>.json` in each resumed checkpoint. It retains the
+status, fresh report, transcript and audit journal, with digests tying them
+to the predecessor and current authentication evidence. The workflow rechecks
+the binding immediately before resume. Finalization verifies each assessment
+against the preceding archive and reruns the preflight validator on those
+bytes. A missing assessment stops automatic sign-off. Never fill it in by hand.
+
 Retain `release-identity.json`, `plan.txt`, the authentication evidence,
 `preflight.json`, `preflight_workspace_verify.txt` and the isolated
 `preflight-only-*.events.jsonl` log. Require `cargo xtask verify-release-preflight`

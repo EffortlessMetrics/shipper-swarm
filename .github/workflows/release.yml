@@ -1701,6 +1701,14 @@ jobs:
           installed="$(shipper --version)"
           test "$installed" = "shipper $APPROVED_VERSION"
 
+      - name: Snapshot recovery inputs
+        id: recovery-inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          snapshot="$(python -IB scripts/release/recovery.py snapshot)"
+          printf 'digest=%s\n' "$snapshot" >> "$GITHUB_OUTPUT"
+
       - name: Inspect recovered state
         id: recovery-identity
         shell: bash
@@ -1836,6 +1844,28 @@ jobs:
             exit 1
           }
 
+      - name: Assess recovery against the approved checkpoint
+        id: assessment
+        shell: bash
+        env:
+          CHECKPOINT_SHA256: ${{ steps.recovery-inputs.outputs.digest }}
+          PREDECESSOR: ${{ inputs.artifact_run_id }}:1:${{ steps.prior-state.outputs.artifact_id }}:${{ steps.prior-state.outputs.artifact_digest }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ ! -e .shipper.toml && ! -L .shipper.toml && "$CARGO_REGISTRY_TOKEN" =~ ^[^[:space:]]+$ ]] || exit 1
+          fresh="$(mktemp -d "$RUNNER_TEMP/shipper-recovery.XXXXXXXX")"
+          shipper status --durable --registry crates-io --state-dir .shipper --format json > "$fresh/status.json"
+          shipper preflight --registry crates-io --state-dir "$fresh" --policy safe \
+            --strict-ownership --verify-mode workspace --preflight-only --format json > "$fresh/preflight.json"
+          unset CARGO_REGISTRY_TOKEN
+          audits=("$fresh"/preflight-only-*.events.jsonl)
+          [[ "${#audits[@]}" == 1 && -s "${audits[0]}" ]] || exit 1
+          mv -- "${audits[0]}" "$fresh/audit.jsonl"
+          cargo xtask verify-release-preflight --current-plan "$RUNNER_TEMP/shipper-current.json" --recovery-dir "$fresh"
+          digest="$(python -IB scripts/release/recovery.py seal "$fresh")"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
       - name: Recheck live release refs before resume
         shell: bash
         env:
@@ -1849,6 +1879,9 @@ jobs:
       - name: shipper resume
         id: resume
         env:
+          CHECKPOINT_SHA256: ${{ steps.recovery-inputs.outputs.digest }}
+          ASSESSMENT_SHA256: ${{ steps.assessment.outputs.digest }}
+          PREDECESSOR: ${{ inputs.artifact_run_id }}:1:${{ steps.prior-state.outputs.artifact_id }}:${{ steps.prior-state.outputs.artifact_digest }}
           APPROVED_MAX_ATTEMPTS: ${{ steps.predecessor.outputs.max_attempts }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
         run: |
@@ -1861,6 +1894,7 @@ jobs:
             echo "::error::The approved registry token is missing or malformed"
             exit 1
           }
+          python -IB scripts/release/recovery.py check
           printf 'invoked=true\n' >> "$GITHUB_OUTPUT"
           shipper resume \
             --registry crates-io \

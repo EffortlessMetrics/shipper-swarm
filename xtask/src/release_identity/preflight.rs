@@ -143,7 +143,11 @@ pub(crate) fn verify_plan(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify(directory: &Path, current_plan: Option<&Path>) -> Result<()> {
+pub(crate) fn verify(
+    directory: &Path,
+    current_plan: Option<&Path>,
+    recovery_dir: Option<&Path>,
+) -> Result<()> {
     let (plan, identity) = approved_plan(directory)?;
     if let Some(path) = current_plan {
         // Paths and human-readable ordering explanations vary across runners.
@@ -155,6 +159,64 @@ pub(crate) fn verify(directory: &Path, current_plan: Option<&Path>) -> Result<()
             "retained plan differs from the approved checkout"
         );
     }
+    verify_report(directory, &plan, &identity, None)?;
+    if let Some(fresh) = recovery_dir {
+        let state: Checkpoint = read(directory, "state.json")?;
+        ensure!(
+            state.plan_id == plan.plan_id && state.packages.len() == plan.packages.len(),
+            "incomplete or mismatched recovery checkpoint"
+        );
+        let status: serde_json::Value = read(fresh, "status.json")?;
+        let outcome = &status["outcome"];
+        ensure!(
+            status["schema_version"] == "shipper.status.durable.v1"
+                && outcome["plan_id"] == plan.plan_id
+                && outcome["publication_performed"] == false
+                && outcome["safe_to_resume"]["value"] == true
+                && outcome["next_action"]["kind"] == "resume"
+                && ((outcome["status"] == "interrupted"
+                    && outcome.get("execution_result").is_none())
+                    || (outcome["status"] == "terminal"
+                        && matches!(
+                            outcome["execution_result"].as_str(),
+                            Some("partial_failure" | "complete_failure")
+                        ))),
+            "checkpoint does not support a safe resume"
+        );
+        verify_report(fresh, &plan, &identity, Some(&state))?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Checkpoint {
+    plan_id: String,
+    packages: std::collections::BTreeMap<String, Progress>,
+}
+
+#[derive(Deserialize)]
+struct Progress {
+    name: String,
+    version: String,
+    state: Disposition,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Disposition {
+    Published,
+    Skipped,
+    Pending,
+    Uploaded,
+    Failed { class: String },
+}
+
+fn verify_report(
+    directory: &Path,
+    plan: &Plan,
+    identity: &ReleaseIdentity,
+    checkpoint: Option<&Checkpoint>,
+) -> Result<()> {
     let report: Report = read(directory, "preflight.json")?;
     ensure!(
         report.schema_version == "shipper.preflight.v1"
@@ -217,6 +279,7 @@ pub(crate) fn verify(directory: &Path, current_plan: Option<&Path>) -> Result<()
     );
     let expected_workspace_bytes = retained_workspace_bytes(&report.dry_run_output)
         .context("missing successful workspace transcript reference or byte length")?;
+    let mut remaining = false;
     for (planned, checked) in plan.packages.iter().zip(&report.packages) {
         ensure!(
             checked.name == planned.name && checked.version == planned.version,
@@ -237,12 +300,50 @@ pub(crate) fn verify(directory: &Path, current_plan: Option<&Path>) -> Result<()
             "missing dry-run or existing-crate evidence for {}",
             planned.name
         );
-        ensure!(
-            !checked.already_published,
-            "version already published for {}. Inspect the prior release before recovery",
-            planned.name
-        );
+        if let Some(state) = checkpoint {
+            let key = format!("{}@{}", planned.name, planned.version);
+            let progress = state
+                .packages
+                .get(&key)
+                .context("missing recovery package")?;
+            ensure!(
+                progress.name == planned.name && progress.version == planned.version,
+                "wrong recovery package identity"
+            );
+            match &progress.state {
+                Disposition::Published | Disposition::Skipped => {
+                    ensure!(
+                        checked.already_published,
+                        "completed version is no longer visible for {key}"
+                    );
+                    continue;
+                }
+                // Only the durable reader can establish acknowledgement. Either
+                // observation is safe for visibility-only continuation.
+                Disposition::Uploaded => (),
+                Disposition::Failed { class } if class == "ambiguous" => (),
+                Disposition::Failed { class } => ensure!(
+                    class == "retryable" && !checked.already_published,
+                    "unsafe retry for {key}"
+                ),
+                Disposition::Pending => ensure!(
+                    !checked.already_published,
+                    "unexpected visible pending version for {key}"
+                ),
+            }
+            remaining = true;
+        } else {
+            ensure!(
+                !checked.already_published,
+                "version already published for {}. Inspect the prior release before recovery",
+                planned.name
+            );
+        }
     }
+    ensure!(
+        checkpoint.is_none() || remaining,
+        "recovery has no remaining work"
+    );
 
     // Require the actual workspace transcript as well as typed per-package status.
     let evidence = fs::read_to_string(directory.join("preflight_workspace_verify.txt"))

@@ -747,3 +747,14 @@ reason = "Authoritative TOML ledgers consumed by the cargo xtask check-* family.
 covered_by = ["cargo xtask check-file-policy", "cargo xtask policy-report"]
 created = "2026-05-11"
 review_after = "2026-11-12"
+
+[[file]]
+path = "scripts/release/recovery.py"
+kind = "release_identity_verifier"
+surface = "release"
+classification = "script"
+owner = "release/ci"
+reason = "Bind fresh recovery evidence to a specific prior checkpoint, current run and authentication receipt."
+covered_by = ["cargo test -p xtask --test release_identity_workflow", "cargo test -p xtask --test release_finalization"]
+created = "2026-12-14"
+review_after = "2027-03-14"

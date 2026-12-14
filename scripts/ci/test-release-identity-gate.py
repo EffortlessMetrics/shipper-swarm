@@ -616,6 +616,133 @@ cargo() {
     print("Passed nine recovered preflight and approved-checkout controls.")
 
 
+def test_fresh_recovery(workflow, xtask, state, bash):
+    job = workflow.split("  release-resume:\n", 1)[1]
+
+    def body(name):
+        step = job.split("      - name: " + name + "\n", 1)[1].split("\n      - ", 1)[0]
+        return step.split("        run: |\n", 1)[1]
+
+    snapshot = body("Snapshot recovery inputs")
+    assess = body("Assess recovery against the approved checkpoint")
+    resume = body("shipper resume")
+    assert job.index(snapshot) < job.index("Mint crates.io token") < job.index(assess) < job.index(resume)
+    assert resume.index("recovery.py check") < resume.index("invoked=true")
+    shims = r'''
+python() { "$PYTHON" "$@"; }
+cargo() {
+    [[ "$1 $2" == "xtask verify-release-preflight" && -z "${CARGO_REGISTRY_TOKEN+x}" ]] || exit 83
+    "$XTASK" "${@:2}"
+}
+shipper() {
+    case "$1" in
+        status) [[ "$*" == "status --durable --registry crates-io --state-dir .shipper --format json" ]] || exit 83
+                printf '%s' "$STATUS" ;;
+        preflight)
+            [[ "$*" == "preflight --registry crates-io --state-dir $fresh --policy safe --strict-ownership --verify-mode workspace --preflight-only --format json" ]] || exit 83
+            printf '%s' "$TRANSCRIPT" > "$fresh/preflight_workspace_verify.txt"
+            printf '%s' "$AUDIT" > "$fresh/preflight-only-test.events.jsonl"
+            printf '%s' "$REPORT" ;;
+        resume) printf 'resume\n' >> "$LEDGER" ;;
+        *) exit 83 ;;
+    esac
+}
+'''
+    positive = ("partial", "controlled", "uploaded", "visible_upload", "acknowledged_failure")
+    cases = (*positive, "unknown", "unsafe", "success", "wrong_plan", "wrong_state", "missing_package",
+             "lost_completed", "visible_pending", "permanent", "ambiguous", "no_remaining",
+             "truncated", "failed", "skipped", "missing_audit", "wrong_registry", "duplicate",
+             "changed_state", "changed_auth", "changed_assessment", "stale_predecessor")
+    for case in cases:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dst = root / ".shipper"
+            dst.mkdir()
+            (root / "scripts").symlink_to(Path(__file__).resolve().parents[1])
+            for name in ("plan.txt", "release-identity.json", "preflight.json", "preflight_workspace_verify.txt"):
+                shutil.copyfile(state / name, dst / name)
+            plan = json.loads((dst / "plan.txt").read_bytes())
+            (root / "shipper-current.json").write_text(json.dumps(plan))
+            report = json.loads((dst / "preflight.json").read_bytes())
+            first, second = report["packages"][:2]
+            first["already_published"] = case != "lost_completed"
+            second["already_published"] = case in ("visible_pending", "visible_upload")
+            if case == "failed":
+                report["finishability"] = report["outcome"]["status"] = "failed"
+            if case == "skipped":
+                second["dry_run_status"] = "skipped"
+            items = {p["name"] + "@0.5.0": dict(name=p["name"], version=p["version"], state=dict(state="pending"))
+                     for p in plan["packages"]}
+            completed, pending = list(items.values())[:2]
+            completed["state"]["state"] = "published"
+            if case in ("uploaded", "visible_upload"):
+                pending["state"]["state"] = "uploaded"
+            if case in ("permanent", "acknowledged_failure", "controlled"):
+                pending["state"] = {"state": "failed", "class": {
+                    "permanent": "permanent", "controlled": "retryable", "acknowledged_failure": "ambiguous"}[case]}
+            if case == "ambiguous":
+                pending["state"]["state"] = "ambiguous"
+            if case == "no_remaining":
+                for item, package in zip(items.values(), report["packages"], strict=True):
+                    item["state"]["state"] = "published"
+                    package["already_published"] = True
+            if case == "missing_package":
+                items.popitem()
+            (dst / "state.json").write_text(json.dumps(dict(plan_id="wrong" if case == "wrong_state" else plan["plan_id"], packages=items)))
+            (dst / "events.jsonl").write_text("{}\n")
+            (dst / "auth-evidence.json").write_text("{}")
+            outcome = dict(status="interrupted", plan_id=plan["plan_id"], publication_performed=False,
+                           next_action=dict(kind="resume"), safe_to_resume=dict(value=case != "unsafe"))
+            if case == "unknown":
+                outcome["status"] = "unknown"
+            if case in ("success", "controlled"):
+                outcome.update(status="terminal", execution_result="success" if case == "success" else "partial_failure")
+            if case == "wrong_plan":
+                outcome["plan_id"] = "wrong"
+            policy = dict(posture="public_default", allow_private=False, allow_loopback=False,
+                          credential_authority="https://crates.io:443", index_authority="https://index.crates.io:443")
+            if case == "wrong_registry":
+                policy["credential_authority"] = "https://example.invalid"
+            events = [dict(type="preflight_started"), dict(type="registry_policy_applied", evidence=policy),
+                      dict(type="preflight_workspace_verify", status="passed", passed=True, output=report["dry_run_output"])]
+            events.extend(dict(type="preflight_ownership_check", crate_name=p["name"], owners_query_status="passed",
+                               verified=p["ownership_verified"]) for p in report["packages"])
+            events.append(dict(type="preflight_complete", finishability=report["finishability"]))
+            audit = "".join(json.dumps(dict(event_type=e, package=e.get("crate_name", "all") + "@0.5.0")) + "\n" for e in events)
+            ledger = root / "ledger"
+            output = root / "output"
+            env = dict(PATH=os.defpath, PYTHON=sys.executable, RUNNER_TEMP=temp, XTASK=str(xtask), LEDGER=str(ledger),
+                       GITHUB_RUN_ID="42", GITHUB_OUTPUT=str(output), APPROVED_MAX_ATTEMPTS="3",
+                       APPROVED_PREFLIGHT_PLAN_ID=plan["plan_id"], PREDECESSOR="41:1:123:sha256:" + "a" * 64,
+                       REPORT=json.dumps(report), AUDIT="" if case == "missing_audit" else audit,
+                       STATUS=json.dumps(dict(schema_version="shipper.status.durable.v1", outcome=outcome)),
+                       TRANSCRIPT=WORKSPACE_TRANSCRIPT[:-1] if case == "truncated" else WORKSPACE_TRANSCRIPT)
+            if case == "duplicate":
+                env["STATUS"] = '{"outcome":{},' + env["STATUS"][1:]
+
+            def run(script):
+                result = subprocess.run([bash, "-c", shims + script], cwd=root, env=env, text=True, capture_output=True, timeout=15)
+                assert result.returncode not in (83, 127), (case, result.stderr)
+                return result
+
+            before = {p: p.read_bytes() for p in dst.iterdir()}
+            assert run(snapshot).returncode == 0
+            env.update(CHECKPOINT_SHA256=output.read_text().strip().split("=")[1], CARGO_REGISTRY_TOKEN="fixture")
+            result = run(assess)
+            assert all(p.read_bytes() == data for p, data in before.items())
+            if result.returncode == 0:
+                env["ASSESSMENT_SHA256"] = output.read_text().splitlines()[-1].split("=")[1]
+                if case.startswith("changed_"):
+                    (dst / {"changed_state": "state.json", "changed_auth": "auth-evidence.json",
+                            "changed_assessment": "recovery-42.json"}[case]).write_text('{"changed":true}')
+                if case == "stale_predecessor":
+                    env["PREDECESSOR"] = "40:1:123:sha256:" + "a" * 64
+                result = run(resume)
+            assert (result.returncode == 0) == (case in positive), (case, result.stderr)
+            assert (ledger.read_text() if ledger.exists() else "") == ("resume\n" if case in positive else ""), case
+    print(f"Passed {len(cases)} fresh recovery workflow controls.")
+
+
 def test_release_preflight(workflow, xtask):
     """Execute both production steps, with an exit-zero reporting CLI and the actual validator."""
     bash = shutil.which("bash")
@@ -940,6 +1067,8 @@ export CARGO_REGISTRY_TOKEN="$SELECTED"
                     assert not (state / "preflight.json").exists()
                 if name == "publish-crates-io" and case in ("pass", "authority_gap_allowed"):
                     test_retained_preflight(workflow, xtask, state, bash)
+                    if case == "authority_gap_allowed":
+                        test_fresh_recovery(workflow, xtask, state, bash)
                 if case in ("stale", "retained"):
                     assert (state / path).read_text() == "old"
                 count += 1
@@ -955,6 +1084,7 @@ def test_execution_config_drift(workflow):
         if name == "resume":
             assert "APPROVED_MAX_ATTEMPTS: ${{ steps.predecessor.outputs.max_attempts }}" in step
         script = r'''
+python() { [[ "$*" == "-IB scripts/release/recovery.py check" ]] || exit 82; }
 shipper() {
     [[ "$1" = "$OPERATION" && " $* " = *" --max-attempts $EXPECTED_LIMIT "* ]] || exit 82
     exit "$CLI_EXIT"

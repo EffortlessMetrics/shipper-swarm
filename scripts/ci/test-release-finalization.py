@@ -106,7 +106,9 @@ class Finalization(unittest.TestCase):
         job, verb, upload = (("Release resume", "shipper resume", "Upload .shipper/ (post-resume state)") if index else
                              ("Publish to crates.io (via shipper)", "shipper publish", "Upload .shipper/ (final state)"))
         before = ("Bind approved recovery predecessor", "Recheck predecessor after transfer",
-                  "Record release auth evidence", "Enforce approved authentication posture") if index else ("shipper preflight",)
+                  "Snapshot recovery inputs", "Inspect recovered state", "Verify retained plan and preflight before resume",
+                  "Record release auth evidence", "Enforce approved authentication posture",
+                  "Assess recovery against the approved checkpoint", "Recheck live release refs before resume") if index else ("shipper preflight",)
         names = [*before, verb, upload, "Record recovery checkpoint"]
         steps = [dict(number=i, name=name, conclusion="success", status="completed", started_at=when, completed_at=when)
                  for i, name in enumerate(names, 1)]
@@ -120,12 +122,25 @@ class Finalization(unittest.TestCase):
         if self.identity["auth_posture"] == "fallback_secret":
             auth["auth_action"].update(outcome="failure", token_minted=False)
             auth["fallback"]["used"] = True
+        prior = self.files
         self.files = {"release-identity.json": f.encoded(dict(self.identity, tag=TAG_NAME, tag_object=TAG)), "auth-evidence.json": f.encoded(auth),
                       "plan.txt": f.encoded(self.plan), "preflight.json": f.encoded({"plan_id": self.plan["plan_id"]}),
                       "preflight_workspace_verify.txt": b"workspace dry-run: exit_code=0\n",
                       "events.jsonl": b"{}\n" * (index + 1), "receipt.json": b"{}", "lock.guard": b"",
                       "cache/sh/ip/shipper.etag": b"etag",
                       "state.json": f.encoded(dict(plan_id=self.plan["plan_id"], packages={"shipper": dict(attempts=index + 1)}))}
+        if index:
+            report = dict(dry_run_output="ok", finishability="not_proven", packages=[])
+            events = [dict(type="preflight_started"), dict(type="registry_policy_applied", evidence=dict(
+                posture="public_default", allow_private=False, allow_loopback=False,
+                credential_authority="https://crates.io:443", index_authority="https://index.crates.io:443")),
+                dict(type="preflight_workspace_verify", status="passed", passed=True, output="ok"),
+                dict(type="preflight_complete", finishability="not_proven")]
+            fresh = {"status.json": b"{}", "preflight.json": f.encoded(report),
+                     "preflight_workspace_verify.txt": b"sample",
+                     "audit.jsonl": b"".join(json.dumps(dict(event_type=e)).encode() + b"\n" for e in events)}
+            self.files[f"recovery-{run_id}.json"] = f.recovery["record"](
+                prior, self.files["auth-evidence.json"], run_id, self.checkpoints[-2], fresh)
         self.pack()
 
     def pack(self):
@@ -191,6 +206,9 @@ class Finalization(unittest.TestCase):
             return self.notes.encode()
         if args[:2] == ["cargo", "build"]:
             self.assertIn("--locked", args)
+        elif args[1:3] == ["verify-release-preflight", "--recovery-dir"]:
+            self.assertTrue((cwd / ".shipper/state.json").is_file())
+            self.assertEqual({p.name for p in Path(args[3]).iterdir()}, set(f.recovery["FRESH"]))
         elif args[1:] == ["verify-release-preflight"]:
             self.assertEqual(env["APPROVED_PREFLIGHT_PLAN_ID"], self.plan["plan_id"])
             self.assertTrue((cwd / ".shipper/preflight.json").is_file())
@@ -469,6 +487,29 @@ class Finalization(unittest.TestCase):
         self.add_checkpoint()
         self.rows[0]["created_at"] = self.rows[1]["created_at"]
         self.refuse("ambiguous")
+
+    def test_resume_requires_fresh_bound_evidence_even_with_new_archive_digest(self):
+        self.add_checkpoint()
+        name = "recovery-52.json"
+        original = self.files.pop(name)
+        self.pack()
+        self.refuse("missing recovery assessment")
+        for field in ("checkpoint", "auth", "predecessor", "run_id"):
+            altered = f.decode(original)
+            altered[field] = "other"
+            self.files[name] = f.encoded(altered)
+            self.pack()
+            self.refuse("binding mismatch")
+        for key in f.recovery["FRESH"]:
+            altered = f.decode(original)
+            del altered["assessment"][key]
+            self.files[name] = f.encoded(altered)
+            self.pack()
+            self.refuse("incomplete recovery assessment")
+        self.files[name] = original
+        self.pack()
+        self.errors.add("retained recovery assessment")
+        self.refuse("retained recovery assessment")
 
     def test_checkpoint_and_history_must_match(self):
         self.add_checkpoint()
