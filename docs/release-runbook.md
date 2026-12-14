@@ -397,6 +397,13 @@ SHIPPER_APPROVED_PREFLIGHT_PLAN_ID=<independently reviewed 64-character lowercas
 SHIPPER_APPROVED_PREFLIGHT_AUTHORITY=require_proven|public_owners_unverified
 ```
 
+Generate `shipper plan --registry crates-io --format json` independently at the
+approved source. Record its `plan_id` in the approval record and protected
+`SHIPPER_APPROVED_PREFLIGHT_PLAN_ID` variable. For local validation, export
+`APPROVED_PREFLIGHT_PLAN_ID` from that record. Never derive the approval from
+the checkpoint under review. The ID binds package order and versions. The
+separate checkout comparison also checks dependency edges.
+
 The preflight-authority policy defaults to `require_proven`. Public owners
 metadata does not prove that a supplied token can publish. If the release
 owner approves `public_owners_unverified` in the same independent GO record,
@@ -503,13 +510,6 @@ gh workflow run release.yml \
   -f approved_registry=crates-io \
   -f approved_auth_posture="$APPROVED_AUTH_POSTURE"
 ```
-
-Generate `shipper plan --registry crates-io --format json` independently at the
-approved source. Record its `plan_id` in the approval record and protected
-`SHIPPER_APPROVED_PREFLIGHT_PLAN_ID` variable. For local validation, export
-`APPROVED_PREFLIGHT_PLAN_ID` from that record. Never derive the approval from
-the checkpoint under review. The ID binds package order and versions. The
-separate checkout comparison also checks dependency edges.
 
 Before authentication, `cargo xtask verify-release-plan` checks all 13 planned
 updates, the crates.io API and the public index. It recomputes the plan ID from

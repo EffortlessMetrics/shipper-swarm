@@ -366,6 +366,8 @@ its actual date, the changelog date and current main. The reversible proof,
 publication, rehearsal, resume and GitHub Release jobs independently recheck
 their own checkout before using it.
 
+- [ ] Record the `plan_id` from an independent `shipper plan --registry crates-io --format json` at the approved source. Set the protected `SHIPPER_APPROVED_PREFLIGHT_PLAN_ID` from that record and use the same value as `APPROVED_PREFLIGHT_PLAN_ID` for local verification and finalization.
+
 Record the same approval's preflight-authority policy as
 `SHIPPER_APPROVED_PREFLIGHT_AUTHORITY`. The default is `require_proven`.
 The explicit `public_owners_unverified` disposition permits only the exact
@@ -427,7 +429,6 @@ gh workflow run release.yml \
 
 - [ ] The identity gate passes on the exact approved source and retains its sanitized record.
 - [ ] The binaries run passes the reversible release proof gate on the same source SHA/tree before tagging. The gate runs again at tag time.
-- [ ] Record the `plan_id` from an independent `shipper plan --registry crates-io --format json` at the approved source. Set the protected `SHIPPER_APPROVED_PREFLIGHT_PLAN_ID` from that record and use the same value as `APPROVED_PREFLIGHT_PLAN_ID` for local verification and finalization.
 - [ ] No workspace `.shipper.toml` is present. Before authentication, `cargo xtask verify-release-plan` confirms the crates.io API, index and approved package set. The plan and identity digests must remain unchanged through preflight.
 - [ ] Rehearsal passes on `RELEASE_SHA` using the approved authentication posture. Retain the plan, `preflight.json` and `preflight_workspace_verify.txt`.
 - [ ] `cargo xtask verify-release-preflight` accepts the factual verdict under the recorded preflight-authority policy for all 13 existing crates at the approved version in plan order, with executed successful owners queries, a fresh workspace dry run and matching proof package sets. A completed CLI report alone is insufficient. Check trusted-publisher registration separately for each crate.
