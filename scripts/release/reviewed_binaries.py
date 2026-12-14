@@ -173,15 +173,17 @@ def check_sidecars(files, target, identity):
 
 
 def approved_identity():
-    """The same seven protected values used by the release identity gate."""
+    """The same protected source approval and authority policy as the identity gate."""
     identity = {field: os.environ[field.upper()] for field in (
         "approved_sha", "approved_tree", "approved_version", "approval_record_ref",
         "approval_record_sha", "approved_registry", "approved_auth_posture")}
     identity.update(schema_version="shipper.release_identity.v1", tag=None,
-                    registry=identity.pop("approved_registry"), auth_posture=identity.pop("approved_auth_posture"))
+                    registry=identity.pop("approved_registry"), auth_posture=identity.pop("approved_auth_posture"),
+                    preflight_authority_policy=os.environ.get("APPROVED_PREFLIGHT_AUTHORITY", "require_proven"))
     proof["validate_approval"](identity["approved_sha"], identity["approved_tree"], identity["approved_version"])
     require(identity["registry"] == "crates-io" and identity["auth_posture"] in ("trusted_publishing", "fallback_secret")
-            and identity["approval_record_ref"].strip() and identity["approval_record_sha"].strip(),
+            and identity["approval_record_ref"].strip() and identity["approval_record_sha"].strip()
+            and identity["preflight_authority_policy"] in ("require_proven", "public_owners_unverified"),
             "invalid release approval")
     return identity
 

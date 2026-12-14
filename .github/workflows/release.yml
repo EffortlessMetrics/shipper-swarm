@@ -103,6 +103,7 @@ jobs:
       approval_record_sha: ${{ steps.identity.outputs.approval_record_sha }}
       approved_registry: ${{ steps.identity.outputs.approved_registry }}
       approved_auth_posture: ${{ steps.identity.outputs.approved_auth_posture }}
+      approved_preflight_authority: ${{ steps.identity.outputs.approved_preflight_authority }}
       approved_binary_set: ${{ steps.binary-approval.outputs.approved_binary_set }}
     env:
       APPROVED_SHA: ${{ vars.SHIPPER_APPROVED_RELEASE_SHA }}
@@ -112,6 +113,7 @@ jobs:
       APPROVAL_RECORD_SHA: ${{ vars.SHIPPER_APPROVAL_RECORD_SHA }}
       APPROVED_REGISTRY: ${{ vars.SHIPPER_APPROVED_REGISTRY }}
       APPROVED_AUTH_POSTURE: ${{ vars.SHIPPER_APPROVED_AUTH_POSTURE }}
+      APPROVED_PREFLIGHT_AUTHORITY: ${{ vars.SHIPPER_APPROVED_PREFLIGHT_AUTHORITY || 'require_proven' }}
     steps:
       - name: Bind workflow and request to protected approval
         shell: bash
@@ -145,6 +147,10 @@ jobs:
           check_approval record_sha "$APPROVAL_RECORD_SHA" "$REQUESTED_RECORD_SHA"
           check_approval registry "$APPROVED_REGISTRY" "$REQUESTED_REGISTRY"
           check_approval auth_posture "$APPROVED_AUTH_POSTURE" "$REQUESTED_AUTH_POSTURE"
+          case "$APPROVED_PREFLIGHT_AUTHORITY" in
+            require_proven|public_owners_unverified) ;;
+            *) echo "::error::Unsupported protected preflight authority policy"; exit 1 ;;
+          esac
           [[ "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ && "$APPROVED_TREE" =~ ^[0-9a-f]{40}$ &&
              "$GITHUB_SHA" == "$APPROVED_SHA" && "$GITHUB_WORKFLOW_SHA" == "$APPROVED_SHA" ]] || {
             echo "::error::Workflow and event must resolve to the approved release commit"
@@ -195,6 +201,7 @@ jobs:
             --approval-record-sha "$APPROVAL_RECORD_SHA"
             --registry "$APPROVED_REGISTRY"
             --auth-posture "$APPROVED_AUTH_POSTURE"
+            --preflight-authority-policy "$APPROVED_PREFLIGHT_AUTHORITY"
           )
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
             tag="$GITHUB_REF_NAME"
@@ -210,6 +217,7 @@ jobs:
           printf 'approval_record_sha=%s\n' "$APPROVAL_RECORD_SHA" >> "$GITHUB_OUTPUT"
           printf 'approved_registry=%s\n' "$APPROVED_REGISTRY" >> "$GITHUB_OUTPUT"
           printf 'approved_auth_posture=%s\n' "$APPROVED_AUTH_POSTURE" >> "$GITHUB_OUTPUT"
+          printf 'approved_preflight_authority=%s\n' "$APPROVED_PREFLIGHT_AUTHORITY" >> "$GITHUB_OUTPUT"
 
       - name: Bind reviewed binary dispatch
         if: github.event_name == 'push'
@@ -395,6 +403,7 @@ jobs:
       APPROVAL_RECORD_SHA: ${{ needs.release-identity-gate.outputs.approval_record_sha }}
       APPROVED_REGISTRY: ${{ needs.release-identity-gate.outputs.approved_registry }}
       APPROVED_AUTH_POSTURE: ${{ needs.release-identity-gate.outputs.approved_auth_posture }}
+      APPROVED_PREFLIGHT_AUTHORITY: ${{ needs.release-identity-gate.outputs.approved_preflight_authority }}
       APPROVED_BINARY_SET: ${{ needs.release-identity-gate.outputs.approved_binary_set }}
     permissions:
       contents: read
@@ -797,6 +806,7 @@ jobs:
             --approval-record-sha "$APPROVAL_RECORD_SHA" \
             --registry "${{ needs.release-identity-gate.outputs.approved_registry }}" \
             --auth-posture "${{ needs.release-identity-gate.outputs.approved_auth_posture }}" \
+            --preflight-authority-policy "${{ needs.release-identity-gate.outputs.approved_preflight_authority }}" \
             --output .shipper/release-identity.json
           shipper plan \
             --registry crates-io \
@@ -1267,6 +1277,7 @@ jobs:
             --approval-record-sha "$APPROVAL_RECORD_SHA" \
             --registry "${{ needs.release-identity-gate.outputs.approved_registry }}" \
             --auth-posture "${{ needs.release-identity-gate.outputs.approved_auth_posture }}" \
+            --preflight-authority-policy "${{ needs.release-identity-gate.outputs.approved_preflight_authority }}" \
             --output .shipper/release-identity.json
           shipper plan \
             --registry crates-io \
@@ -1668,6 +1679,7 @@ jobs:
             --approval-record-sha "$APPROVAL_RECORD_SHA" \
             --registry "${{ needs.release-identity-gate.outputs.approved_registry }}" \
             --auth-posture "${{ needs.release-identity-gate.outputs.approved_auth_posture }}" \
+            --preflight-authority-policy "${{ needs.release-identity-gate.outputs.approved_preflight_authority }}" \
             --artifact .shipper/release-identity.json
 
       # Mint a fresh Trusted Publishing token for the resume (previous run's
