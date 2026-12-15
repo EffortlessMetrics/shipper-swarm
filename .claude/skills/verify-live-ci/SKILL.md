@@ -13,10 +13,29 @@ Resolve and record repository, PR, reviewed head SHA, current base SHA, current 
 
 If head, base, merge-base, review rules, or relevant configuration moved in a way that affects reviewed semantics, return `NOT_PROVEN` and route back to `review-pr` for affected dimensions.
 
+## Establish the applicable rules
+
+Ask which live rule or checked-in contract requires each signal, which
+producer owns it and which revision it evaluated. Check the target branch,
+applicable rulesets and the actual PR requirements. Compare the expected
+check, app, event, revision and attempt with the observed jobs. An empty or
+partial result from one API cannot establish absence of requirements.
+Use another authoritative view when available.
+
+Return `NOT_PROVEN` if the governing rules themselves are unknown, an
+applicable required proof was never run, a required result is unavailable or its
+meaning cannot be established. Name the missing fact and how to verify it.
+A known failure is `MERGE_BLOCKED` when the failed check is required. A required run still legitimately in
+progress is `PR_IN_FLIGHT` unless a separate blocker already prevents merge.
+If substantive review is unavailable, return to `review-pr` before evaluating
+integration. In directed review take changed facts back to the same thread.
+
 ## Check classification
 
 Follow [the changelog fragment guide](../../../docs/how-to/manage-changelog-fragments.md#why-this-is-not-ci) for staged `cargo precommit`. Classify a missing
-receipt as missing local authoring evidence. Evaluate required Rust, applicable
+receipt as `NOT_EXECUTED` when the hook did not run. If execution is unknown,
+record that uncertainty. Neither creates a hosted gate. Inspect the actual
+fragment requirements and any reported failure. Evaluate required Rust, applicable
 policy, substantive review, and conversation requirements on the current
 effective subject. Unexecuted applicable policy remains `not_proven`.
 
@@ -55,6 +74,6 @@ NOT_PROVEN
 - `INTEGRATION_READY`: current review remains valid, required checks are terminal-success or explicitly not applicable, substantive threads are resolved with evidence, and the PR is mergeable.
 - `PR_IN_FLIGHT`: valid candidate review exists, but one or more required current-head signals are still legitimately pending.
 - `MERGE_BLOCKED`: a named current failure, conversation, draft state, branch rule, conflict, or actor blocks merge.
-- `NOT_PROVEN`: the reviewed source identity, substantive review, or evidence required by a named integration rule cannot establish the posture.
+- `NOT_PROVEN` applies when the governing rules, subject, review, required evidence or its interpretation cannot be established.
 
 Never report `INTEGRATION_READY` as publication authorization.
