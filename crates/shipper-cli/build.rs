@@ -21,18 +21,26 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo::rustc-check-cfg=cfg(shipper_packaged)");
 
-    // Cargo may unpack a dependency inside an unrelated Git repository.
-    // Neither its HEAD nor its ref changes describe the package source.
-    // Require both markers so a manifest backup cannot disable checkout tests.
-    if Path::new("Cargo.toml.orig").is_file() && Path::new(".cargo_vcs_info.json").is_file() {
-        println!("cargo::rustc-cfg=shipper_packaged");
+    // Both Cargo markers are required to skip checkout-only tests. Even one
+    // marker is enough to avoid attributing a vendored crate to a parent repo.
+    let original = Path::new("Cargo.toml.orig").is_file();
+    let vcs = Path::new(".cargo_vcs_info.json").is_file();
+    if original {
+        println!("cargo:rerun-if-changed=Cargo.toml.orig");
+    }
+    if vcs {
         println!("cargo:rerun-if-changed=.cargo_vcs_info.json");
-    } else {
-        emit_git_rerun_hints();
-        let git_sha = git_stdout(&["ls-files", "--error-unmatch", "--", "build.rs"])
-            .and_then(|_| git_stdout(&["rev-parse", "--short", "HEAD"]))
-            .unwrap_or_else(|| "unknown".to_string());
-        println!("cargo::rustc-env=SHIPPER_GIT_SHA={git_sha}");
+    }
+    match (original, vcs) {
+        (true, true) => println!("cargo::rustc-cfg=shipper_packaged"),
+        (false, false) => {
+            emit_git_rerun_hints();
+            let git_sha = git_stdout(&["ls-files", "--error-unmatch", "--", "build.rs"])
+                .and_then(|_| git_stdout(&["rev-parse", "--short", "HEAD"]))
+                .unwrap_or_else(|| "unknown".to_string());
+            println!("cargo::rustc-env=SHIPPER_GIT_SHA={git_sha}");
+        }
+        _ => println!("cargo::rustc-env=SHIPPER_GIT_SHA=unknown"),
     }
 
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string());

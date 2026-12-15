@@ -11,8 +11,8 @@ homepage.workspace = true
 repository.workspace = true
 keywords = ["cargo", "publish", "workspace", "cli", "ci"]
 categories = ["command-line-utilities", "development-tools"]
-# `build.rs` emits git SHA, build profile, and rustc version as
-# `rustc-env` values consumed by the rich `--version` output.
+# `build.rs` identifies checkout and packaged sources and records the
+# build profile and compiler version for `--version --verbose`.
 # Stdlib-only — no vergen — to keep the supply chain tight.
 build = "build.rs"
 

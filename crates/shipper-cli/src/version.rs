@@ -37,6 +37,15 @@ fn archive_commit(bytes: &[u8]) -> &str {
         dirty: bool,
     }
 
+    // A derived struct also accepts positional arrays. Require an object
+    // with a Git object, then decode the original bytes so duplicate fields
+    // are rejected instead of being collapsed by Value.
+    let Ok(shape) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return "unknown";
+    };
+    if !shape.get("git").is_some_and(serde_json::Value::is_object) {
+        return "unknown";
+    }
     let Ok(info) = serde_json::from_slice::<VcsInfo>(bytes) else {
         return "unknown";
     };
@@ -55,6 +64,20 @@ mod tests {
     fn clean_archive_reports_its_own_short_commit() {
         let info = br#"{"git":{"sha1":"0123456789abcdef0123456789abcdef01234567"},"path_in_vcs":"crates/shipper-cli"}"#;
         assert_eq!(archive_commit(info), "0123456");
+    }
+
+    #[test]
+    fn archive_commit_requires_objects_and_unique_fields() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        for info in [
+            format!(r#"[{{"sha1":"{sha}"}}]"#),
+            format!(r#"{{"git":["{sha}",false]}}"#),
+            format!(r#"{{"git":{{"sha1":"{sha}"}},"git":{{"sha1":"{sha}"}}}}"#),
+            format!(r#"{{"git":{{"sha1":"{sha}","sha1":"{sha}"}}}}"#),
+            format!(r#"{{"git":{{"sha1":"{sha}","dirty":false,"dirty":false}}}}"#),
+        ] {
+            assert_eq!(archive_commit(info.as_bytes()), "unknown", "{info}");
+        }
     }
 
     #[test]

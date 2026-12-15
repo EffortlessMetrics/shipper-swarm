@@ -245,7 +245,8 @@ Use `shipper --version` for the package version on one line.
 `shipper --version --verbose` also prints the CLI source commit, build
 profile and Rust compiler version. A checkout build uses the local Git
 revision. A packaged build uses the short commit recorded by Cargo when
-available. Dirty or unreadable package metadata yields `unknown`.
+available. Incomplete, dirty or unreadable package metadata yields
+`unknown`, even if the crate lives inside another Git repository.
 These details help reproduce a problem. They do not verify a release.
 If stdout cannot accept the version output, the command reports the write
 error on stderr and exits with code 1.
