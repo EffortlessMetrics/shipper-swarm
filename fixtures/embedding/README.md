@@ -68,6 +68,11 @@ manifest change, review the dependency changes and regenerate **only the
 fixture lock** with `cargo generate-lockfile --manifest-path fixtures/embedding/Cargo.toml`.
 Then fetch and check again.
 
+When comparing checkouts or testing a modified copy, give each copy its
+own build directory. By default Cargo uses `fixtures/embedding/target`.
+Sharing `CARGO_TARGET_DIR` across copies with older file timestamps can
+reuse an executable built from a different copy.
+
 This verifies the current checkout. The public API is pre-1.0 and may
 change with [migration guidance](../../docs/release/0.5.0-migration.md).
 Use the facade's re-exports for planning, configuration, engine, state and
