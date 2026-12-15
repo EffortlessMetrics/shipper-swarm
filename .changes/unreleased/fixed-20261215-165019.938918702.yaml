@@ -1,0 +1,6 @@
+kind: fixed
+body: Use matching state and journal examples for an interrupted release. Show how to recognize a successful receipt with zero uploads and a cleanup hold that blocks further work.
+time: 2026-12-15T16:50:19.938918702-05:00
+custom:
+    Audience: Operators
+    Importance: Detailed

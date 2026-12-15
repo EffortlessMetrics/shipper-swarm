@@ -309,27 +309,42 @@ shipper publish --max-attempts 10 --base-delay 5s --max-delay 5m
 
 ## State file format (`state.json`)
 
-Shipper persists progress to `.shipper/state.json` after every package
-completes. This file enables `shipper resume` to skip already-published crates.
+Shipper updates `.shipper/state.json` as each package progresses, including
+when Cargo accepts an upload. The state file is a projection of the event
+log. Preserve the whole directory when investigating an interruption.
+
+Here, `my-core` has finished and its dependent `my-cli` has yet to start.
+The [event log excerpt](#event-log-shippereventsjsonl) shows how the first
+attempt progressed. These examples illustrate the format. Never construct
+recovery files by hand.
 
 ```json
 {
   "state_version": "shipper.state.v1",
-  "plan_id": "a1b2c3d4",
+  "plan_id": "6738e3c67b160ffcaaf3c9b10a734eb1f5a754c61638b5b874813042b39462c2",
   "registry": {
     "name": "crates-io",
-    "api_base": "https://crates.io",
-    "index_base": "https://index.crates.io"
+    "api_base": "https://crates.io"
   },
   "created_at": "2025-06-01T12:00:00Z",
-  "updated_at": "2025-06-01T12:05:30Z",
+  "updated_at": "2025-06-01T12:01:20Z",
+  "attempt_history": [
+    {
+      "package": "my-core",
+      "version": "0.3.0",
+      "attempt": 1,
+      "max_attempts": 3,
+      "started_at": "2025-06-01T12:01:05Z",
+      "ended_at": "2025-06-01T12:01:18Z"
+    }
+  ],
   "packages": {
     "my-core@0.3.0": {
       "name": "my-core",
       "version": "0.3.0",
       "attempts": 1,
       "state": { "state": "published" },
-      "last_updated_at": "2025-06-01T12:02:00Z"
+      "last_updated_at": "2025-06-01T12:01:20Z"
     },
     "my-cli@0.3.0": {
       "name": "my-cli",
@@ -349,6 +364,7 @@ completes. This file enables `shipper resume` to skip already-published crates.
 | `state_version` | Schema version (`shipper.state.v1`); used for forward-compatibility |
 | `plan_id` | Deterministic hash of the registry API base and ordered package names/versions; resume refuses a stored/current mismatch, but this is not source or workspace provenance |
 | `registry` | Target registry name, API base URL, and optional sparse-index URL |
+| `attempt_history` | Details of recorded Cargo attempts. Older state files can omit this list. |
 | `packages` | `BTreeMap<"name@version", PackageProgress>` — one entry per planned crate |
 
 ### Package states
@@ -361,8 +377,9 @@ Each package in the state file has one of these states:
 | `uploaded` | `cargo publish` exited 0 but readiness not yet confirmed |
 | `published` | Confirmed visible on the registry — **terminal success** |
 | `skipped` | Intentionally skipped (e.g. already on registry), includes `reason` |
-| `failed` | Permanently failed, includes `class` (`retryable`/`permanent`/`ambiguous`) and `message` |
+| `failed` | An attempt failed. Check `class`, `message`, the remaining attempt budget and the durable recovery guidance. |
 | `ambiguous` | Outcome unclear, includes `message` |
+| `cleanup_incomplete` | Shipper could not confirm that the process stopped. The [cleanup hold](#retained-process-cleanup-hold) blocks further publication in this state directory. |
 
 ---
 
@@ -645,15 +662,25 @@ matching workspace before choosing a recovery command.
 
 ### Event log (`.shipper/events.jsonl`)
 
-Selected entries from an append-only log, one JSON object per line.
+These selected entries correspond to the [state example](#state-file-format-statejson)
+above. Each line is a JSON object. Read the lines in append order even if
+timestamps move backward.
 
 ```json
 {"timestamp":"2025-06-01T12:00:00Z","event_type":{"type":"execution_started"},"package":"all"}
+{"timestamp":"2025-06-01T12:00:00Z","event_type":{"type":"plan_created","plan_id":"6738e3c67b160ffcaaf3c9b10a734eb1f5a754c61638b5b874813042b39462c2","package_count":2},"package":"all"}
 {"timestamp":"2025-06-01T12:01:00Z","event_type":{"type":"package_started","name":"my-core","version":"0.3.0"},"package":"my-core@0.3.0"}
-{"timestamp":"2025-06-01T12:01:05Z","event_type":{"type":"package_attempted","attempt":1,"command":"cargo publish -p my-core","max_attempts":3},"package":"my-core@0.3.0"}
-{"timestamp":"2025-06-01T12:01:18Z","event_type":{"type":"package_uploaded"},"package":"my-core@0.1.0"}
-{"timestamp":"2025-06-01T12:01:20Z","event_type":{"type":"package_published","duration_ms":15000},"package":"my-core@0.3.0"}
+{"timestamp":"2025-06-01T12:01:05Z","event_type":{"type":"package_attempted","attempt":1,"command":"cargo publish -p my-core --registry crates-io","max_attempts":3},"package":"my-core@0.3.0"}
+{"timestamp":"2025-06-01T12:01:18Z","event_type":{"type":"package_uploaded"},"package":"my-core@0.3.0"}
+{"timestamp":"2025-06-01T12:01:20Z","event_type":{"type":"package_published","duration_ms":20000},"package":"my-core@0.3.0"}
 ```
+
+Cargo accepted `my-core@0.3.0` at 12:01:18 UTC. The attempt ends there.
+Shipper recorded visibility two seconds later. If a run stops between those
+events, preserve the upload checkpoint and check visibility before taking
+any further action. A partial journal alone cannot establish whether a
+publisher is still active. If `shipper status --durable` reports `unknown`,
+inspect the events and resolve that uncertainty before resuming.
 
 ### Receipt (`.shipper/receipt.json`)
 
@@ -666,7 +693,8 @@ for the full schema.
 ### Inspection commands
 
 ```bash
-shipper inspect-events                 # human-readable event timeline
+shipper inspect-events                 # event log paths and entries
+shipper inspect-events --format json   # one JSON object per line
 shipper inspect-receipt                # formatted receipt summary
 shipper inspect-receipt --format json  # machine-readable for scripts
 shipper status                         # compare local versions vs registry
