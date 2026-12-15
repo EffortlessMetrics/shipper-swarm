@@ -7190,8 +7190,15 @@ fn stdout_report(
     name: &str,
     render: impl FnOnce(&mut std::io::StdoutLock<'_>) -> Result<()>,
 ) -> Result<()> {
-    let mut out = std::io::stdout().lock();
-    render(&mut out).with_context(|| format!("failed to write {name} report to stdout"))?;
+    write_report_to(&mut std::io::stdout().lock(), name, render)
+}
+
+fn write_report_to<W: Write>(
+    out: &mut W,
+    name: &str,
+    render: impl FnOnce(&mut W) -> Result<()>,
+) -> Result<()> {
+    render(out).with_context(|| format!("failed to write {name} report to stdout"))?;
     out.flush()
         .with_context(|| format!("failed to flush {name} report to stdout"))
 }
@@ -7591,6 +7598,35 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn report_fails_when_only_the_final_flush_is_lost() {
+        struct Buffered(Vec<u8>);
+        impl Write for Buffered {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let mut out = Buffered(Vec::new());
+        let result = write_report_to(&mut out, "plan", |writer| {
+            writeln!(writer, "complete body")?;
+            Ok(())
+        });
+        assert_eq!(out.0, b"complete body\n");
+        let err = result.expect_err("a buffered write does not prove delivery");
+        assert_eq!(err.to_string(), "failed to flush plan report to stdout");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::BrokenPipe)
+        );
+    }
 
     // ── Multi-registry exit-code aggregation ────────────────────────
 
