@@ -1,10 +1,10 @@
 //! Build-time metadata for `shipper --version`.
 //!
-//! Emits three `rustc-env` values consumed by `src/lib.rs`:
+//! Emits build metadata consumed by `src/version.rs`:
 //!
 //! - `SHIPPER_GIT_SHA`        — short git SHA (`git rev-parse --short HEAD`),
-//!   or the literal string `unknown` if the workspace is not a git checkout
-//!   or the `git` binary is missing.
+//!   or `unknown` outside a checkout. A Git-backed Cargo archive uses its
+//!   embedded source information instead.
 //! - `SHIPPER_BUILD_PROFILE`  — cargo build profile (`debug`, `release`, etc.),
 //!   sourced from the `PROFILE` env var cargo sets for build scripts.
 //! - `SHIPPER_RUSTC_VERSION`  — the first line of `rustc --version`, e.g.
@@ -14,34 +14,26 @@
 //! milliseconds and operators auditing our supply chain have one fewer
 //! transitive dependency to vet.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    // Resolve git internals through `git rev-parse --git-path` so this
-    // stays correct in linked worktrees, where `.git` is a file pointing
-    // at the real git dir rather than a directory of its own.
     println!("cargo:rerun-if-changed=build.rs");
-    emit_git_rerun_hints();
-
-    // Only tests use this flag. Require both Cargo archive markers so a
-    // local backup or a missing checkout fixture cannot suppress a test.
     println!("cargo::rustc-check-cfg=cfg(shipper_packaged)");
-    if std::path::Path::new("Cargo.toml.orig").is_file()
-        && std::path::Path::new(".cargo_vcs_info.json").is_file()
-    {
-        println!("cargo::rustc-cfg=shipper_packaged");
-    }
 
-    let git_sha = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    println!("cargo::rustc-env=SHIPPER_GIT_SHA={git_sha}");
+    // Cargo may unpack a dependency inside an unrelated Git repository.
+    // Neither its HEAD nor its ref changes describe the package source.
+    // Require both markers so a manifest backup cannot disable checkout tests.
+    if Path::new("Cargo.toml.orig").is_file() && Path::new(".cargo_vcs_info.json").is_file() {
+        println!("cargo::rustc-cfg=shipper_packaged");
+        println!("cargo:rerun-if-changed=.cargo_vcs_info.json");
+    } else {
+        emit_git_rerun_hints();
+        let git_sha = git_stdout(&["ls-files", "--error-unmatch", "--", "build.rs"])
+            .and_then(|_| git_stdout(&["rev-parse", "--short", "HEAD"]))
+            .unwrap_or_else(|| "unknown".to_string());
+        println!("cargo::rustc-env=SHIPPER_GIT_SHA={git_sha}");
+    }
 
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string());
     println!("cargo::rustc-env=SHIPPER_BUILD_PROFILE={profile}");
@@ -65,6 +57,7 @@ fn main() {
     println!("cargo::rustc-env=SHIPPER_RUSTC_VERSION={rustc_version}");
 }
 
+// Resolve Git paths through Git itself to support linked worktrees.
 fn emit_git_rerun_hints() {
     if let Some(head_path) = git_path("HEAD") {
         println!("cargo:rerun-if-changed={}", head_path.display());
@@ -86,7 +79,13 @@ fn git_path(spec: &str) -> Option<PathBuf> {
 }
 
 fn git_stdout(args: &[&str]) -> Option<String> {
+    // Hooks can pass their repository and index to Cargo. Let Git discover
+    // the checkout containing this package, including linked worktrees.
     Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
         .args(args)
         .output()
         .ok()

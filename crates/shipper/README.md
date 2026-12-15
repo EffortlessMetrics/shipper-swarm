@@ -44,6 +44,10 @@ shipper --version
 shipper plan
 ```
 
+When reporting a problem with 0.5, include the output of
+`shipper --version --verbose`. It adds the CLI source commit when known,
+the build profile and the Rust compiler version.
+
 Check the registry and the publishable and skipped packages against your
 release decision. For automation, `shipper plan --format json` prints the
 plan to stdout. Save it explicitly if you need it for review.

@@ -114,6 +114,7 @@ crates/shipper-cli/src/
 ├── lib.rs                # Clap parsing and dispatch in run()
 ├── ci.rs                 # Generated CI recipes
 ├── process_signals.rs    # Termination handling for run_process()
+├── version.rs            # Version and source information
 ├── main.rs               # Calls shipper_cli::run_process()
 └── output/               # Human output: progress bars, snapshots, formatting
     └── progress/         # Terminal progress rendering

@@ -54,26 +54,10 @@ mod containment;
 mod doctor;
 mod output;
 mod status_durable;
+mod version;
 
 use crate::output::outcome::{ActionKind, OperatorAction};
 use crate::output::progress::ProgressReporter;
-
-/// Extra build metadata shown by `shipper --version --verbose`.
-///
-/// Format:
-/// ```text
-/// commit: abc1234
-/// build:  release
-/// rustc:  rustc 1.92.0 (... )
-/// ```
-const RICH_VERSION_DETAILS: &str = concat!(
-    "commit: ",
-    env!("SHIPPER_GIT_SHA"),
-    "\nbuild:  ",
-    env!("SHIPPER_BUILD_PROFILE"),
-    "\nrustc:  ",
-    env!("SHIPPER_RUSTC_VERSION"),
-);
 
 #[derive(Parser, Debug)]
 #[command(name = "shipper", version, disable_version_flag = true)]
@@ -2176,7 +2160,7 @@ pub fn run() -> Result<std::process::ExitCode> {
     let mut cli = Cli::from_arg_matches(&matches)?;
 
     if cli.version {
-        print_version(cli.verbose);
+        version::print_version(cli.verbose).context("failed to write version output")?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
 
@@ -3623,13 +3607,6 @@ fn print_first_run_guidance() {
     eprintln!("Usage: shipper [OPTIONS] <COMMAND>");
     eprintln!();
     eprintln!("Run `shipper --help` for every command, or `shipper <command> --help` for one.");
-}
-
-fn print_version(verbose: bool) {
-    println!("shipper {}", env!("CARGO_PKG_VERSION"));
-    if verbose {
-        println!("{RICH_VERSION_DETAILS}");
-    }
 }
 
 #[derive(Debug, Serialize)]
