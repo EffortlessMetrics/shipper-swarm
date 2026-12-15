@@ -48,6 +48,10 @@ use serial_test::serial;
 use tempfile::tempdir;
 use tiny_http::{Header, Response, Server, StatusCode};
 
+#[cfg(target_os = "linux")]
+#[path = "recovery/journey.rs"]
+mod journey;
+
 // ---------------------------------------------------------------------------
 // Fixture: 3-crate workspace (a, b, c with c→b→a)
 // ---------------------------------------------------------------------------
@@ -1238,7 +1242,3 @@ fn live_runner_interruption_resume_downloaded_artifact_preserves_invariants() {
 
 #[path = "recovery/cross_run.rs"]
 mod cross_run;
-
-#[cfg(target_os = "linux")]
-#[path = "recovery/journey.rs"]
-mod journey;
