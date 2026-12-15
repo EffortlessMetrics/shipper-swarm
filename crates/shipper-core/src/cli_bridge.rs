@@ -9,6 +9,11 @@ use crate::types::{
     ReleasePlan, ReleaseSpec, RuntimeOptions,
 };
 
+/// Identify refusal by the configured rehearsal check.
+pub fn is_rehearsal_gate_error(error: &anyhow::Error) -> bool {
+    error.is::<crate::engine::RehearsalGateError>()
+}
+
 /// Decode recorded fields with the same legacy execution-result rules as
 /// durable status. Archive inspection cannot synthesize missing environment
 /// fields from local tools or run the v1 migration.
