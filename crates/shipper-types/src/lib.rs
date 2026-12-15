@@ -1516,8 +1516,9 @@ pub struct Receipt {
 /// let event = PublishEvent {
 ///     timestamp: SystemTime::now().into(),
 ///     event_type: EventType::ExecutionStarted,
-///     package: "".to_string(),
+///     package: "all".to_string(),
 /// };
+/// assert_eq!(event.package, "all");
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishEvent {
@@ -1526,6 +1527,7 @@ pub struct PublishEvent {
     /// cause this value to be replaced, clamped, or used to reorder the log.
     pub timestamp: DateTime<Utc>,
     pub event_type: EventType,
+    /// The package label (usually `name@version`) or `all` for run-wide events.
     pub package: String, // "name@version"
 }
 
