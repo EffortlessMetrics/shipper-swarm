@@ -1,46 +1,11 @@
-//! Fix-forward: supersession plan from a compromised receipt (#98 PR 3).
+//! Suggest successor versions for published packages marked compromised.
 //!
-//! When a published release turns out to be compromised (CVE, leaked
-//! secret, broken artifact), the remediation options are:
+//! The receipt supplies the original dependency order. The suggestions are
+//! placeholders for review. Choosing actual versions, editing manifests and
+//! approving the successor release are separate operator decisions.
 //!
-//! 1. **Yank** â€” containment. Prevents NEW resolves but leaves
-//!    existing lockfiles unchanged. Covered by `shipper yank` (PR 1)
-//!    and `shipper plan-yank` (PR 2).
-//! 2. **Fix-forward** â€” ship a successor release that replaces the
-//!    compromised one. Downstream consumers pick it up on
-//!    `cargo update`. **This module plans that.**
-//!
-//! The two strategies are complementary: an operator typically runs
-//! the yank plan *alongside* a fix-forward so new resolves steer away
-//! from the bad chain AND existing consumers have something cleaner to
-//! upgrade to.
-//!
-//! ## What this module does
-//!
-//! - Read a receipt, find the compromised packages (those with
-//!   `compromised_at.is_some()`)
-//! - Compute a minimal **supersession plan**: each compromised package
-//!   needs its successor version to be published, in the same
-//!   topological order as the original plan (dependencies first)
-//! - Present the plan as either a human-readable step list or JSON
-//!
-//! ## What this module does NOT do (yet)
-//!
-//! - **Edit Cargo.toml files** to bump versions. That's workspace-edit
-//!   territory â€” invasive enough to deserve its own PR with dry-run /
-//!   --apply / git-guard semantics.
-//! - **Run the bumped publish**. Once the operator has bumped versions
-//!   and committed them, `shipper publish` handles the actual train
-//!   exactly as for any release. Fix-forward's job is the planning
-//!   layer, not the execution.
-//! - **Chain successor â†’ receipt** via the `superseded_by` field.
-//!   Wiring that requires post-publish receipt amendment from the
-//!   successor run; another follow-on.
-//!
-//! Keeping the first PR to *planning only* matches the scope pattern
-//! of `plan-yank` (PR 2) â€” give operators a text blueprint, let them
-//! apply it, leave execution orchestration for a later pass once the
-//! shape is validated in the field.
+//! Guarded remediation does not amend the receipt. Its successor suggestions
+//! live in the original `remediation-plan.json`.
 
 use std::path::Path;
 
@@ -94,7 +59,7 @@ fn suggest_next(current: &str, strategy: SuccessorStrategy) -> String {
 
 /// Build a fix-forward plan from a receipt.
 ///
-/// Topological order â€” same direction as `publish`, **opposite** of
+/// Topological order — same direction as `publish`, **opposite** of
 /// `plan-yank`. Rationale: for fix-forward you're *publishing*
 /// replacements, so dependencies go first (downstream fixes can pull
 /// updated deps); for yank you're *removing* reachability, so
@@ -120,13 +85,11 @@ pub fn build_plan(receipt: &Receipt, strategy: SuccessorStrategy) -> FixForwardP
     }
 }
 
-/// Render a fix-forward plan as a human-readable step list. The output
-/// is a numbered sequence: bump the Cargo.toml version for each crate,
-/// then a single `shipper publish` at the end to ship the lot.
+/// Render suggestions without prescribing a live action or modifying a receipt.
 pub fn render_text(plan: &FixForwardPlan) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "# fix-forward plan â€” registry={}, plan_id={}\n",
+        "# fix-forward plan — registry={}, plan_id={}\n",
         plan.registry, plan.plan_id
     ));
     out.push_str(&format!(
@@ -135,22 +98,16 @@ pub fn render_text(plan: &FixForwardPlan) -> String {
     ));
     if plan.steps.is_empty() {
         out.push_str(
-            "# (nothing to fix-forward: no receipt package has compromised_at set. \
-             Run `shipper yank --crate <N> --version <V> --reason <R> --mark-compromised` \
-             first, or edit receipt.json by hand.)\n",
+            "# (nothing to fix-forward: no published receipt entry is marked compromised)\n\
+             # Check the source receipt. For a remediation plan, review fix_forward_suggestions\n\
+             # in remediation-plan.json. Do not repeat a yank to add a receipt marker.\n",
         );
         return out;
     }
     out.push_str(
-        "# Steps:\n\
-         #   1. For each crate below, bump the version in its Cargo.toml to the\n\
-         #      suggested successor (or your preferred bump).\n\
-         #   2. Commit the bumps; they're part of the fix-forward audit trail.\n\
-         #   3. Run `shipper publish` to ship the successors in topo order.\n\
-         #   4. Once all successors are live, optionally run `shipper plan-yank\n\
-         #      --from-receipt <path> --compromised-only` to contain the\n\
-         #      compromised versions.\n\
-         #\n",
+        "# Planning only. Choose actual successor versions in place of the -next placeholders.\n\
+         # Preserve incident evidence. Check the changes with `shipper plan` and\n\
+         # `shipper preflight --preflight-only` in a fresh checkout before seeking approval.\n",
     );
     for (i, step) in plan.steps.iter().enumerate() {
         let reason = step
@@ -277,10 +234,9 @@ mod tests {
         assert!(plan.steps.is_empty());
         let text = render_text(&plan);
         assert!(text.contains("nothing to fix-forward"));
-        assert!(
-            text.contains("--mark-compromised"),
-            "empty-plan render should guide the operator toward the missing step"
-        );
+        assert!(text.contains("fix_forward_suggestions"));
+        assert!(!text.contains("shipper yank"));
+        assert!(!text.contains("edit receipt.json"));
     }
 
     #[test]
@@ -293,10 +249,8 @@ mod tests {
         assert!(text.contains("1. core: 0.1.0 -> 0.1.0-next"));
         assert!(text.contains("2. app: 0.1.0 -> 0.1.0-next"));
         assert!(text.contains("CVE-2026-0001"));
-        // Instructional preamble points the operator toward publish +
-        // plan-yank so fix-forward isn't mistaken for a complete
-        // remediation on its own.
-        assert!(text.contains("shipper publish"));
-        assert!(text.contains("shipper plan-yank"));
+        assert!(text.contains("placeholders"));
+        assert!(text.contains("shipper preflight --preflight-only"));
+        assert!(!text.contains("shipper publish"));
     }
 }

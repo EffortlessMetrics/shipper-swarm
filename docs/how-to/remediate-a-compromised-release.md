@@ -75,17 +75,21 @@ Inspect `.shipper/remediation-plan.json` before execution. At minimum, confirm:
 - `yank_order` is dependents-first.
 - `fix_forward_suggestions` is publish-directional.
 - `risk_notes` match the current support boundary.
-- `command_sequence` contains only yanks you intend to run.
+- `command_sequence` describes the same packages. Treat it as review material.
+  The executor reads `yank_order` and uses the selected registry. Do not run
+  the placeholder commands as a script.
 
 Keep the plan with the incident record. It is the evidence object that explains
 which containment action was reviewed.
 
 ## Step 3 - Execute Containment, If Approved
 
-After review, execute the recorded containment yanks:
+Confirm the registry name, Cargo configuration and permission to yank each
+version. The command starts immediately without a confirmation prompt.
+For a reviewed crates.io plan, run
 
 ```bash
-shipper remediate --execute-plan .shipper/remediation-plan.json
+shipper remediate --registry crates-io --execute-plan .shipper/remediation-plan.json
 ```
 
 This command consumes the reviewed artifact and runs only the recorded yank
@@ -124,12 +128,15 @@ For a one-off operator action you can still use the lower-level primitive:
 
 ```bash
 shipper yank \
+  --registry crates-io \
   --crate my-lib \
   --version 0.3.0 \
   --reason "CVE-2026-0001: token leak via Debug impl" \
   --mark-compromised
 ```
 
+Direct yanks and yank plans can record the reason verbatim in terminal
+output, events and receipt annotations. Use a non-sensitive incident ID.
 Use this direct path only when you intentionally want to combine live yank
 execution with receipt annotation for a known crate version. Prefer the
 dry-run plan when the compromise may affect multiple workspace crates.
@@ -156,19 +163,16 @@ a direct `yank --mark-compromised`, you can also use the receipt-based
 shipper fix-forward --from-receipt .shipper/receipt.json
 ```
 
-This reads compromised receipt entries and prints a supersession plan:
+A review line for a published package marked compromised looks like this.
 
 ```text
-# fix-forward plan - registry=crates-io, plan_id=abc123
-# 1 package(s) marked compromised
-# Steps:
-#   1. For each crate below, bump the version in its Cargo.toml to the
-#      suggested successor (or your preferred bump).
-#   2. Commit the bumps; they're part of the fix-forward audit trail.
-#   3. Run `shipper publish` to ship the successors in topo order.
-#
   1. my-lib: 0.3.0 -> 0.3.0-next
 ```
+
+`-next` is a placeholder. Choose an appropriate, unused release version
+such as `0.3.1` after checking the registry. An empty result means the receipt
+has no matching published entries. Check the original incident plan and
+receipt. Never repeat a yank or hand-edit the receipt to populate this list.
 
 `fix-forward` is planning only. It does not edit `Cargo.toml` and does not
 invoke `shipper publish`.
@@ -206,26 +210,37 @@ upgrade their lockfiles to the clean chain.
 
 ## Optional: Generate a Yank Plan Without `remediate`
 
-If you already marked receipt entries compromised with `shipper yank
---mark-compromised`, or if you want a text-only containment plan, use
-`plan-yank`:
+Use `plan-yank` to review the affected versions from the matching workspace
+and receipt. The default includes all published entries. `--starting-crate`
+restricts the list to that crate and its transitive dependents using the
+current workspace graph. `--compromised-only` selects entries already marked
+compromised. Check which yanks have already happened before planning any more.
 
 ```bash
-shipper plan-yank \
-  --from-receipt .shipper/receipt.json \
-  --compromised-only
+shipper plan-yank --registry private --starting-crate core-lib
 ```
 
-Output is a copy-pasteable list of `shipper yank` commands:
+Numbered text is for review only. Never pipe it into a shell. For a private
+registry, save the JSON to a new file and check that the command succeeded.
 
-```text
-# yank plan (reverse topological) - registry=crates-io, plan_id=abc123, filter=compromised_only
-# 1 entries
-  1. shipper yank --crate my-lib --version 0.3.0 --reason <REASON>
+```bash
+shipper plan-yank --registry private --starting-crate core-lib \
+  --reason INC-42 --format json > yank-plan.json
 ```
 
-For multi-crate compromises, yank order is dependents-first: the opposite of
-publish order.
+Review `registry`, `plan_id`, every reason and the dependents-first order in
+`entries`. The registry in the plan comes from the receipt. Verify it against
+the selected registry and Cargo configuration. Only after explicit approval,
+execute the reviewed file using the matching single registry.
+
+```bash
+shipper yank --registry private --plan yank-plan.json
+```
+
+This runs immediately and records results in `events.jsonl`. A failure
+can follow successful yanks. Check the registry and events before further
+action. `--plan` does not mark receipt entries compromised. Keep this file
+separate from the `remediation-plan.json` used by `remediate --execute-plan`.
 
 ## Worked Example
 
@@ -248,7 +263,7 @@ shipper remediate --dry-run \
 After explicit approval of the recorded containment steps, execute the plan.
 
 ```bash
-shipper remediate --execute-plan .shipper/remediation-plan.json
+shipper remediate --registry crates-io --execute-plan .shipper/remediation-plan.json
 ```
 
 Review the successor suggestions from that same plan.

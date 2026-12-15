@@ -2,7 +2,7 @@
 source: crates/shipper-cli/tests/cli_snapshots.rs
 expression: normalize_help_output(&stdout)
 ---
-Print a ready-to-paste CI configuration snippet for a supported platform.
+Print a CI snippet to stdout for review. No workflow is installed or run.
 
 GitHub Actions output is a YAML step sequence for a fresh, approved publish
 and an unconditional upload of hidden Shipper evidence. Insert it under
@@ -13,7 +13,7 @@ refuse to treat existing state as permission to publish again.
 Use a literal checkout-relative `--state-dir`; spaces are supported. The
 Cargo workspace must be at the checkout root. The snippet does not copy
 generator-side manifest paths, registry selections or other runtime flags.
-Other providers retain their platform-specific starting configurations.
+For other providers, review runner paths, credentials and triggers before use.
 
 The output is printed to stdout. Install Shipper and run plan and
 `preflight --preflight-only` before the GitHub publish steps. For a complete
@@ -47,32 +47,11 @@ Options:
           
           [default: Cargo.toml]
 
-      --registry <REGISTRY>
-          Cargo registry name (default: crates-io)
-
-      --api-base <API_BASE>
-          Registry API base URL (default: <https://crates.io>)
-
       --allow-loopback
           Permit loopback HTTP for an explicitly configured local test or rehearsal registry. Does not permit private-network destinations
 
-      --package <PACKAGES>
-          Restrict to specific packages (repeatable). If omitted, publishes all publishable workspace members
-
       --state-dir <STATE_DIR>
           Directory for shipper state and receipts (default: .shipper)
-
-      --format <FORMAT>
-          Output format: text (default) or json
-          
-          [default: text]
-          [possible values: text, json]
-
-      --verbose
-          Show detailed dependency analysis for plan command
-
-  -q, --quiet
-          Suppress informational output
 
   -h, --help
           Print help (see a summary with '-h')

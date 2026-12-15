@@ -1,35 +1,12 @@
-//! Plan-yank: reverse-topological containment plan from a receipt (#98 PR 2).
+//! Plan containment from a release receipt, with dependents before dependencies.
 //!
-//! Given a receipt.json from a prior publish run, produce an ordered list of
-//! `<crate>@<version>` entries describing the yank order for containment:
-//! dependents first, dependencies last. This is the opposite of publish
-//! order â€” we want downstream consumers of the bad version to stop being
-//! resolvable against it *before* we yank the bad version itself.
+//! For crates published in order `[A, B, C]` where C depends on B and B on A,
+//! the full yank order is `[C, B, A]`. Filter by published state, compromise
+//! marker or the current workspace's reverse dependency graph.
 //!
-//! ## Example
-//!
-//! For a workspace A â†’ B â†’ C (A is a leaf, B depends on A, C depends on B):
-//!
-//! - Publish order (receipt.packages): `[A, B, C]`
-//! - Yank order (reverse topological): `[C, B, A]`
-//!
-//! ## What this PR does and does not do
-//!
-//! **Does:**
-//! - Read a receipt
-//! - Filter packages (all published, or only those with
-//!   `compromised_at = Some(_)`)
-//! - Return the entries in reverse-topological order
-//! - Provide both a structured `YankPlan` API and a text renderer
-//!
-//! **Does not (yet):**
-//! - Execute the plan â€” that's `shipper yank` (already landed) running
-//!   one entry at a time. Plan execution wrapping is #98 PR 3.
-//! - Mark a package compromised â€” that's `--mark-compromised`, landing
-//!   in #98 PR 3 alongside fix-forward.
-//!
-//! Keeping this PR to **planning only** matches the staged rollout agreed
-//! in the #98 scope: primitive â†’ plan â†’ execute / fix-forward.
+//! The human rendering is a review list. The CLI writes the machine-readable
+//! plan with `plan-yank --format json` and executes reviewed files separately
+//! with `yank --plan`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -94,7 +71,7 @@ fn include(receipt: &PackageReceipt, filter: PlanYankFilter) -> bool {
 ///
 /// The receipt's `packages` vector is in publish (topological) order, so
 /// we filter then reverse. Failing and skipped packages are excluded by
-/// default â€” yanking a version that was never published is a no-op on
+/// default — yanking a version that was never published is a no-op on
 /// the registry and would just produce noise.
 pub fn build_plan(receipt: &Receipt, filter: PlanYankFilter) -> YankPlan {
     build_plan_with_reason(receipt, filter, None)
@@ -148,10 +125,10 @@ fn plan_entry_reason(reason: Option<&str>, package: &PackageReceipt) -> Option<S
 /// This is the **graph mode** complement to `build_plan`'s receipt-filter
 /// modes. Use when you know exactly which crate is broken (e.g. CVE
 /// targeting `my-lib`) and want containment of only the affected
-/// dependency chain â€” not a full-release rollback.
+/// dependency chain — not a full-release rollback.
 ///
 /// `dependency_graph` is `plan.dependencies` from the original
-/// `ReleasePlan` (crate â†’ list of its intra-workspace deps). Not
+/// `ReleasePlan` (crate → list of its intra-workspace deps). Not
 /// embedded in `Receipt` because receipts are summaries, not graphs.
 ///
 /// Errors if `starting_crate` is not in the receipt.
@@ -282,26 +259,25 @@ pub fn load_receipt_from_path(path: &std::path::Path) -> Result<Receipt> {
 pub fn render_text(plan: &YankPlan) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "# yank plan (reverse topological) â€” registry={}, plan_id={}, filter={}\n",
+        "# yank plan (reverse topological) — registry={}, plan_id={}, filter={}\n",
         plan.registry, plan.plan_id, plan.filter
     ));
-    out.push_str(&format!("# {} entries\n", plan.entries.len()));
+    out.push_str(&format!(
+        "# {} entries (review only, no yanks executed)\n",
+        plan.entries.len()
+    ));
     if plan.entries.is_empty() {
         out.push_str("# (no packages match the filter; nothing to yank)\n");
         return out;
     }
+    out.push_str("# Review the registry, order and reasons in `plan-yank --format json` before approving any yanks.\n");
     for (i, e) in plan.entries.iter().enumerate() {
         let reason = e
             .reason
             .as_deref()
             .map(|r| format!("  # {r}"))
             .unwrap_or_default();
-        out.push_str(&format!(
-            "{:>3}. shipper yank --crate {} --version {} --reason <REASON>{reason}\n",
-            i + 1,
-            e.name,
-            e.version
-        ));
+        out.push_str(&format!("{:>3}. {}@{}{reason}\n", i + 1, e.name, e.version));
     }
     out
 }
@@ -461,8 +437,11 @@ mod tests {
         ]);
         let out = render_text(&build_plan(&r, PlanYankFilter::AllPublished));
         // dependents (b) before dependencies (a), 1-indexed
-        let b_pos = out.find("shipper yank --crate b").unwrap();
-        let a_pos = out.find("shipper yank --crate a").unwrap();
+        assert!(out.contains("review only, no yanks executed"));
+        assert!(!out.contains("shipper yank --crate"));
+        assert!(out.contains("plan-yank --format json"));
+        let b_pos = out.find("1. b@0.1.0").unwrap();
+        let a_pos = out.find("2. a@0.1.0").unwrap();
         assert!(
             b_pos < a_pos,
             "b must come before a in reverse topo:\n{out}"
@@ -470,9 +449,9 @@ mod tests {
         assert!(out.starts_with("# yank plan"));
     }
 
-    // â”€â”€ build_plan_from_starting_crate tests (#98 PR 4) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── build_plan_from_starting_crate tests (#98 PR 4) ─────────────────
 
-    /// Graph: a (leaf) â† b â† c. Dep map says: b depends on a, c depends
+    /// Graph: a (leaf) ← b ← c. Dep map says: b depends on a, c depends
     /// on b and a. Starting from "a" (the leaf), all three should be in
     /// the plan, with c yanked first, then b, then a.
     #[test]
@@ -493,7 +472,7 @@ mod tests {
         assert_eq!(plan.filter, "starting_crate");
     }
 
-    /// Graph: a â† b (b depends on a), plus an unrelated crate z. Starting
+    /// Graph: a ← b (b depends on a), plus an unrelated crate z. Starting
     /// from "a" should yank a and b but NOT z (no dependency edge).
     #[test]
     fn starting_crate_ignores_unrelated_crates() {
@@ -530,8 +509,8 @@ mod tests {
         deps.insert("b".to_string(), vec!["a".to_string()]);
 
         let plan = build_plan_from_starting_crate(&r, &deps, "a", None).expect("plan");
-        // b is a dependent of a but it Failed to publish â€” never on
-        // registry â€” so it's excluded from the yank plan. Only a remains.
+        // b is a dependent of a but it Failed to publish — never on
+        // registry — so it's excluded from the yank plan. Only a remains.
         let names: Vec<_> = plan.entries.iter().map(|e| e.name.clone()).collect();
         assert_eq!(names, vec!["a"]);
     }
@@ -571,7 +550,7 @@ mod tests {
         assert!(msg.contains("not in this receipt"), "err: {msg}");
     }
 
-    // â”€â”€ load_plan_from_path (#98 PR 5) roundtrip â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── load_plan_from_path (#98 PR 5) roundtrip ──────────────────────────
 
     #[test]
     fn yank_plan_json_roundtrips_via_load_plan_from_path() {

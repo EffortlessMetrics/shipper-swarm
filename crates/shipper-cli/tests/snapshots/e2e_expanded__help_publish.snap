@@ -28,7 +28,7 @@ EXAMPLES:
     # Publish the whole workspace to crates.io:
     shipper publish
 
-    # Publish a subset, allowing a dirty git tree (local rehearsal):
+    # Live upload of a subset, allowing a dirty git tree:
     shipper publish --package shipper-core --allow-dirty
 
 

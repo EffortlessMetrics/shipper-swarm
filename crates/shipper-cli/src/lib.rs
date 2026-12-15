@@ -325,26 +325,58 @@ const ADVANCED_RELEASE_ARG_IDS: &[&str] = &[
     "rehearsal_smoke_install",
 ];
 
-// Subcommands whose help should not advertise publish/resume control
-// flags. These commands either read nothing (`ci`, `completion`,
-// `config`, `status`) or only touch `state_dir` (`clean`, `inspect-*`), so
-// listing `--retry-jitter`, `--webhook-secret`, or `--max-concurrent` under
-// them is pure noise. Release-execution commands (publish, resume,
-// preflight, rehearse) keep the full list, because those flags apply there.
-const NON_EXECUTING_HELP_SUBCOMMANDS: &[&str] = &[
-    "plan",
-    "doctor",
-    "ci",
-    "clean",
-    "config",
-    "completion",
-    "inspect-events",
-    "inspect-receipt",
-    "plan-yank",
-    "fix-forward",
-    "status",
-];
-const DOCTOR_HELP_HIDDEN_ARG_IDS: &[&str] = &["verbose"];
+// Global flags stay parseable for wrappers. Limit their visibility to relevant
+// controls at each level, including the inherited flags under config and ci.
+fn secondary_help(command: Command) -> Command {
+    let options: &[&str] = match command.get_name() {
+        "completion" => &[],
+        "config" => &["quiet", "allow_loopback"],
+        "ci" => &["config", "manifest_path", "state_dir", "allow_loopback"],
+        "yank" => &["output_lines", "quiet"],
+        "remediate" => &["output_lines", "format", "quiet"],
+        "clean" => &["force", "format", "quiet"],
+        "inspect-events" | "inspect-receipt" | "plan-yank" | "fix-forward" => &["format", "quiet"],
+        "rehearse" => &[
+            "api_base",
+            "packages",
+            "output_lines",
+            "allow_dirty",
+            "no_verify",
+            "force",
+            "lock_timeout",
+            "registries",
+            "rehearsal_registry",
+            "rehearsal_smoke_install",
+            "quiet",
+        ],
+        _ => return command,
+    };
+    let workspace = !matches!(command.get_name(), "completion" | "config" | "ci");
+    let rehearsal = command.get_name() == "rehearse";
+    let filter = |cmd: Command| {
+        let init = cmd.get_name() == "init";
+        cmd.mut_args(|arg| {
+            if !arg.is_global_set() {
+                return arg;
+            }
+            let id = arg.get_id().as_str();
+            let common = workspace
+                && matches!(
+                    id,
+                    "config" | "manifest_path" | "registry" | "allow_loopback" | "state_dir"
+                );
+            if rehearsal && id == "registries" {
+                return arg
+                    .help("Select the catalog entry named by --rehearsal-registry")
+                    .long_help(None);
+            }
+            let visible = common || options.contains(&id) && !(init && id == "allow_loopback");
+            arg.hide(!visible)
+        })
+    };
+    filter(command).mut_subcommands(filter)
+}
+
 const ENCRYPTION_ARG_IDS: &[&str] = &["encrypt", "encrypt_passphrase"];
 
 fn cli_command() -> Command {
@@ -353,22 +385,22 @@ fn cli_command() -> Command {
 
     let mut command = hide_args_from_help(command, ADVANCED_RELEASE_ARG_IDS);
     command = hide_args_from_help(command, ENCRYPTION_ARG_IDS);
-    for subcommand in NON_EXECUTING_HELP_SUBCOMMANDS {
-        command = command.mut_subcommand(*subcommand, |subcommand_args| {
-            let subcommand_args = hide_args_from_help(subcommand_args, ADVANCED_RELEASE_ARG_IDS);
-            let subcommand_args = if *subcommand == "status" {
-                subcommand_args
+    for subcommand in ["plan", "doctor", "status"] {
+        command = command.mut_subcommand(subcommand, |cmd| {
+            let cmd = hide_args_from_help(cmd, ADVANCED_RELEASE_ARG_IDS);
+            let cmd = if subcommand == "status" {
+                cmd
             } else {
-                hide_args_from_help(subcommand_args, ENCRYPTION_ARG_IDS)
+                hide_args_from_help(cmd, ENCRYPTION_ARG_IDS)
             };
-            if *subcommand == "doctor" {
-                hide_args_from_help(subcommand_args, DOCTOR_HELP_HIDDEN_ARG_IDS)
+            if subcommand == "doctor" {
+                hide_args_from_help(cmd, &["verbose"])
             } else {
-                subcommand_args
+                cmd
             }
         });
     }
-    command
+    command.mut_subcommands(secondary_help)
 }
 
 fn hide_args_from_help(command: Command, hidden_ids: &[&str]) -> Command {
@@ -674,7 +706,7 @@ EXAMPLES:
     # Publish the whole workspace to crates.io:
     shipper publish
 
-    # Publish a subset, allowing a dirty git tree (local rehearsal):
+    # Live upload of a subset, allowing a dirty git tree:
     shipper publish --package shipper-core --allow-dirty
 ")]
     Publish,
@@ -703,9 +735,9 @@ admission.
     shipper resume --force-resume
 ")]
     Resume,
-    /// Rehearse a release against an alternate registry.
+    /// Publish and check the plan on an alternate rehearsal registry.
     #[command(long_about = "\
-Rehearse a release against an alternate registry.
+Make real uploads to an alternate registry and check visibility there.
 
 Publishes every crate in the plan to the registry named by
 `--rehearsal-registry` (or `[rehearsal] registry = \"...\"` in
@@ -724,6 +756,12 @@ of a remote registry.
 
 When a rehearsal registry is configured, live publish later enforces the
 recorded `rehearsal.json` gate unless `--skip-rehearsal` is used.
+If rehearsal fails, inspect `events.jsonl` and the alternate registry before
+making another upload. The command prints a text summary.
+
+EXAMPLES:
+    # After configuring Cargo and Shipper for the isolated registry:
+    shipper rehearse --registries rehearsal --rehearsal-registry rehearsal
 ")]
     Rehearse,
     /// Compare local workspace versions to the registry.
@@ -827,7 +865,7 @@ EXAMPLES:
     #[command(
         subcommand,
         long_about = "\
-Print a ready-to-paste CI configuration snippet for a supported platform.
+Print a CI snippet to stdout for review. No workflow is installed or run.
 
 GitHub Actions output is a YAML step sequence for a fresh, approved publish
 and an unconditional upload of hidden Shipper evidence. Insert it under
@@ -838,7 +876,7 @@ refuse to treat existing state as permission to publish again.
 Use a literal checkout-relative `--state-dir`; spaces are supported. The
 Cargo workspace must be at the checkout root. The snippet does not copy
 generator-side manifest paths, registry selections or other runtime flags.
-Other providers retain their platform-specific starting configurations.
+For other providers, review runner paths, credentials and triggers before use.
 
 The output is printed to stdout. Install Shipper and run plan and
 `preflight --preflight-only` before the GitHub publish steps. For a complete
@@ -855,45 +893,48 @@ EXAMPLES:
 "
     )]
     Ci(CiCommands),
-    /// Clean state files (state.json, receipt.json, events.jsonl, preflight-only-*.events.jsonl).
+    /// Delete local run evidence in the state directory and its immediate subdirectories.
     #[command(long_about = "\
-Delete the run artifacts under `state_dir` (default `.shipper`).
-Keep sparse-index data and guard files, including in a registry named `cache`.
+Delete local run evidence without prompting. Archive it first.
 
-Removes `state.json`, `receipt.json`, `events.jsonl`, and any
-`preflight-only-*.events.jsonl` sidecars. This discards the authoritative
-event log for the run, so treat it as destructive: clean when you are
-deliberately starting a fresh plan, not to work around a failed publish
-(use `shipper resume` for that).
+Clean visits the state directory (default `.shipper`) and every immediate
+subdirectory. It removes state.json, events.jsonl, preflight-only-*.events.jsonl,
+receipt.json and reconciliation.json. It keeps sparse-index data, guard files,
+rehearsal.json and remediation-plan.json.
+
+An active writer or retained process cleanup hold blocks deletion even with
+`--force`. For an interrupted release, preserve the directory and check
+`shipper status --durable` with the same plan and registry before taking action.
 
 EXAMPLES:
-    # Start a fresh plan after an abandoned run:
-    shipper clean
-
-    # Clear resumable state but keep the audit receipt:
+    # After archiving and resolving the run, keep both summary files:
     shipper clean --keep-receipt
 ")]
     Clean {
-        /// Keep receipt.json (remove state.json and all event logs only)
+        /// Preserve receipt.json and reconciliation.json. Event logs are still deleted.
         #[arg(long)]
         keep_receipt: bool,
     },
-    /// Yank a crate@version from the registry — containment, not undo.
-    ///
-    /// `cargo yank` marks a specific version as not-installable for NEW
-    /// dependency resolves. Existing lockfile pins and already-downloaded
-    /// copies are unaffected. See
-    /// [cargo yank docs](https://doc.rust-lang.org/cargo/commands/cargo-yank.html).
-    ///
-    /// Part of [#98 Remediate](https://github.com/EffortlessMetrics/shipper/issues/98).
-    /// Follow-on commands (`shipper plan-yank`, `shipper fix-forward`)
-    /// compose this primitive into reverse-topological containment and
-    /// fix-forward plans.
-    ///
-    /// Uses the selected workspace and single configured registry. Select a
-    /// registry with `--registry`; multi-registry selectors are unsupported.
-    /// A reviewed plan must name that same registry. Relative state paths are
-    /// resolved from the selected workspace, including with `--manifest-path`.
+    /// Yank one crate version or execute a reviewed yank plan.
+    #[command(long_about = "\
+Run Cargo yanks on one registry. This changes which versions new installs
+can resolve. Existing lockfiles and downloaded copies remain valid.
+
+Confirm the exact registry, packages, versions and authority before running.
+There is no confirmation prompt. Supply a non-sensitive reason for a single
+yank or a reviewed JSON file from `shipper plan-yank` for `--plan`. The plan
+must name the selected registry. Configure that registry in Cargo for the
+selected workspace. Changing an API URL alone cannot redirect Cargo.
+
+Results go to stderr and `<state-dir>/events.jsonl`. On failure, check the
+registry and retained events before any further action. Never replay a plan
+blindly. See docs/how-to/remediate-a-compromised-release.md.
+
+EXAMPLES:
+    # Choose ONE approved action. Both examples change the registry.
+    shipper yank --registry private --crate core-lib --version 0.2.0 --reason INC-42
+    shipper yank --registry private --plan yank-plan.json
+")]
     Yank {
         /// Name of the crate to yank (e.g., `shipper-types`). Required
         /// unless `--plan` is supplied.
@@ -908,116 +949,100 @@ EXAMPLES:
             conflicts_with = "plan"
         )]
         version: Option<String>,
-        /// Operator-supplied reason. Required unless `--plan` is supplied.
-        /// Recorded in the event log, audit trails, and any future
-        /// receipts that reference this yank.
-        ///
-        /// Example: `"CVE-2026-0001 disclosed; containing while patch
-        /// released"`.
+        /// Non-sensitive reason to log with the event. Required unless using `--plan`.
         #[arg(long, conflicts_with = "plan")]
         reason: Option<String>,
-        /// Also mark the crate's existing receipt entry as compromised.
-        /// Ignored in `--plan` mode (plan execution already
-        /// carries per-entry reasons from the planning step).
+        /// After a single successful yank, mark the matching receipt entry compromised.
+        /// Ignored in plan mode.
         #[arg(long)]
         mark_compromised: bool,
-        /// **Plan execution mode.** Path to a yank plan JSON
-        /// file (the `--format json` output of `shipper plan-yank`).
-        /// Walks the plan's entries in order, invoking `cargo yank` for
-        /// each. Mutually exclusive with `--crate` / `--version` /
-        /// `--reason`.
+        /// Execute a reviewed `plan-yank --format json` file in order until the first failure.
         #[arg(long, value_name = "PATH")]
         plan: Option<PathBuf>,
     },
-    /// Generate a reverse-topological yank plan from a receipt.
-    ///
-    /// Reads a prior `receipt.json` and emits the order in which to yank
-    /// the released crates — dependents first, dependencies last — so
-    /// downstream consumers stop resolving against the bad version before
-    /// the bad version itself is pulled. Output is either human-readable
-    /// `shipper yank ...` lines or structured JSON for scripting.
-    ///
-    /// **Planning only.** This command does NOT execute yanks. Pipe the
-    /// output through `sh`, or consume the JSON, once you've reviewed it.
-    /// `shipper fix-forward` will wrap execution.
+    /// Plan yanks from a receipt, dependents first. No registry changes.
+    #[command(long_about = "\
+Plan yanks from a receipt without executing them or changing release evidence.
+
+Use the matching workspace and registry. By default all published entries are
+listed, dependents first. Numbered text is for review only. Never pipe it into
+a shell. For execution, save the JSON to a new file. Review the registry,
+versions, order and reasons before using `shipper yank --plan` with the same
+registry. That separate command executes without prompting. `fix-forward` only
+suggests successor versions.
+
+EXAMPLES:
+    # Review affected entries using the current workspace graph:
+    shipper plan-yank --registry private --starting-crate core-lib
+
+    # Save the plan for review (choose an unused output path):
+    shipper plan-yank --registry private --starting-crate core-lib --reason INC-42 --format json > yank-plan.json
+")]
     PlanYank {
         /// Path to the receipt to derive the plan from. Defaults to
         /// `<state_dir>/receipt.json` when omitted.
         #[arg(long, value_name = "PATH")]
         from_receipt: Option<PathBuf>,
-        /// Restrict the plan to packages whose receipt carries a
-        /// `compromised_at` marker. Without this, every `Published`
-        /// package is included (full rollback). Mutually exclusive
-        /// with `--starting-crate`.
+        /// Include only receipt entries marked compromised.
         #[arg(long, conflicts_with = "starting_crate")]
         compromised_only: bool,
-        /// **Graph mode.** Given a specific broken crate
-        /// name, walk the workspace's dependency graph to find every
-        /// crate that transitively depends on it, and emit a yank
-        /// plan covering only that affected chain (not a full
-        /// rollback). Resolves the graph from the current workspace's
-        /// `Cargo.toml` metadata — the receipt supplies the versions
-        /// and Published-state filter.
+        /// Include published entries for this crate and its transitive dependents
+        /// using the current workspace graph and the receipt's versions.
         #[arg(long, value_name = "CRATE")]
         starting_crate: Option<String>,
-        /// Per-entry reason to embed in the yank plan (applied to
-        /// every entry). If omitted, each entry's reason falls back
-        /// to its receipt-level `compromised_by` field (if set).
+        /// Set a non-sensitive reason on every entry. Defaults to each receipt
+        /// entry's `compromised_by` value when present.
         #[arg(long, value_name = "REASON")]
         reason: Option<String>,
     },
-    /// Generate a fix-forward supersession plan from a compromised
-    /// receipt.
-    ///
-    /// Reads a prior `receipt.json`, finds packages whose receipt entry
-    /// carries a `compromised_at` marker (populated by
-    /// `shipper yank ... --mark-compromised`), and prints an ordered
-    /// list of successor versions to publish. Dependencies go first
-    /// (opposite of plan-yank) so downstream consumers can upgrade to a
-    /// clean chain on `cargo update`.
-    ///
-    /// **Planning only.** This command does NOT edit Cargo.toml or
-    /// invoke publish — that's operator territory. It prints the
-    /// steps, you execute them.
-    #[command(name = "fix-forward")]
+    /// Suggest successor versions for compromised packages. Planning only.
+    #[command(
+        name = "fix-forward",
+        long_about = "\
+Suggest successor versions for published receipt entries marked compromised.
+
+Use the matching workspace and receipt. The suggestions are placeholders in
+dependency order. Choose the actual versions and review a fresh release plan
+separately. This command never edits manifests, yanks or publishes.
+
+After `remediate --execute-plan`, read `fix_forward_suggestions` in the reviewed
+remediation-plan.json. Executing that plan leaves the receipt unchanged.
+
+EXAMPLES:
+    shipper fix-forward --from-receipt .shipper/receipt.json
+    shipper fix-forward --format json
+"
+    )]
     FixForward {
         /// Path to the compromised receipt. Defaults to
         /// `<state_dir>/receipt.json` when omitted.
         #[arg(long, value_name = "PATH")]
         from_receipt: Option<PathBuf>,
     },
-    /// Generate or execute a receipt-driven remediation plan.
-    ///
-    /// In `--dry-run` mode, reads a prior `receipt.json`, targets a
-    /// specific bad crate version, computes the affected reverse-topological
-    /// yank order and publish-directional fix-forward suggestions, then
-    /// writes `<state_dir>/remediation-plan.json` for operator review.
-    ///
-    /// In `--execute-plan` mode, reads a reviewed remediation plan and invokes
-    /// only the containment yanks in the recorded order. It does not edit
-    /// manifests or publish fix-forward successors.
+    /// Write a remediation plan or execute its reviewed yanks.
     #[command(
         name = "remediate",
         long_about = "\
-Generate or execute a receipt-driven remediation plan.
+Plan containment and successor versions, or execute the reviewed yanks.
 
-In `--dry-run` mode, reads a prior `receipt.json`, targets a specific bad
-crate version, computes the affected reverse-topological yank order and
-publish-directional fix-forward suggestions, then writes
-`<state-dir>/remediation-plan.json` for operator review and agent consumption.
+`--dry-run` uses the receipt and current workspace graph. It writes
+`<state-dir>/remediation-plan.json` for review without changing the registry.
+Use `--format json` to also print that plan as JSON.
 
-In `--execute-plan` mode, consumes that reviewed artifact and executes only the
-recorded containment yanks. It does NOT edit manifests or publish fix-forward
-successors.
+`--execute-plan` runs the yanks in that file without prompting. Confirm the
+registry, versions and order first. Select the same single registry as the
+plan. Execution is text only and stops on the first failure. Check the registry
+and `<state-dir>/events.jsonl` before taking further action.
 
-Execution uses the selected workspace and single configured registry. Use
-`--registry` to select a target; multi-registry selectors are unsupported.
-The reviewed plan must name that same registry. Relative state paths are
-resolved from the selected workspace, including with `--manifest-path`.
+Neither mode edits manifests or publishes successors. See
+docs/how-to/remediate-a-compromised-release.md.
 
 EXAMPLES:
-    shipper remediate --dry-run --from-receipt .shipper/receipt.json --crate bad-crate --target-version 0.4.0 --reason \"CVE-2026-0001\"
-    shipper remediate --execute-plan .shipper/remediation-plan.json
+    # With a matching receipt in .shipper, generate a local plan:
+    shipper remediate --registry private --dry-run --crate core-lib --target-version 0.2.0 --reason INC-42
+
+    # Only after approval of that file for the private registry:
+    shipper remediate --registry private --execute-plan .shipper/remediation-plan.json
 "
     )]
     Remediate {
@@ -1041,7 +1066,7 @@ EXAMPLES:
             conflicts_with = "execute_plan"
         )]
         target_version: Option<String>,
-        /// Operator-supplied reason recorded in the artifact and command list.
+        /// Incident reference. The saved plan redacts this value.
         #[arg(
             long,
             value_name = "REASON",
@@ -1049,8 +1074,7 @@ EXAMPLES:
             conflicts_with = "execute_plan"
         )]
         reason: Option<String>,
-        /// Required for now: generate the remediation artifact without
-        /// executing yanks, editing manifests, or publishing successors.
+        /// Write a plan for review without executing it.
         #[arg(long, conflicts_with = "execute_plan")]
         dry_run: bool,
         /// Execute a reviewed remediation plan artifact. Runs only the
@@ -1058,25 +1082,26 @@ EXAMPLES:
         #[arg(long = "execute-plan", value_name = "PATH")]
         execute_plan: Option<PathBuf>,
     },
-    /// Configuration file management.
+    /// Create or validate a configuration file without a workspace.
     #[command(
         subcommand,
         long_about = "\
 Create and check the `.shipper.toml` configuration file.
 
 Config values set defaults for policy, verification, readiness, retry,
-locking, and registry selection; CLI flags always override them. Both
-subcommands work on a file path and do not need a loadable workspace.
+locking, and registry selection. Both subcommands use paths relative to the
+current directory and work without a Cargo workspace. Init requires an unused
+path in an existing directory. Use `--quiet` to omit success messages.
 
 EXAMPLES:
     # Write a documented default config to .shipper.toml:
     shipper config init
 
     # Write it somewhere else:
-    shipper config init --output config/shipper.toml
+    shipper config init --output release.toml
 
     # Check an existing config before a release:
-    shipper config validate --path .shipper.toml
+    shipper config validate --path release.toml
 "
     )]
     Config(ConfigCommands),
@@ -1084,16 +1109,13 @@ EXAMPLES:
     #[command(long_about = "\
 Generate a shell completion script on stdout.
 
-Supported shells: bash, elvish, fish, powershell, zsh. The script is
-printed, never installed — redirect it to wherever your shell loads
-completions from.
+The script is written even with `--quiet`. No workspace is needed. Review
+the script before installing it in your shell's completion directory.
 
 EXAMPLES:
-    # Bash, for the current user:
-    shipper completion bash > ~/.local/share/bash-completion/completions/shipper
-
-    # Zsh, into a directory already on $fpath:
-    shipper completion zsh > \"${fpath[1]}/_shipper\"
+    # Preview Bash completions or save Zsh completions in a new file:
+    shipper completion bash
+    shipper completion zsh > _shipper
 ")]
     Completion {
         /// Shell to generate completions for.
@@ -1105,28 +1127,33 @@ EXAMPLES:
 #[derive(Subcommand, Debug)]
 enum CiCommands {
     /// Print fresh-publish GitHub Actions steps for jobs.publish.steps.
-    #[command(name = "github-actions")]
+    #[command(
+        name = "github-actions",
+        after_help = "Example: shipper ci github-actions > shipper-release-steps.yml"
+    )]
     GitHubActions,
     /// Print GitLab CI workflow snippet.
-    #[command(name = "gitlab")]
+    #[command(name = "gitlab", after_help = "Example: shipper ci gitlab")]
     GitLab,
     /// Print CircleCI workflow snippet.
-    #[command(name = "circleci")]
+    #[command(name = "circleci", after_help = "Example: shipper ci circleci")]
     CircleCI,
     /// Print Azure DevOps pipeline snippet.
-    #[command(name = "azure-devops")]
+    #[command(name = "azure-devops", after_help = "Example: shipper ci azure-devops")]
     AzureDevOps,
 }
 
 #[derive(Subcommand, Debug, Clone)]
 enum ConfigCommands {
-    /// Create a new .shipper.toml configuration file; refuse existing paths.
+    /// Create a new configuration file. Existing paths are preserved.
+    #[command(after_help = "Example: shipper config init -o release.toml")]
     Init {
         /// Output path for the new configuration file (must not exist)
         #[arg(short, long, default_value = ".shipper.toml")]
         output: PathBuf,
     },
-    /// Validate a configuration file.
+    /// Check an existing configuration file without changing it.
+    #[command(after_help = "Example: shipper config validate -p release.toml")]
     Validate {
         /// Path to the configuration file to validate (default: .shipper.toml)
         #[arg(short, long, default_value = ".shipper.toml")]

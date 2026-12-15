@@ -265,6 +265,7 @@ pub fn render_text(plan: &RemediationPlan, artifact_path: &Path) -> String {
     let mut out = String::new();
     out.push_str("Remediation dry-run plan\n");
     out.push_str(&format!("artifact: {}\n", artifact_path.display()));
+    out.push_str(&format!("registry: {}\n", plan.registry));
     out.push_str(&format!(
         "target: {}@{}\n",
         plan.target.crate_name, plan.target.version
@@ -272,12 +273,7 @@ pub fn render_text(plan: &RemediationPlan, artifact_path: &Path) -> String {
     out.push_str(&format!("reason: {}\n", plan.target.reason));
     out.push_str("\nYank order:\n");
     for (idx, step) in plan.yank_order.iter().enumerate() {
-        out.push_str(&format!(
-            "  {}. shipper yank --crate {} --version {} --reason <recorded>\n",
-            idx + 1,
-            step.name,
-            step.version
-        ));
+        out.push_str(&format!("  {}. {}@{}\n", idx + 1, step.name, step.version));
     }
     out.push_str("\nFix-forward suggestions:\n");
     for (idx, step) in plan.fix_forward_suggestions.iter().enumerate() {
@@ -290,6 +286,7 @@ pub fn render_text(plan: &RemediationPlan, artifact_path: &Path) -> String {
         ));
     }
     out.push_str("\nNo yanks, manifest edits, or publishes were executed.\n");
+    out.push_str("Review the saved plan and registry before approving containment.\n");
     out
 }
 

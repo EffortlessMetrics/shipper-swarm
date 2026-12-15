@@ -2,11 +2,19 @@
 source: crates/shipper-cli/tests/e2e_expanded.rs
 expression: normalize_stderr(&stdout)
 ---
-Generate a fix-forward supersession plan from a compromised receipt.
+Suggest successor versions for published receipt entries marked compromised.
 
-Reads a prior `receipt.json`, finds packages whose receipt entry carries a `compromised_at` marker (populated by `shipper yank ... --mark-compromised`), and prints an ordered list of successor versions to publish. Dependencies go first (opposite of plan-yank) so downstream consumers can upgrade to a clean chain on `cargo update`.
+Use the matching workspace and receipt. The suggestions are placeholders in
+dependency order. Choose the actual versions and review a fresh release plan
+separately. This command never edits manifests, yanks or publishes.
 
-**Planning only.** This command does NOT edit Cargo.toml or invoke publish — that's operator territory. It prints the steps, you execute them.
+After `remediate --execute-plan`, read `fix_forward_suggestions` in the reviewed
+remediation-plan.json. Executing that plan leaves the receipt unchanged.
+
+EXAMPLES:
+    shipper fix-forward --from-receipt .shipper/receipt.json
+    shipper fix-forward --format json
+
 
 Usage: shipper-cli fix-forward [OPTIONS]
 
@@ -25,14 +33,8 @@ Options:
       --registry <REGISTRY>
           Cargo registry name (default: crates-io)
 
-      --api-base <API_BASE>
-          Registry API base URL (default: <https://crates.io>)
-
       --allow-loopback
           Permit loopback HTTP for an explicitly configured local test or rehearsal registry. Does not permit private-network destinations
-
-      --package <PACKAGES>
-          Restrict to specific packages (repeatable). If omitted, publishes all publishable workspace members
 
       --state-dir <STATE_DIR>
           Directory for shipper state and receipts (default: .shipper)
@@ -42,9 +44,6 @@ Options:
           
           [default: text]
           [possible values: text, json]
-
-      --verbose
-          Show detailed dependency analysis for plan command
 
   -q, --quiet
           Suppress informational output

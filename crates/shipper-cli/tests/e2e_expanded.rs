@@ -15,6 +15,9 @@ use tiny_http::{Header, Response, Server, StatusCode};
 #[path = "e2e_expanded/containment_context.rs"]
 mod containment_context;
 
+#[path = "e2e_expanded/secondary_examples.rs"]
+mod secondary_examples;
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------

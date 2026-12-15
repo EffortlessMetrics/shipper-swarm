@@ -2,11 +2,22 @@
 source: crates/shipper-cli/tests/e2e_expanded.rs
 expression: normalize_stderr(&stdout)
 ---
-Generate a reverse-topological yank plan from a receipt.
+Plan yanks from a receipt without executing them or changing release evidence.
 
-Reads a prior `receipt.json` and emits the order in which to yank the released crates — dependents first, dependencies last — so downstream consumers stop resolving against the bad version before the bad version itself is pulled. Output is either human-readable `shipper yank ...` lines or structured JSON for scripting.
+Use the matching workspace and registry. By default all published entries are
+listed, dependents first. Numbered text is for review only. Never pipe it into
+a shell. For execution, save the JSON to a new file. Review the registry,
+versions, order and reasons before using `shipper yank --plan` with the same
+registry. That separate command executes without prompting. `fix-forward` only
+suggests successor versions.
 
-**Planning only.** This command does NOT execute yanks. Pipe the output through `sh`, or consume the JSON, once you've reviewed it. `shipper fix-forward` will wrap execution.
+EXAMPLES:
+    # Review affected entries using the current workspace graph:
+    shipper plan-yank --registry private --starting-crate core-lib
+
+    # Save the plan for review (choose an unused output path):
+    shipper plan-yank --registry private --starting-crate core-lib --reason INC-42 --format json > yank-plan.json
+
 
 Usage: shipper-cli plan-yank [OPTIONS]
 
@@ -15,7 +26,7 @@ Options:
           Path to the receipt to derive the plan from. Defaults to `<state_dir>/receipt.json` when omitted
 
       --compromised-only
-          Restrict the plan to packages whose receipt carries a `compromised_at` marker. Without this, every `Published` package is included (full rollback). Mutually exclusive with `--starting-crate`
+          Include only receipt entries marked compromised
 
       --config <CONFIG>
           Path to a custom configuration file (.shipper.toml)
@@ -26,22 +37,16 @@ Options:
           [default: Cargo.toml]
 
       --starting-crate <CRATE>
-          **Graph mode.** Given a specific broken crate name, walk the workspace's dependency graph to find every crate that transitively depends on it, and emit a yank plan covering only that affected chain (not a full rollback). Resolves the graph from the current workspace's `Cargo.toml` metadata — the receipt supplies the versions and Published-state filter
+          Include published entries for this crate and its transitive dependents using the current workspace graph and the receipt's versions
 
       --reason <REASON>
-          Per-entry reason to embed in the yank plan (applied to every entry). If omitted, each entry's reason falls back to its receipt-level `compromised_by` field (if set)
+          Set a non-sensitive reason on every entry. Defaults to each receipt entry's `compromised_by` value when present
 
       --registry <REGISTRY>
           Cargo registry name (default: crates-io)
 
-      --api-base <API_BASE>
-          Registry API base URL (default: <https://crates.io>)
-
       --allow-loopback
           Permit loopback HTTP for an explicitly configured local test or rehearsal registry. Does not permit private-network destinations
-
-      --package <PACKAGES>
-          Restrict to specific packages (repeatable). If omitted, publishes all publishable workspace members
 
       --state-dir <STATE_DIR>
           Directory for shipper state and receipts (default: .shipper)
@@ -51,9 +56,6 @@ Options:
           
           [default: text]
           [possible values: text, json]
-
-      --verbose
-          Show detailed dependency analysis for plan command
 
   -q, --quiet
           Suppress informational output

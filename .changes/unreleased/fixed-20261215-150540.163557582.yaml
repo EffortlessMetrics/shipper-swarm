@@ -1,0 +1,6 @@
+kind: fixed
+body: Clarify which Shipper commands change registries or delete evidence. Replace shell-like yank instructions with review lists, explain successor placeholders, and focus command help on useful options.
+time: 2026-12-15T15:05:40.163557582-05:00
+custom:
+    Audience: Operators
+    Importance: Detailed

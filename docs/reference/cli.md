@@ -115,10 +115,10 @@ effect; a receipt replaced for another registry is preserved and not amended.
 
 `yank` and `remediate --execute-plan` support `--format text` only. They reject
 `--format json` with usage exit `2` before workspace discovery, evidence writes,
-or Cargo. The existing remediation dry-run JSON output is unchanged. The broader
-secondary-command format contract is tracked in
-[#277](https://github.com/EffortlessMetrics/shipper-swarm/issues/277); containment
-execution does not define another JSON result envelope.
+or Cargo. Use `remediate --dry-run --format json` for a reviewable plan.
+Yank execution starts without prompting. Confirm the registry, package
+versions and order **before** invoking it. See the
+[containment guide](../how-to/remediate-a-compromised-release.md).
 
 ## Commands at a glance
 
@@ -129,20 +129,48 @@ execution does not define another JSON result envelope.
 | `shipper preflight --preflight-only` | Run a standalone assessment | Writes a separate session event log |
 | `shipper publish` | Publish missing workspace versions; skip already-published `name@version` pairs | Yes |
 | `shipper resume` | Continue from the last persisted state | Yes |
-| `shipper rehearse` | Publish the plan to an alternate registry and verify it there | Yes (`rehearsal.json`, events) |
-| `shipper status` | Compare local versions to the registry; `--watch` and `--durable` are separate local-evidence modes | No |
-| `shipper doctor` | Environment / auth / connectivity diagnostics | No retained state (disposable directory-access probe) |
-| `shipper inspect-events` | View the event log | No |
-| `shipper inspect-receipt` | View the end-of-run receipt | No |
-| `shipper clean` | Clean run evidence in the state directory and immediate registry directories. Retain sparse-index data and guard files. | Yes (destructive) |
-| `shipper yank` | Yank one `crate@version`, or execute a reviewed yank plan — containment, not undo | Yes (events; registry-mutating) |
-| `shipper plan-yank` | Generate a reverse-topological yank plan from a receipt | No (prints the plan) |
-| `shipper fix-forward` | Generate a supersession plan from a receipt marked compromised | No (prints the plan) |
-| `shipper remediate` | Generate or execute a receipt-driven remediation plan | Yes (`remediation-plan.json`; `--execute-plan` yanks) |
-| `shipper config init` | Create a default `.shipper.toml`; refuse an existing output path | No |
-| `shipper config validate` | Validate an existing config | No |
-| `shipper completion <shell>` | Generate shell completion scripts | No |
-| `shipper ci <platform>` | Print a CI workflow template | No |
+| `shipper status` | Compare local versions to the registry. `--watch` and `--durable` read local evidence. | No |
+| `shipper doctor` | Environment, auth and connectivity diagnostics | No retained state (disposable directory-access probe) |
+
+### Operator commands and output
+
+Check the exit status even when stdout contains useful data. These commands
+exit `0` on success, `1` on an operational error and `2` on a usage error
+detected by the argument parser. Blocking diagnostics go to stderr.
+`--quiet` keeps requested data, generated files on stdout and essential errors.
+Only use `--format json` where the table names a JSON result.
+
+| Command | Inputs and effects | Output and next action |
+|---|---|---|
+| `config init` / `config validate` | No workspace required. Init creates a new file. Validate reads an existing file. | Text confirmation unless quiet. Check the same path after creation. |
+| `completion <shell>` | No workspace required. Prints a script without installing it. | Shell source on stdout. Review it before installing. |
+| `ci <platform>` | Can run without a plan. Reads available workspace settings. No workflow is installed. | YAML on stdout. [Insert GitHub steps](../how-to/run-in-github-actions.md) under `jobs.publish.steps`. Check paths and triggers for other providers. |
+| `rehearse` | Real uploads to a separately configured registry. Writes events and a `rehearsal.json` gate on completion. | Text summary even in quiet mode. Check the alternate registry and journal if the run stops. |
+| `inspect-events` / `inspect-receipt` | Read retained evidence. An absolute state path works without a checkout. | Text, or JSON Lines for events and one JSON document for a receipt. Keep the workspace warning on stderr. |
+| `plan-yank` | Reads a receipt. `--starting-crate` also uses the current dependency graph. No yanks. | Review list or `shipper.plan_yank.v1` JSON. Review the saved JSON before `yank --plan`. |
+| `fix-forward` | Reads published entries marked compromised. No manifest changes or uploads. | Suggestions or `shipper.fix_forward.v1` JSON. Select real successor versions separately. |
+| `remediate --dry-run` | Reads a receipt and the workspace graph. Writes `remediation-plan.json` under the selected state directory. | Review text or `shipper.remediation_plan.v1` JSON. Check the affected packages and registry. |
+| `yank` / `remediate --execute-plan` | Requires Cargo authority for one registry. Runs real yanks, records events and can amend a receipt with a direct `yank --mark-compromised`. | Text diagnostics on stderr. Quiet suppresses progress. Check registry state and retained events after any failure. |
+| `clean` | Deletes run evidence from the state directory and its immediate subdirectories without prompting. | Text report or `shipper.clean.v1` JSON. Archive and resolve the run first. |
+
+For commands that load the workspace, Cargo metadata can still update
+`Cargo.lock`. Planning does not change Shipper's release journal.
+
+### Cleanup boundaries
+
+`shipper clean` deletes `state.json`, `events.jsonl`, standalone
+`preflight-only-*.events.jsonl` logs, `receipt.json` and `reconciliation.json`.
+`--keep-receipt` retains the last two files. **It still deletes the journal**,
+so it cannot preserve the evidence needed to resume. Guard files, sparse-index
+data, `rehearsal.json` and `remediation-plan.json` stay in place.
+
+Check the selected directory and each immediate subdirectory, including
+`cache`. Clean reserves all of them before deleting evidence. A live owner
+or an incomplete process cleanup hold blocks deletion even with `--force`.
+For interrupted work, keep the evidence and use `status --durable` with the
+matching plan, registry and state path. Never clear evidence to bypass a hold.
+
+### Configuration paths
 
 `config init` and `config validate` use `.shipper.toml` in the current
 directory by default. To work on a separate file, use the same path for
@@ -157,6 +185,8 @@ Both commands accept `-q` / `--quiet` to omit the success message.
 Initialization still creates the file and refuses to overwrite an existing
 path, even with `--force`. Failures exit nonzero and print diagnostics to
 stderr, including in quiet mode.
+
+### Rehearsal target
 
 `shipper rehearse` requires the rehearsal catalog entry to have a different
 name and a distinct normalized API/index authority from the live target. It
