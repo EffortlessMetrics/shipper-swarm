@@ -1,38 +1,32 @@
 # shipper-webhook
 
-Build Shipper notifications and deliver them as generic JSON, Slack or
-Discord payloads. Use the builders to inspect a message without making
-a network request.
+Send Generic, Slack or Discord notifications from Rust. The crate handles HTTP
+transport, payload rendering and optional HMAC-SHA256 signing. It re-exports
+`WebhookConfig` and `WebhookType` from `shipper-types`.
 
-## Preview a success notification
+```rust,no_run
+use shipper_webhook::{WebhookConfig, publish_success_payload, send_webhook};
 
-```rust
-use shipper_webhook::publish_success_payload;
-
-let payload = publish_success_payload("demo", "1.2.3", "staging");
-assert!(payload.success);
-assert_eq!(payload.package.as_deref(), Some("demo"));
-assert_eq!(payload.version.as_deref(), Some("1.2.3"));
-assert_eq!(payload.registry.as_deref(), Some("staging"));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = WebhookConfig {
+        url: std::env::var("MY_WEBHOOK_URL")?,
+        ..Default::default()
+    };
+    let message = publish_success_payload("my-cli", "1.0.0", "staging");
+    send_webhook(&config, &message)?;
+    Ok(())
+}
 ```
 
-## Delivery
+Use `send_webhook_async` in async code. Each function waits for one request
+and reports HTTP success or a sanitized error. `delivery_is_uncertain` flags
+errors such as timeouts where the receiver may have acted already.
+Keep private URLs, signing secrets and sensitive message content out of logs.
 
-`send_webhook` blocks the caller. `send_webhook_async` returns a future
-that the caller must await. Both take a `WebhookConfig` and a payload.
-The default timeout is 30 seconds. A nonblank signing secret adds an
-`X-Hub-Signature-256` header. Keep endpoint URLs, signing secrets and
-sensitive error text out of shared logs.
+Shipper's publishing engine owns [queueing, shutdown and delivery
+reports](https://github.com/EffortlessMetrics/shipper/blob/main/docs/reference/webhook-delivery.md).
+A failed notification never authorizes another package upload.
 
-In Shipper, an empty URL disables notifications. Treat a notification as
-best effort and use retained release evidence to check publication status.
-The configuration values `WebhookConfig` and `WebhookType` are defined in
-`shipper_types::webhook` and re-exported by this crate.
-
-## Development
-
-From a Shipper checkout with Rust 1.95 or newer, run
-`cargo test --locked -p shipper-webhook` to check the crate and its
-documentation examples.
+Run `cargo test -p shipper-webhook --all-features --locked` from the workspace.
 
 Licensed under MIT OR Apache-2.0.
