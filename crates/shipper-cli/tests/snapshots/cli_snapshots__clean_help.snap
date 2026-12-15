@@ -3,13 +3,15 @@ source: crates/shipper-cli/tests/cli_snapshots.rs
 expression: normalize_help_output(&stdout)
 ---
 Delete retained run evidence from the state directory and every immediate
-subdirectory, regardless of registry or package. Archive the files first.
+subdirectory. Archive the files first. Package and registry filters are
+refused. Select the intended directory with `--state-dir`.
 For a stopped publish, preserve the evidence and check
 `shipper status --durable` before acting.
 
 Removes `state.json`, `events.jsonl`, regular preflight audit logs,
 `receipt.json` and `reconciliation.json`. Use `--keep-receipt` to retain
-the last two. Sparse-index data and persistent guard files stay in place.
+the last two. Any `rehearsal.json` becomes history even with that option.
+Archive the journal first. Sparse-index data and guard files stay in place.
 An active owner or incomplete process cleanup blocks deletion even with
 `--force`. Check for older or foreign writers before overriding a lock record.
 

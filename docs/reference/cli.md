@@ -68,11 +68,38 @@ a mismatch stops before Cargo mutation calls or evidence writes.
 
 Every containment call passes `cargo yank --registry <name>` explicitly,
 including `crates-io`, so Cargo's configured default cannot change the target.
-Check Cargo's mapping for that name. `--api-base` does not redirect Cargo.
-Use the complete release checkout, matching registry and no package filters
-for graph planning. Verify every affected dependent against release records.
-Yank and remediation execution visit all recorded steps until a failure.
-Package selection cannot narrow a reviewed plan or the scope of `clean`.
+Check Cargo's registry mapping for that name. A URL cannot redirect Cargo.
+Each reviewed plan runs its recorded steps in order until the first failure.
+Use `--mark-compromised` only for a direct yank. It conflicts with `--plan`.
+
+**Upgrading scripts.** Remove `--package`, `--api-base`, `--registries` and
+`--all-registries` from `yank`, `plan-yank`, `fix-forward`, `remediate` and
+`clean` invocations. Each now returns usage error 2 before discovery for
+these combinations. A filter could previously hide dependents during
+planning or leave every action in scope. `clean` also refuses `--registry`.
+Choose an inactive `--state-dir` explicitly and archive the directory first.
+A relative path resolves from the workspace root. Cleanup visits the selected
+directory and all its immediate subdirectories.
+
+**Graph inputs.** `plan-yank --starting-crate` and `remediate --dry-run`
+require the receipt's registry and the original workspace. If the receipt
+identifies a Git commit, Shipper must observe it in the selected checkout.
+The graph includes the receipt packages and their workspace dependencies,
+including intermediate packages absent from a partial receipt. A missing,
+duplicate or changed receipt package prevents generation. A prior review
+file can still exist after a refusal. Check the exit status before using it.
+
+The receipt does not store dependency edges. Compare the checkout, local
+changes, normal and build path dependencies and affected versions with the
+original release. Without recorded Git identity the command cannot check
+the release commit. Even a matching commit cannot prove a clean tree or
+cover dependencies outside the workspace graph.
+
+**Receipt-only operations.** With no starting crate, `plan-yank` reads
+receipt order. `fix-forward` uses the same order. A supplied `--registry`
+must match the receipt. Neither these operations, cleanup, direct yanks nor
+execution of a reviewed plan require an unrelated member to be publishable.
+They still need Cargo to locate the workspace and resolve configuration.
 
 Cargo executes in the selected workspace root. Default and relative
 `--state-dir` paths resolve from that root, including when `--manifest-path`
@@ -190,7 +217,7 @@ success. Check the exit status and the `PackageYanked` events in
 | `rehearse` | A distinct configured target. Real uploads, a text result and `rehearsal.json`. | Check the selected endpoint, event and rehearsal result before any live run. | `e2e_rehearse` |
 | `inspect-events` | Plaintext journal and audit files. Text labels or JSON Lines. | Check the exit status for completeness and consult the journal for publish history. | `e2e_expanded retained_inspection` |
 | `inspect-receipt` | A plaintext receipt. Text or one JSON object. | Compare the result and package rows with the journal. A missing receipt cannot rule out an upload. | `e2e_expanded retained_inspection` |
-| `clean` | Inactive state directory and its immediate subdirectories. Prints the file actions in text or JSON. | Archive evidence first. `--keep-receipt` also keeps reconciliation. An active guard or incomplete cleanup blocks removal. | `e2e_resume clean_cleanup_incomplete` |
+| `clean` | Inactive state directory and its immediate subdirectories. Prints the file actions in text or JSON. | Archive evidence first. `--keep-receipt` also keeps reconciliation. Any current rehearsal receipt becomes history. An active guard, incomplete cleanup or linked evidence file blocks removal. | `e2e_resume clean_cleanup_incomplete` |
 | `config init`, `config validate` | A local path. Text confirmation, silent success with `-q`. | Use a new output path, then validate the same file. No checkout required. | `e2e_expanded config` |
 | `completion`, `ci` | A shell or CI provider. The script or YAML goes to stdout even in quiet mode. | Review the generated output before installing it. Redirect to a new file to avoid replacing an existing one. | `e2e_expanded completion`, `bdd_publish template` |
 | `plan-yank`, `fix-forward` | A receipt and workspace. Print review text or JSON without registry changes. | Compare the target, order and versions. A suggested `-next` version is a placeholder. | `e2e_expanded containment_help_examples` |
@@ -270,7 +297,17 @@ workspace discovery.
   still parse but have no effect on this wait.
 - `--rehearsal-registry <name>` normally requires a passing receipt for
   that plan and registry. Run [the rehearsal](../how-to/rehearse-against-an-alt-registry.md)
-  separately. Only `rehearse` runs the optional `--smoke-install` check.
+  separately. Preserve `rehearsal.json` and `events.jsonl` together. With
+  rehearsal events present, the latest run must be complete and agree with
+  the receipt. A later interrupted run invalidates an earlier pass. Use
+  regular files for both artifacts. When selecting multiple live registries,
+  provide matching evidence in each registry's state directory. The CLI
+  checks all required rehearsals before starting the first target.
+- `--smoke-install <crate>` on `rehearse` asks Cargo to install a binary
+  package from staging after all uploads. An unknown package stops the run
+  before uploads. On `publish` or `resume` the same option requires matching
+  install evidence in the latest rehearsal journal. It requires a rehearsal
+  registry and conflicts with `--skip-rehearsal`. No live install runs.
 - `--skip-rehearsal` explicitly bypasses the receipt check. It does not create
   a passing receipt. The bypass warning goes to stderr in ordinary text mode.
   `--quiet` and JSON execution suppress it. Check the invocation and retained
@@ -369,8 +406,10 @@ only durable pending or retryable work recommends resume.
 With multiple registries, `shipper resume --format json` writes one JSON
 document per completed target to stdout, in order. Read it as a stream of
 JSON values. A later refusal can leave earlier documents on stdout. For a
-cleanup hold or an exhausted controlled-stop retry ceiling, stderr contains
-one `shipper.resume.error.v1` document without progress or registry banners.
+cleanup hold, a refused rehearsal check or an exhausted controlled-stop retry
+ceiling, stderr contains one `shipper.resume.error.v1` document without
+progress or registry banners. A refused rehearsal reports `state_conflict`
+and `safe_to_resume.value = false`. Preserve the receipt and journal.
 JSON publish and resume still send configured webhooks. They suppress
 background delivery warnings on stderr, so check delivery at the receiver.
 Check the process exit code as well. Other failures can use text diagnostics.
