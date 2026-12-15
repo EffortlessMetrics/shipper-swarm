@@ -1309,13 +1309,21 @@ fn error_nonexistent_package_snapshot() {
 
 /// Snapshot: error when an invalid --retry-strategy value is provided.
 #[test]
+#[serial_test::serial]
 fn error_invalid_retry_strategy_snapshot() {
+    // Plan loads metadata before checking the strategy. Use a dependency-free
+    // fixture instead of resolving the packaged CLI's own sibling crates.
+    let td = tempdir().expect("tempdir");
+    create_workspace(td.path());
     let output = loopback_shipper_cmd()
+        .current_dir(td.path())
+        .env("CARGO_NET_OFFLINE", "true")
         .args(["--retry-strategy", "bogus", "plan"])
         .output()
         .expect("failed to run");
 
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_snapshot!("error_invalid_retry_strategy", normalize_stderr(&stderr));
 }
