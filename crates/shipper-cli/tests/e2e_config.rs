@@ -6,6 +6,9 @@ use assert_cmd::Command;
 use predicates::str::contains;
 use tempfile::tempdir;
 
+#[path = "support/checkout.rs"]
+mod checkout;
+
 fn shipper_cmd() -> Command {
     Command::new(assert_cmd::cargo::cargo_bin!("shipper-cli"))
 }
@@ -116,6 +119,70 @@ fn config_init_generated_file_is_valid() {
         .assert()
         .success()
         .stdout(contains("Configuration file is valid"));
+}
+
+#[test]
+#[serial_test::serial]
+fn config_init_generated_defaults_apply() {
+    let td = tempdir().unwrap();
+    let path = td.path().join("example.toml");
+    shipper_cmd()
+        .current_dir(td.path())
+        .args(["config", "init", "--quiet", "--output"])
+        .arg(&path)
+        .assert()
+        .success();
+    let generated = shipper_config::ShipperConfig::load_from_file(&path).unwrap();
+    let defaults = generated.build_runtime_options(Default::default());
+    assert_eq!(defaults.max_attempts, 6);
+    assert!(defaults.webhook.url.is_empty());
+    assert!(defaults.rehearsal_registry.is_none());
+}
+
+#[cfg_attr(shipper_packaged, ignore = "needs repository configuration guide")]
+#[test]
+#[serial_test::serial]
+fn configuration_examples_validate_and_apply() {
+    let td = tempdir().unwrap();
+    let path = td.path().join("example.toml");
+    let guide = checkout::fixture("docs/configuration.md");
+    let mut checked_retry = false;
+    let mut checked_rehearsal = false;
+    let mut checked_webhook = false;
+    for block in guide.split("```toml\n").skip(1) {
+        let (example, _) = block.split_once("\n```").expect("closed TOML example");
+        fs::write(&path, example).unwrap();
+        shipper_cmd()
+            .current_dir(td.path())
+            .args(["config", "validate", "--quiet", "--path"])
+            .arg(&path)
+            .assert()
+            .success()
+            .stdout("")
+            .stderr("");
+
+        // Valid TOML can still select a preset or contain ignored settings.
+        let config = shipper_config::ShipperConfig::load_from_file(&path).unwrap();
+        let options = config.build_runtime_options(Default::default());
+        let has_table = |header| example.lines().any(|line| line.trim() == header);
+        if has_table("[retry]") {
+            assert_eq!(options.max_attempts, config.retry.max_attempts);
+            assert_eq!(options.max_delay, config.retry.max_delay);
+            checked_retry |= options.max_attempts == 3;
+        }
+        if has_table("[rehearsal]") {
+            assert_eq!(options.rehearsal_registry.as_deref(), Some("staging"));
+            checked_rehearsal = true;
+        }
+        if has_table("[webhook]") {
+            assert_eq!(options.webhook.timeout_secs, 10);
+            assert!(options.webhook.url.is_empty());
+            checked_webhook = true;
+        }
+    }
+    assert!(checked_retry, "missing retry migration example");
+    assert!(checked_rehearsal, "missing rehearsal example");
+    assert!(checked_webhook, "missing webhook example");
 }
 
 #[test]
