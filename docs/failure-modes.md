@@ -685,8 +685,9 @@ render a durable result.
 
 Keep the entire state directory. Use the same manifest, config, registry,
 package selection and state directory for every check. In a multi-registry
-run, inspect each target separately with its matching configuration and
-evidence directory.
+run, inspect each target separately with its matching configuration,
+singular `--registry` and target-specific `--state-dir`. Durable status
+rejects `--registries` and `--all-registries`.
 
 - **Plan mismatch.** Verify the original commit, restore the checkout and
   inputs, then compare `shipper plan` with the saved `plan_id`. A matching

@@ -3223,7 +3223,7 @@ fn execution_failure_hint(command: &str, state_dir: &Path, blockers: &[&str]) ->
     let hint = format!(
         "{command} failed — preserve the run evidence in {dir}\n  \
          * inspect events.jsonl and state.json for accepted uploads and pending work\n  \
-         * run `shipper status --durable` with the original manifest, config, registry and state directory\n  \
+         * run `shipper status --durable` for one registry at a time. Match the original checkout, manifest, package selection, config, `--registry` and `--state-dir`\n  \
          * use `shipper status` with the same selection to check registry visibility. An unavailable registry cannot rule out an upload",
         dir = state_dir.display()
     );
@@ -7941,7 +7941,12 @@ mod tests {
     #[test]
     fn publish_failure_hint_names_ambiguity_rate_limit_and_lock_blockers() {
         let hint = publish_failure_hint(Path::new(".shipper"));
-        assert!(hint.contains("shipper status --durable"), "{hint}");
+        assert!(
+            hint.contains("shipper status --durable")
+                && hint.contains("one registry at a time")
+                && hint.contains("--state-dir"),
+            "{hint}"
+        );
         assert!(
             !hint.contains("shipper clean") && !hint.contains("--force"),
             "{hint}"
@@ -7961,7 +7966,12 @@ mod tests {
     #[test]
     fn resume_failure_hint_names_state_and_reconciliation_blockers() {
         let hint = resume_failure_hint(Path::new(".shipper"));
-        assert!(hint.contains("shipper status --durable"), "{hint}");
+        assert!(
+            hint.contains("shipper status --durable")
+                && hint.contains("one registry at a time")
+                && hint.contains("--state-dir"),
+            "{hint}"
+        );
         assert!(
             !hint.contains("shipper clean") && !hint.contains("--force"),
             "{hint}"
