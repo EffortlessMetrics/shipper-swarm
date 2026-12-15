@@ -97,7 +97,8 @@ Error: registry request failed
 
 ### 4. Dry-Run Verification
 
-Runs `cargo publish --dry-run` to verify all packages compile and pass packaging checks. The scope depends on the verify mode:
+Shipper asks Cargo to package and verify crates without uploading them.
+The verification mode controls which crates Cargo checks together.
 
 | Verify Mode | Behavior |
 |-------------|----------|
@@ -116,7 +117,7 @@ sibling version that exists only in the checkout.
 **Skipped when:**
 - `--no-verify` is set
 - `--verify-mode none` is set
-- `--policy fast` is set (disables all verification)
+- `--policy fast` is set (version and crate lookups still run)
 
 **Error output on failure:**
 
@@ -487,9 +488,13 @@ credential's scopes.
 
 ### Preflight shows "FAILED" for dry run
 
-Read `dry_run_output` for the workspace or the failing package. For a
-workspace check, look for the file named by `sidecar=` in that assessment.
-An earlier assessment may already own `preflight_workspace_verify.txt`.
+In the JSON report, read `dry_run_output` for workspace mode or
+`packages[].dry_run_output` for the failing package in package mode.
+The workspace summary can name a file containing both Cargo streams.
+Use the path after `sidecar=` in this assessment. An earlier assessment
+may already own `preflight_workspace_verify.txt`. If the summary says
+`sidecar=unavailable`, check the write warning and the captured error
+summary. An older file cannot explain the current run.
 
 Reproduce the [same verification mode](#4-dry-run-verification) from the
 selected workspace root. For example, for a clean checkout targeting
