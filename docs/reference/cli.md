@@ -173,11 +173,16 @@ DNS, resolved-address, account, namespace, or administrative isolation.
 
 ### Output and side effects
 
-Commands that report a result keep it on stdout with `--quiet`. Diagnostics
-go to stderr. A successful read or diagnostic report can describe an
-unsuccessful release. Check the recorded outcome before acting. Commands
-that use workspace discovery can ask Cargo to resolve dependencies or
-update a lockfile even when they leave Shipper evidence unchanged.
+Requested reports and generated files printed to the terminal go to stdout.
+Diagnostics go to stderr. A successful read or diagnostic report can describe
+an unsuccessful release. Check the recorded outcome before acting. Workspace
+discovery can ask Cargo to resolve dependencies or update a lockfile even
+when Shipper leaves its own evidence unchanged.
+
+Successful `yank`, `yank --plan` and `remediate --execute-plan` use stderr
+for progress and completion. With `--quiet`, both streams can be empty on
+success. Check the exit status and the `PackageYanked` events in
+`events.jsonl`. After any failure, reconcile the registry before acting.
 
 | Command | Inputs and output | What to check next | Executable coverage in `shipper-cli` |
 |---|---|---|---|
@@ -258,9 +263,13 @@ workspace discovery.
 - `--readiness-timeout <duration>` and `--readiness-poll <duration>` control
   registry visibility waits. Legacy `--verify-timeout` and `--verify-poll`
   still parse but have no effect on this wait.
-- `--rehearsal-registry <name>` requires a passing receipt for that plan and
-  registry. Run [the rehearsal](../how-to/rehearse-against-an-alt-registry.md)
+- `--rehearsal-registry <name>` normally requires a passing receipt for
+  that plan and registry. Run [the rehearsal](../how-to/rehearse-against-an-alt-registry.md)
   separately. Only `rehearse` runs the optional `--smoke-install` check.
+- `--skip-rehearsal` explicitly bypasses the receipt check. It does not create
+  a passing receipt. The bypass warning goes to stderr in ordinary text mode.
+  `--quiet` and JSON execution suppress it. Check the invocation and retained
+  evidence before relying on a rehearsal.
 
 ### Preflight
 
