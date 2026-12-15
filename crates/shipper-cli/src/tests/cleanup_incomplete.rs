@@ -153,12 +153,8 @@ fn cleanup_incomplete_errors_survive_admission_context_without_retry_advice() ->
                 "cleanup evidence could not be recorded reliably; no safe rerun is established",
             );
         let marked = match command {
-            ExecutionCommand::Publish => {
-                mark_publish_engine_error(error, "json", td.path(), td.path())
-            }
-            ExecutionCommand::Resume => {
-                mark_resume_engine_error(error, "json", td.path(), td.path(), None)
-            }
+            ExecutionCommand::Publish => mark_publish_engine_error(error, "json", td.path()),
+            ExecutionCommand::Resume => mark_resume_engine_error(error, "json", td.path(), None),
         };
         let held = marked
             .downcast_ref::<BlockedExecutionError>()
