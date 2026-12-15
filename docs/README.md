@@ -23,6 +23,7 @@ Step-by-step learning paths. Start here if you've never used Shipper before.
 
 Task-oriented recipes. Each solves one focused problem.
 
+- [Install shell completions](how-to/install-shell-completions.md)
 - [Run a release in GitHub Actions](how-to/run-in-github-actions.md)
 - [Publish missing workspace crates](how-to/publish-missing-workspace-crates.md)
 - [Inspect state, events, and receipts](how-to/inspect-state-and-receipts.md) — post-hoc inspection ("what happened")
