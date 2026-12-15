@@ -146,8 +146,8 @@ Neither execution command prompts for confirmation.
 | `shipper remediate` | Generate or execute a receipt-driven remediation plan | Yes (`remediation-plan.json`; `--execute-plan` yanks) |
 | `shipper config init` | Create a default `.shipper.toml`; refuse an existing output path | No |
 | `shipper config validate` | Validate an existing config | No |
-| `shipper completion <shell>` | Generate shell completion scripts | No |
-| `shipper ci <platform>` | Print a CI workflow template | No |
+| `shipper completion <shell>` | [Generate and load a shell completion script](../how-to/install-shell-completions.md) | No |
+| `shipper ci <platform>` | Print [GitHub Actions steps](../how-to/run-in-github-actions.md) or a [GitLab, CircleCI or Azure release job](../how-to/run-in-ci.md) | No |
 
 `config init` and `config validate` use `.shipper.toml` in the current
 directory by default. To work on a separate file, use the same path for

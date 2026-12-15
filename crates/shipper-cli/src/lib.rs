@@ -1167,16 +1167,14 @@ EXAMPLES:
     #[command(long_about = "\
 Generate a shell completion script on stdout.
 
-Supported shells: bash, elvish, fish, powershell, zsh. The script is
-printed, never installed — redirect it to wherever your shell loads
-completions from.
+Choose bash, elvish, fish, powershell or zsh. No workspace is needed.
+Shipper writes the script to stdout. Use a new file and check the exit
+status before installing it. A failed write can leave a partial script.
 
 EXAMPLES:
-    # Bash, for the current user:
-    shipper completion bash > ~/.local/share/bash-completion/completions/shipper
-
-    # Zsh, into a directory already on $fpath:
-    shipper completion zsh > \"${fpath[1]}/_shipper\"
+    # Run in an empty directory with the matching shell installed.
+    shipper completion bash > shipper.bash && bash -n shipper.bash
+    shipper completion zsh > _shipper && zsh -n _shipper
 ")]
     Completion {
         /// Shell to generate completions for.
@@ -2784,7 +2782,8 @@ pub fn run() -> Result<std::process::ExitCode> {
             run_inspect_receipt(&absolute_state_dir(planned, &opts), &cli.format)?;
         }
         Commands::Ci(ci_cmd) => {
-            run_ci(ci_cmd, &opts.state_dir, &planned.workspace_root)?;
+            let yaml = ci::render(ci_cmd, &opts.state_dir)?;
+            std::io::stdout().lock().write_all(yaml.as_bytes())?;
         }
         Commands::Yank {
             crate_name,
@@ -6757,127 +6756,6 @@ fn format_millis(ms: u64) -> String {
     humantime::format_duration(Duration::from_millis(ms)).to_string()
 }
 
-fn run_ci(ci_cmd: CiCommands, state_dir: &Path, workspace_root: &Path) -> Result<()> {
-    let abs_state = if state_dir.is_absolute() {
-        state_dir.to_path_buf()
-    } else {
-        workspace_root.join(state_dir)
-    };
-
-    match ci_cmd {
-        CiCommands::GitHubActions => {
-            print!("{}", ci::github_actions_steps(state_dir)?);
-        }
-        CiCommands::GitLab => {
-            println!("# GitLab CI snippet for Shipper");
-            println!("# Add this to your .gitlab-ci.yml");
-            println!();
-            println!("publish:");
-            println!("  image: rust:latest");
-            println!("  stage: publish");
-            println!("  cache:");
-            println!("    key: ${{CI_COMMIT_REF_SLUG}}");
-            println!("    paths:");
-            println!("      - {}/", abs_state.display());
-            println!("      - target/");
-            println!("  script:");
-            println!("    - cargo install shipper --locked");
-            println!("    - shipper publish --quiet");
-            println!("  variables:");
-            println!("    CARGO_TERM_COLOR: \"always\"");
-            println!("    # Configure this in GitLab CI/CD settings (masked, protected)");
-            println!("    # CARGO_REGISTRY_TOKEN: \"...\"");
-            println!("  artifacts:");
-            println!("    paths:");
-            println!("      - {}/", abs_state.display());
-            println!("    expire_in: 1 day");
-            println!("    when: always");
-        }
-        CiCommands::CircleCI => {
-            println!("# CircleCI config snippet for Shipper");
-            println!("# Add this to your .circleci/config.yml");
-            println!();
-            println!("version: 2.1");
-            println!();
-            println!("jobs:");
-            println!("  publish:");
-            println!("    docker:");
-            println!("      - image: cimg/rust:latest");
-            println!("    steps:");
-            println!("      - checkout");
-            println!("      - restore_cache:");
-            println!("          keys:");
-            println!("            - shipper-state-{{{{ .Branch }}}}-{{{{ .Revision }}}}");
-            println!("            - shipper-state-{{{{ .Branch }}}}");
-            println!("            - shipper-state-");
-            println!("      - run:");
-            println!("          name: Install Shipper");
-            println!("          command: cargo install shipper --locked");
-            println!("      - run:");
-            println!("          name: Publish Crates");
-            println!("          command: shipper publish --quiet");
-            println!("          environment:");
-            println!("            CARGO_REGISTRY_TOKEN: ${{{{ CARGO_REGISTRY_TOKEN }}}}");
-            println!("      - save_cache:");
-            println!("          key: shipper-state-{{{{ .Branch }}}}-{{{{ .Revision }}}}");
-            println!("          paths:");
-            println!("            - {}", abs_state.display());
-            println!("      - store_artifacts:");
-            println!("          path: {}", abs_state.display());
-            println!("          destination: shipper-state");
-            println!();
-            println!("workflows:");
-            println!("  version: 2");
-            println!("  publish:");
-            println!("    jobs:");
-            println!("      - publish:");
-            println!("          filters:");
-            println!("            branches:");
-            println!("              only: main");
-            println!("          context: cargo-registry");
-        }
-        CiCommands::AzureDevOps => {
-            println!("# Azure DevOps pipeline snippet for Shipper");
-            println!("# Add this to your azure-pipelines.yml");
-            println!();
-            println!("trigger:");
-            println!("  - main");
-            println!();
-            println!("pool:");
-            println!("  vmImage: 'ubuntu-latest'");
-            println!();
-            println!("variables:");
-            println!("  CARGO_HOME: $(Pipeline.Workspace)/.cargo");
-            println!();
-            println!("steps:");
-            println!("  - task: Cache@2");
-            println!("    displayName: 'Cache Cargo and Shipper State'");
-            println!("    inputs:");
-            println!("      key: 'shipper | \"$(Agent.OS)\" | \"$(Build.SourceVersion)\"'");
-            println!("      restoreKeys: |");
-            println!("        shipper | \"$(Agent.OS)\"");
-            println!("        shipper");
-            println!("      path: $(CARGO_HOME)");
-            println!("      cacheHitVar: CACHE_RESTORED");
-            println!();
-            println!("  - script: cargo install shipper --locked");
-            println!("    displayName: 'Install Shipper'");
-            println!();
-            println!("  - script: shipper publish --quiet");
-            println!("    displayName: 'Publish Crates'");
-            println!("    env:");
-            println!("      CARGO_REGISTRY_TOKEN: $(CARGO_REGISTRY_TOKEN)");
-            println!();
-            println!("  - publish: {}", abs_state.display());
-            println!("    displayName: 'Publish Shipper State Artifact'");
-            println!("    condition: succeededOrFailed()");
-            println!("    artifact: 'shipper-state'");
-        }
-    }
-
-    Ok(())
-}
-
 /// What `clean` did to one path, in the order it happened.
 ///
 /// Collected rather than printed inline so the same walk can render as
@@ -7171,13 +7049,16 @@ fn run_config_with_loopback(cmd: ConfigCommands, allow_loopback: bool, quiet: bo
 }
 
 fn run_completion(shell: &Shell) -> Result<()> {
-    clap_complete::generate(
-        *shell,
-        &mut Cli::command(),
-        "shipper",
-        &mut std::io::stdout(),
-    );
-    Ok(())
+    // The script is bounded by the CLI definition. Even try_generate in
+    // clap_complete 4.6.12 can panic on a failed Fish helper write, so only
+    // give the generator an in-memory writer and own the fallible I/O here.
+    let mut script = Vec::new();
+    clap_complete::generate(*shell, &mut Cli::command(), "shipper", &mut script);
+    let mut output = std::io::stdout().lock();
+    output
+        .write_all(&script)
+        .and_then(|()| output.flush())
+        .context("failed to write shell completion script")
 }
 
 #[cfg(test)]
