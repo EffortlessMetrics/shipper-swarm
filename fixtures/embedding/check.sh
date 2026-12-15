@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-CDPATH= cd -- "$(dirname -- "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")"
 export CARGO_NET_OFFLINE=true
 command -v jq >/dev/null || { echo 'Install jq to read Cargo build output.' >&2; exit 1; }
 
