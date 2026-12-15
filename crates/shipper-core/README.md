@@ -32,10 +32,16 @@ envelopes belong to `shipper-cli`.
 
 ## Embedding shape
 
-Run the [CLI-free consumer fixture](https://github.com/EffortlessMetrics/shipper-swarm/tree/main/fixtures/embedding)
-from the source checkout with `sh fixtures/embedding/check.sh`. It uses the
-facade's core re-exports to build a plan, run local preflight with a custom
-reporter, and read typed evidence. Its normal dependency graph excludes the CLI.
+The [standalone example](https://github.com/EffortlessMetrics/shipper-swarm/tree/main/fixtures/embedding)
+uses the facade's core re-exports to build a plan, run local preflight with
+a custom reporter, and read typed evidence. Its normal dependency graph
+excludes the CLI. From a source checkout, fetch its dependencies once,
+then run the offline check.
+
+```sh
+cargo fetch --locked --manifest-path fixtures/embedding/Cargo.toml
+sh fixtures/embedding/check.sh
+```
 
 The main public modules cover planning, engine execution, types, configuration,
 state, and storage. The `shipper` facade re-exports a curated subset for

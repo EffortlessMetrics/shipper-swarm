@@ -8,17 +8,24 @@ use shipper::{
     engine::{PreflightRunOptions, Reporter, run_preflight_with_options},
     plan::build_plan,
     state::events::{EventLog, events_path, preflight_only_events_paths},
-    types::{EventType, Finishability, PublishEvent, Registry, ReleaseSpec, VerifyMode},
+    types::{
+        EventType, Finishability, PreflightCheckStatus, PublishEvent, Registry, ReleaseSpec,
+        VerifyMode,
+    },
 };
 use tiny_http::{Method, Response, Server};
 
 const BASE: &str = "z-embedding-base";
 const APP: &str = "a-embedding-app";
 
-struct ConsoleReporter;
+#[derive(Default)]
+struct ConsoleReporter {
+    messages: usize,
+}
 
 impl Reporter for ConsoleReporter {
     fn info(&mut self, message: &str) {
+        self.messages += 1;
         println!("{message}");
     }
 
@@ -55,9 +62,20 @@ fn main() -> Result<()> {
         .map(|package| package.name.as_str())
         .collect();
     ensure!(order == [BASE, APP], "unexpected plan order: {order:?}");
+    let repeated = build_plan(&spec)?;
     ensure!(
-        build_plan(&spec)?.plan.plan_id == workspace.plan.plan_id,
-        "identical input produced a different plan ID"
+        repeated.plan.plan_id == workspace.plan.plan_id
+            && repeated
+                .plan
+                .packages
+                .iter()
+                .map(|p| p.name.as_str())
+                .eq(order.iter().copied()),
+        "repeated planning changed the plan ID or package order"
+    );
+    println!(
+        "Plan {} orders {BASE} before {APP}.",
+        workspace.plan.plan_id
     );
 
     let missing = "missing-package";
@@ -86,19 +104,33 @@ fn main() -> Result<()> {
         },
     ));
 
-    let mock_registry = thread::spawn(move || serve_registry(server));
-    let report = run_preflight_with_options(
-        &workspace,
-        &options,
-        &mut ConsoleReporter,
-        PreflightRunOptions { fresh_audit: true },
-    )
-    .context("run local preflight");
-    let served = mock_registry
-        .join()
-        .map_err(|_| anyhow!("mock registry thread panicked"))?;
-    let report = report?;
-    served?;
+    let mut reporter = ConsoleReporter::default();
+    let report = thread::scope(|scope| -> Result<_> {
+        let mock_registry = scope.spawn(|| serve_registry(&server));
+        let report = run_preflight_with_options(
+            &workspace,
+            &options,
+            &mut reporter,
+            PreflightRunOptions { fresh_audit: true },
+        );
+        // The registry stays receptive until synchronous preflight returns,
+        // so even an extra request after the last expected read is rejected.
+        server.unblock();
+        let served = mock_registry
+            .join()
+            .map_err(|_| anyhow!("mock registry thread panicked"))?;
+        let report = report.context("run local preflight")?;
+        served?;
+        Ok(report)
+    })?;
+    ensure!(
+        reporter.messages > 0,
+        "no preflight progress reached the reporter"
+    );
+    ensure!(
+        !report.token_detected,
+        "expected a credential-free assessment"
+    );
     ensure!(
         report.plan_id == workspace.plan.plan_id,
         "report belongs to another plan"
@@ -113,6 +145,17 @@ fn main() -> Result<()> {
         "preflight did not observe both versions absent from the mock registry"
     );
 
+    for package in &report.packages {
+        ensure!(
+            package.dry_run_status == PreflightCheckStatus::Skipped
+                && !package.dry_run_passed
+                && package.owners_query_status == PreflightCheckStatus::Skipped
+                && !package.ownership_verified,
+            "expected skipped checks and unverified authority for {}",
+            package.name
+        );
+    }
+
     let audits = preflight_only_events_paths(&state_dir)?;
     let [audit] = audits.as_slice() else {
         bail!(
@@ -121,7 +164,10 @@ fn main() -> Result<()> {
         );
     };
     ensure!(
-        !events_path(&state_dir).exists() && !state_dir.join("state.json").exists(),
+        !events_path(&state_dir).exists()
+            && !state_dir.join("state.json").exists()
+            && !state_dir.join("receipt.json").exists()
+            && !state_dir.join("reconciliation.json").exists(),
         "fresh audit wrote execution evidence"
     );
     let events = EventLog::read_from_file(audit)?;
@@ -133,7 +179,10 @@ fn main() -> Result<()> {
         "event round trip changed its timestamp or package"
     );
     preflight_completion(&[decoded], &report.finishability)?;
-    println!("Preflight did not establish finishability; ownership was not checked. Event: {json}");
+    println!(
+        "NotProven. Dry runs and owner queries were skipped. Publish authority remains unverified."
+    );
+    println!("{json}");
     Ok(())
 }
 
@@ -141,19 +190,17 @@ fn preflight_completion<'a>(
     events: &'a [PublishEvent],
     reported: &Finishability,
 ) -> Result<&'a PublishEvent> {
-    match events.last() {
-        Some(event)
-            if event.package == "all"
-                && matches!(
-                    &event.event_type,
-                    EventType::PreflightComplete { finishability }
-                        if *finishability == Finishability::NotProven && finishability == reported
-                ) =>
-        {
-            Ok(event)
-        }
-        _ => bail!("expected terminal preflight evidence agreeing with the NotProven report"),
-    }
+    let event = events.last().context("missing preflight audit events")?;
+    let EventType::PreflightComplete { finishability } = &event.event_type else {
+        bail!("the final event must be PreflightComplete");
+    };
+    ensure!(
+        event.package == "all"
+            && *finishability == Finishability::NotProven
+            && finishability == reported,
+        "expected terminal preflight evidence agreeing with the NotProven report"
+    );
+    Ok(event)
 }
 
 fn write_workspace(root: &Path) -> Result<()> {
@@ -181,7 +228,7 @@ fn write_workspace(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn serve_registry(server: Server) -> Result<()> {
+fn serve_registry(server: &Server) -> Result<()> {
     let mut expected: BTreeSet<_> = [BASE, APP]
         .into_iter()
         .flat_map(|package| {
@@ -191,18 +238,15 @@ fn serve_registry(server: Server) -> Result<()> {
             ]
         })
         .collect();
-    while !expected.is_empty() {
-        let request = server
-            .recv_timeout(Duration::from_secs(5))?
-            .with_context(|| format!("timed out waiting for registry reads: {expected:?}"))?;
-        ensure!(
-            request.method() == &Method::Get && expected.remove(request.url()),
-            "unexpected registry request: {} {}",
-            request.method(),
-            request.url()
-        );
+    while let Some(request) = server.recv_timeout(Duration::from_secs(10))? {
+        if request.method() != &Method::Get || !expected.remove(request.url()) {
+            request.respond(Response::empty(400))?;
+            bail!("unexpected registry request during preflight");
+        }
         request.respond(Response::empty(404))?;
     }
+    ensure!(expected.is_empty(), "missing registry reads: {expected:?}");
+    println!("Checked four local registry GET requests.");
     Ok(())
 }
 
@@ -219,7 +263,13 @@ mod tests {
         ensure!(
             preflight_completion(std::slice::from_ref(&event), &Finishability::Proven).is_err()
         );
-        preflight_completion(&[event], &Finishability::NotProven)?;
+        preflight_completion(std::slice::from_ref(&event), &Finishability::NotProven)?;
+        let mut wrong = event.clone();
+        wrong.package = BASE.into();
+        ensure!(preflight_completion(&[wrong], &Finishability::NotProven).is_err());
+        let mut later = event.clone();
+        later.event_type = EventType::PreflightStarted;
+        ensure!(preflight_completion(&[event, later], &Finishability::NotProven).is_err());
         Ok(())
     }
 }
