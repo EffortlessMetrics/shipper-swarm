@@ -1238,3 +1238,7 @@ fn live_runner_interruption_resume_downloaded_artifact_preserves_invariants() {
 
 #[path = "recovery/cross_run.rs"]
 mod cross_run;
+
+#[cfg(target_os = "linux")]
+#[path = "recovery/journey.rs"]
+mod journey;
