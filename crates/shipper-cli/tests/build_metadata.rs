@@ -8,15 +8,7 @@ use std::process::Command;
 mod git_fixture;
 use git_fixture::{REPOSITORY_ENV, git};
 
-#[test]
-fn archive_markers_never_borrow_a_vendor_revision() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let package = root.join("vendor/shipper-cli");
-    fs::create_dir_all(&package).unwrap();
-    fs::write(package.join("build.rs"), include_bytes!("../build.rs")).unwrap();
-    git(root, &["init", "-q"]);
-    git(root, &["add", "-f", "vendor/shipper-cli/build.rs"]);
+fn commit(root: &std::path::Path) {
     git(
         root,
         &[
@@ -27,10 +19,32 @@ fn archive_markers_never_borrow_a_vendor_revision() {
             "-c",
             "commit.gpgsign=false",
             "commit",
+            "--allow-empty",
             "-qm",
-            "Track the vendor import",
+            "Record fixture revision",
         ],
     );
+}
+
+fn fixture_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    for var in REPOSITORY_ENV {
+        command.env_remove(var);
+    }
+    command
+}
+
+#[test]
+#[serial_test::serial]
+fn archive_markers_never_borrow_a_vendor_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let package = root.join("vendor/shipper-cli");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(package.join("build.rs"), include_bytes!("../build.rs")).unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-f", "vendor/shipper-cli/build.rs"]);
+    commit(root);
     let parent = git(root, &["rev-parse", "--short", "HEAD"]);
     let script = root.join(format!("metadata{}", std::env::consts::EXE_SUFFIX));
     let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
@@ -52,11 +66,10 @@ fn archive_markers_never_borrow_a_vendor_revision() {
                 fs::remove_file(file).unwrap();
             }
         }
-        let mut cmd = Command::new(&script);
-        for var in REPOSITORY_ENV {
-            cmd.env_remove(var);
-        }
-        let output = cmd.current_dir(&package).output().unwrap();
+        let output = fixture_command(&script)
+            .current_dir(&package)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{output:?}");
         let lines = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
@@ -81,4 +94,54 @@ fn archive_markers_never_borrow_a_vendor_revision() {
             );
         }
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn checkout_build_reuses_unchanged_sources_and_follows_packed_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("build.rs"), include_bytes!("../build.rs")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='version-fixture'\nversion='0.1.0'\nedition='2024'\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() { println!("{}", env!("SHIPPER_GIT_SHA")); }"#,
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-f", "build.rs", "Cargo.toml", "src"]);
+    let check = || {
+        let expected = git(root, &["rev-parse", "--short", "HEAD"]);
+        for repeat in [false, true] {
+            let output = fixture_command(env!("CARGO"))
+                .current_dir(root)
+                .args(["run", "--offline", "--message-format=json"])
+                .env("CARGO_TARGET_DIR", root.join("target"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(stdout.lines().last(), Some(expected.as_str()), "{stdout}");
+            if repeat {
+                let binary = stdout
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .find(|item| item["executable"].is_string())
+                    .expect("Cargo must report the binary");
+                assert_eq!(binary["fresh"], true, "{stdout}");
+            }
+        }
+    };
+
+    commit(root);
+    check();
+    git(root, &["pack-refs", "--all", "--prune"]);
+    check();
+    commit(root);
+    check();
 }

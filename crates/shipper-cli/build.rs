@@ -67,18 +67,29 @@ fn main() {
 
 // Resolve Git paths through Git itself to support linked worktrees.
 fn emit_git_rerun_hints() {
-    if let Some(head_path) = git_path("HEAD") {
-        println!("cargo:rerun-if-changed={}", head_path.display());
+    // A missing rerun input makes Cargo rebuild on every invocation. With
+    // reftable, even detached HEAD changes are recorded in the table list.
+    if let Some(table) = git_path("reftable/tables.list").filter(|p| p.is_file()) {
+        println!("cargo:rerun-if-changed={}", table.display());
+        return;
+    }
+    if let Some(head) = git_path("HEAD") {
+        println!("cargo:rerun-if-changed={}", head.display());
     }
 
-    if let Some(current_ref) = git_stdout(&["symbolic-ref", "-q", "HEAD"])
-        && let Some(ref_path) = git_path(&current_ref)
+    if let Some(branch) = git_stdout(&["symbolic-ref", "-q", "HEAD"])
+        && let Some(path) = git_path(&branch)
     {
-        println!("cargo:rerun-if-changed={}", ref_path.display());
-    }
-
-    if let Some(packed_refs) = git_path("packed-refs") {
-        println!("cargo:rerun-if-changed={}", packed_refs.display());
+        // A commit on a packed branch creates a new loose ref. Watch its
+        // nearest existing directory until the ref itself exists.
+        if let Some(input) = path.ancestors().find(|p| p.exists()) {
+            println!("cargo:rerun-if-changed={}", input.display());
+        }
+        if !path.is_file()
+            && let Some(packed) = git_path("packed-refs").filter(|p| p.is_file())
+        {
+            println!("cargo:rerun-if-changed={}", packed.display());
+        }
     }
 }
 
