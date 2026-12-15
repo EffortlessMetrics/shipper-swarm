@@ -20,39 +20,34 @@ shipper-registry.workspace = true
 shipper-webhook.workspace = true
 shipper-types.workspace = true
 shipper-config.workspace = true
-shipper-duration.workspace = true
 shipper-cargo-failure.workspace = true
-shipper-sparse-index.workspace = true
 shipper-output-sanitizer.workspace = true
 
 anyhow = "1.0.102"
+tempfile = "3.26.0"
 thiserror = "2.0.18"
 cargo_metadata = "0.23.1"
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
-serde_with = "3.20.0"
-reqwest = { version = "0.13.5", features = ["blocking", "json", "rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
 rand = { version = "0.10.1", features = ["std"] }
-chrono = { version = "0.4.44", features = ["serde"] }
-humantime = "2.3.0"
+chrono = { workspace = true, features = ["serde"] }
+humantime.workspace = true
 which = "8.0"
-toml = "1.1.2"
-dirs = "6.0"
+toml.workspace = true
+dirs = "7"
 hex = "0.4.3"
 gethostname = "1.1.0"
-tokio = { version = "1.52", features = ["rt", "time", "sync", "macros"] }
-aes-gcm = "0.10"
-pbkdf2 = { version = "0.12", features = ["simple"] }
+# Keep the patched runtime floor for consumers. Only webhook tests use Tokio macros.
+tokio = { workspace = true, features = ["rt"] }
+sha2.workspace = true
 
-# HMAC for webhook signatures
-hmac = "0.13"
-sha2 = "0.11"
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Safe nonblocking pipes and process-group supervision; already locked transitively.
-rustix = { version = "1.1.4", features = ["fs", "process"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-interprocess = "=2.4.4"
+interprocess = "=2.4.11"
 processkit = { version = "=3.3.4", default-features = false, features = ["process-control", "stats"] }
 windows-spawn = "=0.1.0"
 
@@ -60,7 +55,7 @@ windows-spawn = "=0.1.0"
 workspace = true
 
 [dev-dependencies]
-tempfile = "3.26.0"
+toml = { workspace = true, features = ["display"] }
 insta = { workspace = true }
 proptest = { workspace = true }
 serial_test = { workspace = true }

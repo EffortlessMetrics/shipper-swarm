@@ -33,25 +33,23 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 indicatif = "0.18.4"
 anyhow = "1"
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
-toml = "1.1.2"
-chrono = { version = "0.4.44", features = ["serde"] }
-humantime = "2.3.0"
+serde.workspace = true
+serde_json.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+humantime.workspace = true
 
 # Shared domain types and typed config (used by CLI arg parsing +
 # surfacing engine types to operators).
 shipper-types.workspace = true
 shipper-config.workspace = true
 shipper-duration.workspace = true
-shipper-retry.workspace = true
 shipper-output-sanitizer.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-signal-hook = { version = "0.3.18", default-features = false }
+signal-hook = { version = "0.4.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-ctrlc = "=3.5.2"
+ctrlc = "=3.5.4"
 
 [lints]
 workspace = true
@@ -66,7 +64,7 @@ serial_test = { workspace = true }
 tempfile = "3"
 tiny_http = "0.12"
 temp-env = "0.3"
-serde_yaml = "0.9"
+yaml_serde = "0.10.7"
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-spawn = "=0.1.0"

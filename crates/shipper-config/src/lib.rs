@@ -37,7 +37,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
 
 pub use shipper_encrypt::EncryptionConfig;
 pub use shipper_types::{
@@ -282,7 +281,6 @@ pub struct FlagsConfig {
 /// Use [`ShipperConfig::load_from_workspace`] to discover and parse the
 /// file, then [`ShipperConfig::build_runtime_options`] to merge CLI
 /// overrides and produce the final [`RuntimeOptions`].
-#[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShipperConfig {
     /// Schema version for the configuration file (e.g., `shipper.config.v1`)
@@ -859,7 +857,7 @@ mode = "workspace"
 [readiness]
 # Enable readiness checks (wait for registry visibility after publish)
 enabled = true
-# Method for checking version visibility: api (fast), index (slower, more accurate), both (slowest, most reliable)
+# With "both", either API or index can confirm a version. Both must confirm absence.
 method = "api"
 # Initial delay before first poll
 initial_delay = "1s"
@@ -938,7 +936,8 @@ per_package_timeout = "30m"
 # secret = "your-webhook-secret"
 # Request timeout (default: 30s)
 # timeout = "30s"
-"#.to_string()
+"#
+        .to_string()
     }
 }
 

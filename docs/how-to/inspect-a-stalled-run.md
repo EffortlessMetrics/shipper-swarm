@@ -18,14 +18,64 @@ silence, a lock's age, or `state.json` alone.
 Events are authoritative, state is a resumable projection, and a receipt is a
 derived terminal summary. When they disagree, stop and investigate.
 
+## Read an archive when the checkout is unavailable
+
+Pass the absolute path to the directory containing the retained plaintext
+files. Both commands work offline with Cargo absent and with an invalid or
+missing checkout.
+
+```bash
+shipper --state-dir /absolute/archive inspect-events --format json
+shipper --state-dir /absolute/archive inspect-receipt --format json
+```
+
+Event output is JSON Lines. Text mode labels each file. JSON events have no
+source label and standalone preflight logs follow the publish journal.
+An archive containing only a preflight audit can succeed. To identify the
+last publish event, read `events.jsonl` directly in append order. This example prints the final record.
+
+```bash
+jq -cs 'last' /absolute/archive/events.jsonl
+```
+
+Receipt output is one JSON object. Both commands
+report unavailable workspace correlation on stderr. Plan IDs, package outcomes,
+and Git details describe the retained run. Use the matching checkout and
+`status --durable` to evaluate recovery. Reading an archive grants no rerun
+permission.
+
+A one-time inspection exits with a nonzero status if the requested evidence
+is missing or malformed. One-time event inspection reads each regular log in
+full before printing its events. If a later regular preflight sidecar is
+malformed, stdout retains events from the earlier complete logs and stderr
+names the failed sidecar. Check the exit status before treating the output
+as a complete archive. A broken sidecar link fails during discovery, before
+output. If the journal is also malformed or is a directory, stderr names
+the journal first. Use regular files. Inspection refuses a directory, device
+or pipe in place of the journal or receipt. A malformed event points to its
+file and line without copying the record into the diagnostic.
+
+The live `inspect-events --follow` mode waits for the authoritative log and its next
+complete event. Relative paths and the default directory continue to resolve
+against the Cargo workspace root.
+
 ## 1. Start with the fail-closed durable view
+
+Check `shipper --version` first. This mode requires the approved 0.5.0
+binary. For a 0.4.0 run, preserve the directory and use that version's
+`inspect-events` and, if a receipt exists, `inspect-receipt`. Review
+registry state with the release owner. Do not use 0.4 on a journal
+containing new 0.5 events.
 
 ```bash
 shipper status --durable
 ```
 
-This local mode bypasses registry access. It correlates the active event
-segment with plan, workspace, state, receipt, reconciliation, and lock
+The durable assessment skips live publication checks. Workspace discovery
+still runs Cargo metadata first. Cargo can contact registries or update
+`Cargo.lock`. For offline inspection use the matching checkout and cached
+dependencies with `CARGO_NET_OFFLINE=true`.
+The assessment correlates the active event segment with plan, workspace, state, receipt, reconciliation, and lock
 identity. Its fail-closed status distinguishes `no_evidence`,
 `identity_mismatch`, `evidence_disagreement`, and `unknown`: respectively no
 durable run, mismatched source/plan/registry/evidence identity, contradictory
@@ -115,7 +165,9 @@ normally stops before any publish attempt. Replacing Cargo cannot make an
 older ambiguous attempt safe to retry; keep its evidence and investigate.
 
 Do not use `--force-resume` as routine recovery. It overrides a plan guard and
-requires a separate operator risk decision.
+requires a separate operator risk decision. The retained registry name, API
+and effective index must still match. Leave the persistent `.guard` file in
+place. Its presence alone cannot establish whether a publisher is active.
 
 ## CI interruption
 

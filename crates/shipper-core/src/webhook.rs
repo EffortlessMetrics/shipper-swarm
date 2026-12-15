@@ -136,12 +136,22 @@ impl WebhookClient {
 
 /// Send a webhook event if webhooks are configured.
 pub fn maybe_send_event(config: &WebhookConfig, event: WebhookEvent) {
-    maybe_send_event_with(config, event, shipper_webhook::send_webhook);
+    dispatch_event(config, event, false);
 }
 
-fn maybe_send_event_with(
+pub(crate) fn dispatch_event(config: &WebhookConfig, event: WebhookEvent, suppress_warnings: bool) {
+    dispatch_event_with(
+        config,
+        event,
+        suppress_warnings,
+        shipper_webhook::send_webhook,
+    );
+}
+
+fn dispatch_event_with(
     config: &WebhookConfig,
     event: WebhookEvent,
+    suppress_warnings: bool,
     notify: impl FnOnce(&WebhookConfig, &shipper_webhook::WebhookPayload) -> Result<()> + Send + 'static,
 ) {
     if config.url.trim().is_empty() {
@@ -151,7 +161,9 @@ fn maybe_send_event_with(
     let client = match WebhookClient::new(config) {
         Ok(client) => client,
         Err(e) => {
-            eprintln!("[warn] failed to build webhook client: {:#}", e);
+            if !suppress_warnings {
+                eprintln!("[warn] failed to build webhook client: {:#}", e);
+            }
             return;
         }
     };
@@ -166,7 +178,9 @@ fn maybe_send_event_with(
             event,
         };
 
-        if let Err(e) = notify(&client.config, &to_micro_payload(&payload)) {
+        if let Err(e) = notify(&client.config, &to_micro_payload(&payload))
+            && !suppress_warnings
+        {
             eprintln!("[warn] webhook delivery failed (non-blocking): {:#}", e);
         }
     });
@@ -469,9 +483,10 @@ mod tests {
         let (allow_success, success_gate) = mpsc::channel();
         let (acknowledge, acknowledgment) = mpsc::channel();
 
-        maybe_send_event_with(
+        dispatch_event_with(
             &sample_config("fake notifier"),
             completed_event(0),
+            false,
             move |_, payload| {
                 observed
                     .send((payload.success, payload.extra["legacy"].clone()))
