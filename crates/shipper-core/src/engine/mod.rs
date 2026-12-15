@@ -9222,7 +9222,7 @@ mod tests {
         let ws = planned_workspace(td.path(), "http://127.0.0.1:1".into());
         let mut opts = default_opts(PathBuf::from(".shipper"));
         opts.rehearsal_registry = Some("rehearsal".into());
-        opts.rehearsal_smoke_install = Some("crate-c".into());
+        opts.rehearsal_smoke_install = Some("demo".into());
         let mut reporter = CollectingReporter::default();
         let err = rehearsal::enforce_gate(
             &ws,
@@ -9238,7 +9238,7 @@ mod tests {
             msg.contains("shipper rehearse")
                 && msg.contains("uploads real packages")
                 && msg.contains("Do not rehearse over that run")
-                && msg.contains("--smoke-install crate-c")
+                && msg.contains("--smoke-install demo")
                 && msg.contains(&format!(
                     "live configuration for '{}'",
                     ws.plan.registry.name
