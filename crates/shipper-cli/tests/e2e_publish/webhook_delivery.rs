@@ -92,6 +92,41 @@ enum Output {
     Json,
     Text,
     Quiet,
+    ClosedStderr,
+}
+
+// Redirect only diagnostics to a closed pipe. Use a file for the report so
+// a slow or absent reader cannot block the publication process.
+fn with_closed_stderr(mut command: std::process::Command) -> Result<std::process::Output> {
+    use std::io::{Read as _, Seek as _};
+    let mut report = tempfile::tempfile()?;
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let mut child = command.stderr(writer).stdout(report.try_clone()?).spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("publish did not exit with a closed diagnostic stream");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut output = child.wait_with_output()?;
+    report.rewind()?;
+    report.read_to_end(&mut output.stdout)?;
+    ensure!(
+        output.status.success(),
+        "closed stderr: {:?}",
+        output.status
+    );
+    ensure!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == "Result: success"),
+        "successful publication report missing"
+    );
+    Ok(output)
 }
 
 fn exercise(mode: ResponseMode, parallel: bool, stop: bool, format: Output) -> Result<()> {
@@ -102,10 +137,10 @@ fn exercise(mode: ResponseMode, parallel: bool, stop: bool, format: Output) -> R
     let calls = root.join("calls");
     let evidence = root.join(".shipper");
     let registry = spawn_bounded_registry(if stop { vec![404] } else { vec![404, 200] }, 2);
-    let mut command = loopback_shipper_cmd();
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin!("shipper-cli"));
     command
+        .arg("--allow-loopback")
         .current_dir(root)
-        .timeout(Duration::from_secs(20))
         .arg("--manifest-path")
         .arg(root.join("Cargo.toml"))
         .arg("--api-base")
@@ -142,7 +177,7 @@ fn exercise(mode: ResponseMode, parallel: bool, stop: bool, format: Output) -> R
         Output::Quiet => {
             command.arg("--quiet");
         }
-        Output::Text => {}
+        Output::Text | Output::ClosedStderr => {}
     }
     if parallel {
         command.arg("--parallel");
@@ -165,7 +200,14 @@ fn exercise(mode: ResponseMode, parallel: bool, stop: bool, format: Output) -> R
             Some(receiver)
         }
     };
-    let output = command.arg("publish").output()?;
+    command.arg("publish");
+    let output = if format == Output::ClosedStderr {
+        with_closed_stderr(command)?
+    } else {
+        Command::from_std(command)
+            .timeout(Duration::from_secs(20))
+            .output()?
+    };
     let exited = Instant::now();
     let observed = if let Some(receiver) = receiver {
         let _ = receiver.release.send(());
@@ -338,6 +380,12 @@ fn delivery_drains_on_controlled_stop_without_changing_retry_evidence() -> Resul
         }
     }
     Ok(())
+}
+
+#[test]
+#[serial_test::serial]
+fn rejected_notification_with_closed_stderr_preserves_publication() -> Result<()> {
+    exercise(ResponseMode::Reject, false, false, Output::ClosedStderr)
 }
 
 #[test]

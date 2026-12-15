@@ -76,7 +76,9 @@ this value. URLs, signing material, raw transport errors and response bodies
 are excluded.
 
 Ordinary text mode warns about incomplete delivery or a failed summary write.
-Quiet mode suppresses these warnings.
+Quiet mode suppresses these warnings. If the diagnostic stream closes,
+publication can still succeed. Check the delivery file for notification
+outcomes.
 JSON mode keeps stdout and stderr reserved for the command result.
 If there is no report, check configuration, the selected registry's state
 directory and the receiver. A report is optional and never authorizes
