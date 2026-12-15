@@ -143,7 +143,7 @@ struct Cli {
     #[arg(long, global = true)]
     base_delay: Option<String>,
 
-    /// Max backoff delay (e.g. 2m; default: 2m)
+    /// Cap the retry delay before jitter and registry guidance (default 2m)
     #[arg(long, global = true)]
     max_delay: Option<String>,
 
@@ -151,7 +151,7 @@ struct Cli {
     #[arg(long, global = true)]
     retry_strategy: Option<String>,
 
-    /// Jitter factor for retry delays (0.0 = no jitter, 1.0 = full jitter; default: 0.5)
+    /// Vary retry delays by a fraction from 0.0 to 1.0 (default 0.5, up to 50% either way)
     #[arg(long, global = true)]
     retry_jitter: Option<f64>,
 

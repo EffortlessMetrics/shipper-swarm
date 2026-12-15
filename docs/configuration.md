@@ -131,13 +131,13 @@ enabled = true
 method = "api"
 # Initial delay before first poll
 initial_delay = "1s"
-# Maximum delay between polls
+# Cap on the poll interval before jitter
 max_delay = "60s"
 # Maximum total time to wait for visibility
 max_total_wait = "5m"
 # Base poll interval
 poll_interval = "2s"
-# Jitter factor for randomized delays (0.0 = no jitter, 1.0 = full jitter)
+# Vary each poll interval by up to 50% either way
 jitter_factor = 0.5
 # Use index as primary method when Both is selected (config-only, no CLI flag)
 prefer_index = false
@@ -150,10 +150,10 @@ Readiness checks ensure your published packages are visible on the registry befo
 | `enabled` | bool | `true` | Enable readiness checks |
 | `method` | enum | `api` | Method to use: `api`, `index`, or `both` |
 | `initial_delay` | duration | `1s` | Time to wait before first visibility check |
-| `max_delay` | duration | `60s` | Maximum delay between polls with exponential backoff |
+| `max_delay` | duration | `60s` | Cap on the poll interval before jitter |
 | `max_total_wait` | duration | `5m` | Maximum total time to wait for visibility |
 | `poll_interval` | duration | `2s` | Base interval between polls |
-| `jitter_factor` | float | `0.5` | Randomization factor for delays (0.0 = no jitter, 1.0 = full jitter) |
+| `jitter_factor` | float | `0.5` | Fractional variation from `0.0` to `1.0`. A capped 60-second interval can last 30 to 90 seconds at the default setting. |
 | `prefer_index` | bool | `false` | When using `both`, prefer index over API (config-only) |
 | `index_path` | path | `None` | Custom index path for testing (config-only, optional) |
 
@@ -226,7 +226,8 @@ take precedence over both presets and custom values.
 | `conservative` | linear | 3 | 5s | 60s | 0.1 |
 
 This example limits each crate to four attempts **including the first**,
-counted across publish and resume. It caps exponential backoff at 30 seconds.
+counted across publish and resume. Before jitter, the three possible
+retry delays are 2, 4 and 8 seconds.
 
 ```toml
 [retry]
@@ -248,6 +249,11 @@ Use a finite number from `0.0` through `1.0` for `retry.jitter`,
 Shipper rejects `nan` and infinity. Fix invalid file values even if you plan
 to override them with a preset or a CLI flag. Run `shipper config validate`
 to check the file before running a plan.
+
+Shipper applies jitter **after** limiting the calculated delay to
+`max_delay`. For example, a factor of `0.5` turns a two-second delay into
+a wait of one to three seconds. A factor of `0.0` disables this variation.
+A rate limit or `Retry-After` response can still extend the wait.
 
 `retry.per_error` class policies are unsupported. Earlier versions accepted
 them without changing execution; remove every `retryable`, `ambiguous`, or
