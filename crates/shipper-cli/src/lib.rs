@@ -1010,8 +1010,9 @@ EXAMPLES:
     /// Plan containment in reverse dependency order from a receipt.
     #[command(
         long_about = r#"Planning only. Read the receipt and list dependents before dependencies.
-By default, include every published version. The numbered text is for human review. Never execute it as
-a shell script. Use JSON to save a plan for `yank --plan`.
+By default, include every published version. The numbered text is for human
+review. Never execute it as a shell script. Use JSON to save a plan for
+`yank --plan`.
 
 Graph mode needs the complete release checkout and matching `--registry`.
 Avoid package filters. Check every expected dependent against release records.
@@ -1131,8 +1132,8 @@ EXAMPLES:
             conflicts_with = "execute_plan"
         )]
         reason: Option<String>,
-        /// Required for now: generate the remediation artifact without
-        /// executing yanks, editing manifests, or publishing successors.
+        /// Generate a review artifact without executing yanks, editing
+        /// manifests or publishing successors. Conflicts with `--execute-plan`.
         #[arg(long, conflicts_with = "execute_plan")]
         dry_run: bool,
         /// Execute a reviewed remediation plan artifact. Runs only the
@@ -7865,6 +7866,17 @@ mod tests {
                     err.kind(),
                     clap::error::ErrorKind::DisplayHelp,
                     "unexpected parse for {path:?} {flag}: {err}"
+                );
+            }
+            if path.len() > 1 && cmd.has_subcommands() {
+                let err = root
+                    .clone()
+                    .try_get_matches_from(path.iter())
+                    .expect_err("a missing subcommand must not enter the command handler");
+                assert_eq!(
+                    err.kind(),
+                    clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
+                    "unexpected parse for {path:?}: {err}"
                 );
             }
             for sub in cmd.get_subcommands().filter(|sub| sub.get_name() != "help") {
