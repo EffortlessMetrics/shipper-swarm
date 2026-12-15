@@ -29,7 +29,16 @@ shipper --state-dir /absolute/archive inspect-events --format json
 shipper --state-dir /absolute/archive inspect-receipt --format json
 ```
 
-Event output is JSON Lines. Receipt output is one JSON object. Both commands
+Event output is JSON Lines. Text mode labels each file. JSON events have no
+source label and standalone preflight logs follow the publish journal.
+An archive containing only a preflight audit can succeed. To identify the
+last publish event, read `events.jsonl` directly in append order. This example prints the final record.
+
+```bash
+jq -cs 'last' /absolute/archive/events.jsonl
+```
+
+Receipt output is one JSON object. Both commands
 report unavailable workspace correlation on stderr. Plan IDs, package outcomes,
 and Git details describe the retained run. Use the matching checkout and
 `status --durable` to evaluate recovery. Reading an archive grants no rerun

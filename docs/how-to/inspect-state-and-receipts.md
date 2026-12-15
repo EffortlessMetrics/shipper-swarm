@@ -65,7 +65,9 @@ why the archived plan and Git details cannot establish workspace identity.
 Run durable status from the matching checkout before acting on a stopped run.
 
 The first command prints JSON Lines. It reads the publish journal first,
-then standalone preflight logs in filename order. The second prints one
+then standalone preflight logs in filename order. JSON Lines carry no source
+label and a standalone audit alone can succeed. Use `events.jsonl` directly
+to follow just the publish history. The second command prints one
 receipt as JSON. Check the exit status before using the output. A damaged
 sidecar can leave earlier complete logs on stdout. See
 [archive error handling](inspect-a-stalled-run.md#read-an-archive-when-the-checkout-is-unavailable).

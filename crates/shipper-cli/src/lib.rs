@@ -5681,7 +5681,7 @@ fn run_inspect_receipt(state_dir: &Path, format: &str) -> Result<()> {
     if inspection_file(&receipt_path)?.is_none() {
         bail!(
             "no receipt at {} — receipts are written at the end of a `shipper publish` or `shipper resume` run. \
-             Preserve the run and use `shipper inspect-events` with the same `--state-dir <path>`. \
+             Until you can verify the outcome, preserve the run and use `shipper inspect-events` with the same `--state-dir <path>`. \
              Check `shipper status --durable` from the matching checkout before any retry.",
             receipt_path.display()
         );
