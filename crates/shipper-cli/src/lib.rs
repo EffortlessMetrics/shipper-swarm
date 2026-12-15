@@ -515,6 +515,18 @@ fn global_package_selection(
     Ok(packages)
 }
 
+fn is_containment(cli: &Cli) -> bool {
+    matches!(
+        &cli.cmd,
+        Some(
+            Commands::Yank { .. }
+                | Commands::Remediate { .. }
+                | Commands::PlanYank { .. }
+                | Commands::FixForward { .. }
+        )
+    )
+}
+
 fn validate_cli_combinations(cli: &Cli) -> std::result::Result<(), clap::Error> {
     // Global flags can appear on opposite sides of a subcommand. Check the
     // combined values as well as clap's per-command conflict rules.
@@ -546,14 +558,50 @@ fn validate_cli_combinations(cli: &Cli) -> std::result::Result<(), clap::Error> 
             ));
         }
     }
-    let containment = matches!(
-        &cli.cmd,
-        Some(Commands::Yank { .. } | Commands::Remediate { .. })
-    );
+    // A discovery filter cannot safely narrow cleanup or the recorded
+    // entries of an incident plan. Refuse it before opening a workspace.
+    if matches!(cli.cmd, Some(Commands::Clean { .. }))
+        && (!cli.packages.is_empty()
+            || cli.registry.is_some()
+            || cli.registries.is_some()
+            || cli.all_registries
+            || cli.api_base.is_some())
+    {
+        return Err(cli_command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "clean cannot use --package or registry selectors. Choose an inactive --state-dir and archive it first. Cleanup includes every immediate subdirectory",
+        ));
+    }
+    let containment = is_containment(cli);
+    if containment && !cli.packages.is_empty() {
+        return Err(cli_command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--package cannot limit containment or successor planning. Review the complete receipt and every target before executing a plan",
+        ));
+    }
+    if containment && cli.api_base.is_some() {
+        return Err(cli_command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--api-base cannot select a containment target. Verify Cargo's registry mapping and use --registry with the receipt's registry name",
+        ));
+    }
     if containment && (cli.registries.is_some() || cli.all_registries) {
         return Err(cli_command().error(
             clap::error::ErrorKind::ArgumentConflict,
-            "yank and remediate support one registry; use --registry, not --registries or --all-registries",
+            "yank, remediate, plan-yank and fix-forward support one registry. Use --registry with the receipt's registry name",
+        ));
+    }
+    if matches!(
+        cli.cmd,
+        Some(Commands::Remediate {
+            execute_plan: None,
+            dry_run: false,
+            ..
+        })
+    ) {
+        return Err(cli_command().error(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "select --dry-run to prepare a plan or --execute-plan to run an approved plan",
         ));
     }
     let containment_execution = matches!(
@@ -933,7 +981,8 @@ EXAMPLES:
     /// Delete local run evidence after checking directory ownership.
     #[command(long_about = "\
 Delete retained run evidence from the state directory and every immediate
-subdirectory, regardless of registry or package. Archive the files first.
+subdirectory. Archive the files first. Package and registry filters are
+refused. Select the intended directory with `--state-dir`.
 For a stopped publish, preserve the evidence and check
 `shipper status --durable` before acting.
 
@@ -962,7 +1011,7 @@ and downloaded copies remain usable. There is no confirmation prompt.
 
 Check Cargo's registry mapping in this workspace. Select the matching
 `--registry` by name. An API URL cannot redirect Cargo. Plan execution
-visits every entry in order. Package selection cannot limit it.
+visits every entry in order. Package filters are refused.
 
 Inspect the registry, versions and reasons and obtain approval before
 running either form. Execution supports text only. If it stops, check
@@ -995,9 +1044,8 @@ EXAMPLES:
         #[arg(long, conflicts_with = "plan")]
         reason: Option<String>,
         /// Also mark the crate's existing receipt entry as compromised.
-        /// Ignored in `--plan` mode (plan execution already
-        /// carries per-entry reasons from the planning step).
-        #[arg(long)]
+        /// Only available for a single yank. Conflicts with `--plan`.
+        #[arg(long, conflicts_with = "plan")]
         mark_compromised: bool,
         /// **Plan execution mode.** Path to a yank plan JSON
         /// file (the `--format json` output of `shipper plan-yank`).
@@ -1015,7 +1063,8 @@ review. Never execute it as a shell script. Use JSON to save a plan for
 `yank --plan`.
 
 Graph mode needs the complete release checkout and matching `--registry`.
-Avoid package filters. Check every expected dependent against release records.
+Package filters are refused. Check every expected dependent against release
+records.
 Confirm each version still needs containment. A marker can record an earlier
 yank. Reasons appear in the plan and event log. Use a non-sensitive reference.
 Execution changes the registry immediately without a confirmation prompt.
@@ -1091,7 +1140,7 @@ dependent against the incident record. The reason is redacted in the plan.
 
 `--execute-plan` runs the recorded yanks only, with no confirmation prompt.
 Verify Cargo's registry mapping. Use the same workspace, state directory,
-plan path and single `--registry`. Package selection cannot limit execution.
+plan path and single `--registry`. Package filters are refused.
 Execution is text only. A stopped attempt can already have changed the
 registry. Reconcile the journal and remote state before acting again.
 Neither mode edits manifests or publishes a successor.
@@ -1167,16 +1216,14 @@ EXAMPLES:
     #[command(long_about = "\
 Generate a shell completion script on stdout.
 
-Supported shells: bash, elvish, fish, powershell, zsh. The script is
-printed, never installed — redirect it to wherever your shell loads
-completions from.
+Choose bash, elvish, fish, powershell or zsh. No workspace is needed.
+Shipper writes the script to stdout. Use a new file and check the exit
+status before installing it. A failed write can leave a partial script.
 
 EXAMPLES:
-    # Bash, for the current user:
-    shipper completion bash > ~/.local/share/bash-completion/completions/shipper
-
-    # Zsh, into a directory already on $fpath:
-    shipper completion zsh > \"${fpath[1]}/_shipper\"
+    # Run in an empty directory with the matching shell installed.
+    shipper completion bash > shipper.bash && bash -n shipper.bash
+    shipper completion zsh > _shipper && zsh -n _shipper
 ")]
     Completion {
         /// Shell to generate completions for.
@@ -1685,7 +1732,6 @@ const INTERRUPTED_RECOVERY: &str = "Preserve and inspect retained evidence. If r
 fn mark_publish_engine_error(
     error: anyhow::Error,
     format: &str,
-    configured_state_dir: &Path,
     evidence_state_dir: &Path,
 ) -> anyhow::Error {
     // A cleanup hold can be wrapped in the admission marker. Its more precise
@@ -1763,7 +1809,7 @@ fn mark_publish_engine_error(
         }
         let classification = classify_publish_early_error(&error);
         return mark_publish_early_error(
-            error.context(publish_failure_hint(configured_state_dir)),
+            error.context(publish_failure_hint(evidence_state_dir)),
             format,
             classification,
         );
@@ -1825,7 +1871,6 @@ fn mark_publish_engine_error(
 fn mark_resume_engine_error(
     error: anyhow::Error,
     format: &str,
-    configured_state_dir: &Path,
     evidence_state_dir: &Path,
     multi_target: Option<&str>,
 ) -> anyhow::Error {
@@ -1878,7 +1923,7 @@ fn mark_resume_engine_error(
         if let Some(hint) = inconclusive_precheck_hint(&error) {
             return error.context(hint);
         }
-        return error.context(resume_failure_hint(configured_state_dir));
+        return error.context(resume_failure_hint(evidence_state_dir));
     };
     let evidence = still_unknown_evidence(evidence_state_dir, true);
     let (safe_to_resume, next_action, next_action_reason) = match budget.minimum_max_attempts {
@@ -2228,6 +2273,9 @@ pub fn run() -> Result<std::process::ExitCode> {
         }
     };
 
+    // An explicit encryption policy must be checked before any Cargo
+    // process. For an implicit policy, reuse the discovered workspace root.
+    let mut discovered_root = None;
     let prechecked_config = if writes_execution_evidence(&cli) {
         let config = if let Some(path) = &cli.config {
             Some(
@@ -2240,8 +2288,10 @@ pub fn run() -> Result<std::process::ExitCode> {
             // Full metadata may fetch dependencies or write a lockfile.
             let root = shipper_core::cli_bridge::discover_workspace_root(&spec.manifest_path)
                 .map_err(|err| plan_error(err, None))?;
-            ShipperConfig::load_from_workspace_without_value_validation(&root)
-                .context("Failed to load config from workspace")?
+            let config = ShipperConfig::load_from_workspace_without_value_validation(&root)
+                .context("Failed to load config from workspace")?;
+            discovered_root = Some(root);
+            config
         };
         check_execution_encryption(&cli, config.as_ref().is_some_and(|c| c.encryption.enabled))?;
         Some(config)
@@ -2253,7 +2303,17 @@ pub fn run() -> Result<std::process::ExitCode> {
     // must be loaded before publish eligibility and plan identity are computed.
     // `doctor` and `ci` still diagnose environments whose metadata or plan is
     // unavailable; neither should require a successful plan to explain why.
-    let (planning_workspace, workspace_root, mut workspace_status) =
+    let retained = is_containment(&cli) || matches!(cli.cmd, Some(Commands::Clean { .. }));
+    let (planning_workspace, workspace_root, mut workspace_status) = if retained {
+        // Resolve paths without requiring a publish plan. Only the
+        // graph commands will load metadata, after reading the receipt.
+        let root = match discovered_root {
+            Some(root) => root,
+            None => shipper_core::cli_bridge::discover_workspace_root(&spec.manifest_path)
+                .context("cannot locate the selected workspace. Check --manifest-path and Cargo")?,
+        };
+        (None, root, doctor::WorkspaceStatus::Planned)
+    } else {
         match shipper_core::cli_bridge::PlanningWorkspace::load(&spec.manifest_path) {
             Ok(workspace) => {
                 let root = workspace.workspace_root().to_path_buf();
@@ -2268,7 +2328,8 @@ pub fn run() -> Result<std::process::ExitCode> {
                 )
             }
             Err(err) => return Err(plan_error(err, None)),
-        };
+        }
+    };
 
     // Load configuration file
     let config = if let Some(prechecked) = prechecked_config {
@@ -2397,7 +2458,9 @@ pub fn run() -> Result<std::process::ExitCode> {
 
     check_execution_encryption(&cli, opts.encryption.enabled)?;
 
-    let target_registries = if uses_catalog_targets(&cli) && !opts.registries.is_empty() {
+    let target_registries = if retained {
+        Vec::new()
+    } else if uses_catalog_targets(&cli) && !opts.registries.is_empty() {
         opts.registries.clone()
     } else {
         vec![spec.registry.clone()]
@@ -2475,7 +2538,11 @@ pub fn run() -> Result<std::process::ExitCode> {
             }
         }
     }
-    let planned = &planned_workspaces[0];
+    let primary_plan = || {
+        planned_workspaces
+            .first()
+            .context("missing release plan for this command")
+    };
 
     let structured_execution =
         matches!(cli.cmd.as_ref(), Some(Commands::Publish | Commands::Resume))
@@ -2484,11 +2551,13 @@ pub fn run() -> Result<std::process::ExitCode> {
 
     match cli.cmd.expect("subcommand checked above") {
         Commands::Plan => {
-            print_plan(planned, cli.verbose, &cli.format);
+            print_plan(primary_plan()?, cli.verbose, &cli.format);
         }
         Commands::Preflight { preflight_only } => {
             let rep = engine::run_preflight_in_place_with_options(
-                &mut planned_workspaces[0],
+                planned_workspaces
+                    .first_mut()
+                    .context("preflight requires a release plan")?,
                 &opts,
                 &mut reporter,
                 engine::PreflightRunOptions {
@@ -2499,7 +2568,8 @@ pub fn run() -> Result<std::process::ExitCode> {
             print_preflight(&rep, &cli.format);
         }
         Commands::Publish => {
-            if let Err(error) = engine::prevalidate_publish_registry_tokens(planned, &opts) {
+            if let Err(error) = engine::prevalidate_publish_registry_tokens(primary_plan()?, &opts)
+            {
                 let classification = classify_publish_early_error(&error);
                 let error = error.context(
                     "publish token prevalidation failed before execution; configure a token for every selected registry, then rerun publish",
@@ -2566,7 +2636,6 @@ pub fn run() -> Result<std::process::ExitCode> {
                             return Err(mark_publish_engine_error(
                                 error,
                                 &cli.format,
-                                &current_opts.state_dir,
                                 &evidence_state_dir,
                             ));
                         }
@@ -2642,7 +2711,6 @@ pub fn run() -> Result<std::process::ExitCode> {
                         mark_resume_engine_error(
                             error,
                             &cli.format,
-                            &current_opts.state_dir,
                             &evidence_state_dir,
                             (opts.registries.len() > 1).then_some(reg.name.as_str()),
                         )
@@ -2670,7 +2738,7 @@ pub fn run() -> Result<std::process::ExitCode> {
                 .map_or(std::process::ExitCode::SUCCESS, exit_code_for_result));
         }
         Commands::Rehearse => {
-            let outcome = engine::run_rehearsal(planned, &opts, &mut reporter)?;
+            let outcome = engine::run_rehearsal(primary_plan()?, &opts, &mut reporter)?;
 
             // Stdout is the operator-facing receipt: mirrors the live
             // publish path, so a human scanning the terminal sees one
@@ -2696,6 +2764,7 @@ pub fn run() -> Result<std::process::ExitCode> {
             }
         }
         Commands::Status { watch, durable } => {
+            let planned = primary_plan()?;
             if durable {
                 let state_dir = absolute_state_dir(planned, &opts);
                 status_durable::run(
@@ -2774,17 +2843,18 @@ pub fn run() -> Result<std::process::ExitCode> {
         }
         Commands::InspectEvents { follow } => {
             run_inspect_events(
-                &absolute_state_dir(planned, &opts),
+                &absolute_state_dir(primary_plan()?, &opts),
                 &cli.format,
                 follow,
                 false,
             )?;
         }
         Commands::InspectReceipt => {
-            run_inspect_receipt(&absolute_state_dir(planned, &opts), &cli.format)?;
+            run_inspect_receipt(&absolute_state_dir(primary_plan()?, &opts), &cli.format)?;
         }
         Commands::Ci(ci_cmd) => {
-            run_ci(ci_cmd, &opts.state_dir, &planned.workspace_root)?;
+            let yaml = ci::render(ci_cmd, &opts.state_dir)?;
+            std::io::stdout().lock().write_all(yaml.as_bytes())?;
         }
         Commands::Yank {
             crate_name,
@@ -2797,7 +2867,7 @@ pub fn run() -> Result<std::process::ExitCode> {
             use shipper_core::cargo;
             use shipper_core::engine::plan_yank;
 
-            let context = ContainmentContext::resolve(planned, &opts)?;
+            let context = ContainmentContext::resolve(&workspace_root, &spec.registry.name, &opts)?;
 
             // #98 PR 5 — plan execution mode. Dispatched entirely
             // separately from the single-yank path below; the two share
@@ -2972,7 +3042,7 @@ pub fn run() -> Result<std::process::ExitCode> {
 
             let receipt_path = from_receipt.unwrap_or_else(|| {
                 shipper_core::runtime::execution::resolve_state_dir(
-                    &planned.workspace_root,
+                    &workspace_root,
                     &opts.state_dir,
                 )
                 .join(shipper_core::state::execution_state::RECEIPT_FILE)
@@ -2985,17 +3055,25 @@ pub fn run() -> Result<std::process::ExitCode> {
                     .to_string()
             })?;
 
+            if starting_crate.is_some() || cli.registry.is_some() {
+                let context = containment::ContainmentContext::resolve(
+                    &workspace_root,
+                    &spec.registry.name,
+                    &opts,
+                )?;
+                context.validate_plan_registry("receipt", &receipt.registry.name)?;
+            }
+
             // Three mutually-informative modes:
             //   --starting-crate <N>   → graph mode (walk dependents)
             //   --compromised-only     → receipt-filter mode (marker)
             //   (default)              → receipt-filter mode (all Published)
             // clap's `conflicts_with` already rejects combinations at parse time.
             let plan = if let Some(ref starting) = starting_crate {
-                // Graph mode uses the *current workspace's* dependency graph,
-                // read from the planned workspace we already built upstream.
+                let graph = containment::receipt_graph(&workspace_root, &spec, &receipt)?;
                 plan_yank::build_plan_from_starting_crate(
                     &receipt,
-                    &planned.plan.dependencies,
+                    &graph,
                     starting,
                     reason.clone(),
                 )?
@@ -3029,7 +3107,7 @@ pub fn run() -> Result<std::process::ExitCode> {
 
             let receipt_path = from_receipt.unwrap_or_else(|| {
                 shipper_core::runtime::execution::resolve_state_dir(
-                    &planned.workspace_root,
+                    &workspace_root,
                     &opts.state_dir,
                 )
                 .join(shipper_core::state::execution_state::RECEIPT_FILE)
@@ -3044,6 +3122,14 @@ pub fn run() -> Result<std::process::ExitCode> {
                             .to_string()
                     })?;
 
+            if cli.registry.is_some() {
+                let context = containment::ContainmentContext::resolve(
+                    &workspace_root,
+                    &spec.registry.name,
+                    &opts,
+                )?;
+                context.validate_plan_registry("receipt", &plan.registry)?;
+            }
             match cli.format.as_str() {
                 "json" => {
                     let report = FixForwardJsonReport {
@@ -3065,14 +3151,14 @@ pub fn run() -> Result<std::process::ExitCode> {
             crate_name,
             target_version,
             reason,
-            dry_run,
+            dry_run: _,
             execute_plan,
         } => {
             use crate::containment::ContainmentContext;
             use shipper_core::cargo;
             use shipper_core::engine::{plan_yank, remediation};
 
-            let context = ContainmentContext::resolve(planned, &opts)?;
+            let context = ContainmentContext::resolve(&workspace_root, &spec.registry.name, &opts)?;
             let state_dir = &context.state_dir;
             if let Some(plan_path) = execute_plan {
                 let expected_plan_path =
@@ -3170,9 +3256,6 @@ pub fn run() -> Result<std::process::ExitCode> {
                 return Ok(std::process::ExitCode::SUCCESS);
             }
 
-            if !dry_run {
-                bail!("remediate currently supports planning only; rerun with --dry-run");
-            }
             let crate_name = crate_name.ok_or_else(|| {
                 anyhow::anyhow!("--crate is required when --execute-plan is not supplied")
             })?;
@@ -3192,9 +3275,11 @@ pub fn run() -> Result<std::process::ExitCode> {
                     .to_string()
             })?;
 
+            context.validate_plan_registry("receipt", &receipt.registry.name)?;
+            let graph = containment::receipt_graph(&workspace_root, &spec, &receipt)?;
             let plan = remediation::build_dry_run_plan(
                 &receipt,
-                &planned.plan.dependencies,
+                &graph,
                 &receipt_path,
                 &crate_name,
                 &target_version,
@@ -3216,7 +3301,7 @@ pub fn run() -> Result<std::process::ExitCode> {
         Commands::Clean { keep_receipt } => {
             run_clean(
                 &opts.state_dir,
-                &planned.workspace_root,
+                &workspace_root,
                 keep_receipt,
                 opts.force,
                 &cli.format,
@@ -3306,56 +3391,42 @@ fn preflight_failure_hint(state_dir: &Path) -> String {
     )
 }
 
-/// Operator-facing hint attached to a failed `publish` run.
-///
-/// Publish can fail mid-plan (network, ambiguous response, auth, version
-/// collision). In every case the authoritative record is
-/// `events.jsonl`; resuming (once the root cause is fixed) is how you
-/// continue without re-uploading successfully-published crates.
-fn publish_failure_hint(state_dir: &Path) -> String {
+/// Share the evidence location and read-only first steps across generic
+/// failures. A failed visibility check can follow an accepted upload.
+fn execution_failure_hint(command: &str, state_dir: &Path, blockers: &[&str]) -> String {
     let hint = format!(
-        "publish failed — next steps:\n  \
-         * inspect {dir}/events.jsonl (authoritative) and {dir}/state.json (projection)\n  \
-         * run `shipper status` to compare local versions to the registry\n  \
-         * after fixing the root cause, use `shipper resume` with the same registry, state directory and readiness settings\n  \
-         * run `shipper doctor` if auth / network is suspect",
+        "{command} failed — preserve the run evidence in {dir}\n  \
+         * inspect events.jsonl and state.json for accepted uploads and pending work\n  \
+         * run `shipper status --durable` for one registry at a time. Match the original checkout, manifest, package selection, config, `--registry` and `--state-dir`\n  \
+         * use `shipper status` with the same selection to check registry visibility. An unavailable registry cannot rule out an upload",
         dir = state_dir.display()
     );
-    with_common_blockers(
-        hint,
+    with_common_blockers(hint, blockers)
+}
+
+fn publish_failure_hint(state_dir: &Path) -> String {
+    execution_failure_hint(
+        "publish",
+        state_dir,
         &[
-            "ambiguous publish: inspect reconciliation evidence; do not blind-retry outside Shipper",
-            "rate limit or Retry-After: wait for Shipper's scheduled retry instead of restarting",
-            "version already exists: run `shipper status` before deciding to bump or resume",
-            "stale lock: verify no release is active before using `--force` or `shipper clean`",
-            "auth/network failure: run `shipper doctor` before resuming",
+            "ambiguous publish — inspect reconciliation evidence before considering resume",
+            "rate limit or Retry-After — wait for the scheduled retry instead of restarting",
+            "version already exists — check the exact version against the saved plan",
+            "stale lock — confirm the original publisher has stopped. Age alone cannot establish that",
+            "auth/network failure — run `shipper doctor` for the same registry",
         ],
     )
 }
 
-/// Operator-facing hint attached to a failed `resume` run.
-///
-/// The most common resume failure is a plan-ID mismatch: the workspace
-/// changed since the interrupted run, so the computed plan no longer
-/// matches the one recorded in `state.json`. Point operators at the
-/// two real paths out — delete state, or `--force-resume`.
 fn resume_failure_hint(state_dir: &Path) -> String {
-    let hint = format!(
-        "resume failed — next steps:\n  \
-         * if plan-ID mismatch: either `shipper clean` and start a fresh plan, \
-         or pass `--force-resume` if you understand the divergence\n  \
-         * inspect {dir}/events.jsonl for the authoritative event log\n  \
-         * inspect {dir}/state.json to see what was already published\n  \
-         * run `shipper status` to compare local versions to the registry",
-        dir = state_dir.display()
-    );
-    with_common_blockers(
-        hint,
+    execution_failure_hint(
+        "resume",
+        state_dir,
         &[
-            "state mismatch: compare the current plan with the saved `plan_id` before forcing",
-            "corrupt state: preserve `events.jsonl`, then rebuild or clean state intentionally",
-            "stale lock: verify no other release process owns the lock before forcing",
-            "ambiguous state: inspect `reconciliation.json` and let resume reconcile registry truth",
+            "state mismatch — restore the original checkout and package selection, then compare the plan IDs",
+            "corrupt state — retain the complete directory and check the event history before repair",
+            "stale lock — confirm the original publisher has stopped. Age alone cannot establish that",
+            "ambiguous state — inspect reconciliation.json and restore registry access before continuing",
         ],
     )
 }
@@ -6757,127 +6828,6 @@ fn format_millis(ms: u64) -> String {
     humantime::format_duration(Duration::from_millis(ms)).to_string()
 }
 
-fn run_ci(ci_cmd: CiCommands, state_dir: &Path, workspace_root: &Path) -> Result<()> {
-    let abs_state = if state_dir.is_absolute() {
-        state_dir.to_path_buf()
-    } else {
-        workspace_root.join(state_dir)
-    };
-
-    match ci_cmd {
-        CiCommands::GitHubActions => {
-            print!("{}", ci::github_actions_steps(state_dir)?);
-        }
-        CiCommands::GitLab => {
-            println!("# GitLab CI snippet for Shipper");
-            println!("# Add this to your .gitlab-ci.yml");
-            println!();
-            println!("publish:");
-            println!("  image: rust:latest");
-            println!("  stage: publish");
-            println!("  cache:");
-            println!("    key: ${{CI_COMMIT_REF_SLUG}}");
-            println!("    paths:");
-            println!("      - {}/", abs_state.display());
-            println!("      - target/");
-            println!("  script:");
-            println!("    - cargo install shipper --locked");
-            println!("    - shipper publish --quiet");
-            println!("  variables:");
-            println!("    CARGO_TERM_COLOR: \"always\"");
-            println!("    # Configure this in GitLab CI/CD settings (masked, protected)");
-            println!("    # CARGO_REGISTRY_TOKEN: \"...\"");
-            println!("  artifacts:");
-            println!("    paths:");
-            println!("      - {}/", abs_state.display());
-            println!("    expire_in: 1 day");
-            println!("    when: always");
-        }
-        CiCommands::CircleCI => {
-            println!("# CircleCI config snippet for Shipper");
-            println!("# Add this to your .circleci/config.yml");
-            println!();
-            println!("version: 2.1");
-            println!();
-            println!("jobs:");
-            println!("  publish:");
-            println!("    docker:");
-            println!("      - image: cimg/rust:latest");
-            println!("    steps:");
-            println!("      - checkout");
-            println!("      - restore_cache:");
-            println!("          keys:");
-            println!("            - shipper-state-{{{{ .Branch }}}}-{{{{ .Revision }}}}");
-            println!("            - shipper-state-{{{{ .Branch }}}}");
-            println!("            - shipper-state-");
-            println!("      - run:");
-            println!("          name: Install Shipper");
-            println!("          command: cargo install shipper --locked");
-            println!("      - run:");
-            println!("          name: Publish Crates");
-            println!("          command: shipper publish --quiet");
-            println!("          environment:");
-            println!("            CARGO_REGISTRY_TOKEN: ${{{{ CARGO_REGISTRY_TOKEN }}}}");
-            println!("      - save_cache:");
-            println!("          key: shipper-state-{{{{ .Branch }}}}-{{{{ .Revision }}}}");
-            println!("          paths:");
-            println!("            - {}", abs_state.display());
-            println!("      - store_artifacts:");
-            println!("          path: {}", abs_state.display());
-            println!("          destination: shipper-state");
-            println!();
-            println!("workflows:");
-            println!("  version: 2");
-            println!("  publish:");
-            println!("    jobs:");
-            println!("      - publish:");
-            println!("          filters:");
-            println!("            branches:");
-            println!("              only: main");
-            println!("          context: cargo-registry");
-        }
-        CiCommands::AzureDevOps => {
-            println!("# Azure DevOps pipeline snippet for Shipper");
-            println!("# Add this to your azure-pipelines.yml");
-            println!();
-            println!("trigger:");
-            println!("  - main");
-            println!();
-            println!("pool:");
-            println!("  vmImage: 'ubuntu-latest'");
-            println!();
-            println!("variables:");
-            println!("  CARGO_HOME: $(Pipeline.Workspace)/.cargo");
-            println!();
-            println!("steps:");
-            println!("  - task: Cache@2");
-            println!("    displayName: 'Cache Cargo and Shipper State'");
-            println!("    inputs:");
-            println!("      key: 'shipper | \"$(Agent.OS)\" | \"$(Build.SourceVersion)\"'");
-            println!("      restoreKeys: |");
-            println!("        shipper | \"$(Agent.OS)\"");
-            println!("        shipper");
-            println!("      path: $(CARGO_HOME)");
-            println!("      cacheHitVar: CACHE_RESTORED");
-            println!();
-            println!("  - script: cargo install shipper --locked");
-            println!("    displayName: 'Install Shipper'");
-            println!();
-            println!("  - script: shipper publish --quiet");
-            println!("    displayName: 'Publish Crates'");
-            println!("    env:");
-            println!("      CARGO_REGISTRY_TOKEN: $(CARGO_REGISTRY_TOKEN)");
-            println!();
-            println!("  - publish: {}", abs_state.display());
-            println!("    displayName: 'Publish Shipper State Artifact'");
-            println!("    condition: succeededOrFailed()");
-            println!("    artifact: 'shipper-state'");
-        }
-    }
-
-    Ok(())
-}
-
 /// What `clean` did to one path, in the order it happened.
 ///
 /// Collected rather than printed inline so the same walk can render as
@@ -7171,13 +7121,16 @@ fn run_config_with_loopback(cmd: ConfigCommands, allow_loopback: bool, quiet: bo
 }
 
 fn run_completion(shell: &Shell) -> Result<()> {
-    clap_complete::generate(
-        *shell,
-        &mut Cli::command(),
-        "shipper",
-        &mut std::io::stdout(),
-    );
-    Ok(())
+    // The script is bounded by the CLI definition. Even try_generate in
+    // clap_complete 4.6.12 can panic on a failed Fish helper write, so only
+    // give the generator an in-memory writer and own the fallible I/O here.
+    let mut script = Vec::new();
+    clap_complete::generate(*shell, &mut Cli::command(), "shipper", &mut script);
+    let mut output = std::io::stdout().lock();
+    output
+        .write_all(&script)
+        .and_then(|()| output.flush())
+        .context("failed to write shell completion script")
 }
 
 #[cfg(test)]
@@ -7238,7 +7191,6 @@ mod tests {
         let marked = mark_publish_engine_error(
             anyhow::anyhow!("unrelated engine failure"),
             "json",
-            Path::new("configured-state"),
             td.path(),
         );
         let publish_error = marked
@@ -8084,6 +8036,16 @@ mod tests {
     #[test]
     fn publish_failure_hint_names_ambiguity_rate_limit_and_lock_blockers() {
         let hint = publish_failure_hint(Path::new(".shipper"));
+        assert!(
+            hint.contains("shipper status --durable")
+                && hint.contains("one registry at a time")
+                && hint.contains("--state-dir"),
+            "{hint}"
+        );
+        assert!(
+            !hint.contains("shipper clean") && !hint.contains("--force"),
+            "{hint}"
+        );
 
         for expected in [
             "ambiguous publish",
@@ -8099,6 +8061,16 @@ mod tests {
     #[test]
     fn resume_failure_hint_names_state_and_reconciliation_blockers() {
         let hint = resume_failure_hint(Path::new(".shipper"));
+        assert!(
+            hint.contains("shipper status --durable")
+                && hint.contains("one registry at a time")
+                && hint.contains("--state-dir"),
+            "{hint}"
+        );
+        assert!(
+            !hint.contains("shipper clean") && !hint.contains("--force"),
+            "{hint}"
+        );
 
         for expected in [
             "state mismatch",
