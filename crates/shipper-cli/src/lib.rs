@@ -12,19 +12,21 @@
 //! shipper (install façade) -> shipper-cli (this crate) -> shipper-core (engine)
 //! ```
 //!
-//! The `shipper` binary on crates.io is a three-line wrapper that
-//! calls [`run`]. This crate also ships its own `shipper-cli` binary,
-//! another three-line wrapper over [`run`], for callers that want the
-//! adapter crate installed directly (`cargo install shipper-cli`) or
-//! for workspace-local development.
+//! The `shipper` and `shipper-cli` binaries call [`run_process`] to install
+//! process-level termination handling, then report errors with [`report_error`].
+//! Install `shipper` for normal use.
 //!
 //! ## Embedding
 //!
-//! Most callers should use the `shipper` CLI directly. If you need to
-//! embed the exact CLI surface in another Rust program — for example,
-//! a wrapper that invokes `shipper` with extra preflight steps — call
-//! [`run`]. For programmatic use without a `clap` dependency, depend
-//! on [`shipper_core`](https://crates.io/crates/shipper-core) instead.
+//! Call [`run`] when your wrapper owns signal handling. It reads the process
+//! arguments. Propagate its exit code and render failures with [`report_error`].
+//! Clap may exit the process for help or usage errors. Use [`shipper_core`]
+//! to drive the engine directly without parsing process arguments.
+
+// Compile the wrapper shipped on the crate page without running its CLI.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};

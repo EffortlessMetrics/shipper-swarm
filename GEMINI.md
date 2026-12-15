@@ -18,7 +18,7 @@
 - **Architecture (three-crate product shape, #95):**
     - **`crates/shipper-core` (Engine):** Library only, no CLI deps. Owns planning, preflight, engine execution, registry interaction, state/receipts/events, remediation primitives. Stable embedding surface.
     - **`crates/shipper-cli` (CLI adapter):** Owns `clap` parsing, subcommand dispatch, help text, progress rendering. Exposes `pub fn run()`.
-    - **`crates/shipper` (Install face):** 3-line binary forwarding to `shipper_cli::run()`; library re-exports a curated subset of `shipper-core`. This is what users `cargo install`.
+    - **`crates/shipper` (Install face):** Binary calling `shipper_cli::run_process()`; library re-exports a curated subset of `shipper-core`. This is what users `cargo install`.
 
 ## Building and Running
 
@@ -63,10 +63,10 @@
     - `types.rs`: Shared data structures (re-exports `shipper-types`).
 - `crates/shipper-cli/src/`:
     - `lib.rs`: `pub fn run()` — argparse + subcommand dispatch.
-    - `main.rs`: 3-line wrapper over `shipper_cli::run()`.
+    - `main.rs`: calls `shipper_cli::run_process()`.
     - `output/`: Progress bars, formatting.
 - `crates/shipper/src/`:
     - `lib.rs`: Curated re-export of `shipper-core`.
-    - `bin/shipper.rs`: 3-line wrapper over `shipper_cli::run()`.
+    - `bin/shipper.rs`: calls `shipper_cli::run_process()`.
 - `templates/`: Example CI/CD configurations (GitHub/GitLab).
 - `fuzz/`: Fuzzing targets for robust state loading and token resolution.

@@ -16,10 +16,9 @@ categories = ["command-line-utilities", "development-tools"]
 # Stdlib-only — no vergen — to keep the supply chain tight.
 build = "build.rs"
 
-# Real CLI adapter (#95 three-crate split). The library exposes
-# `pub fn run() -> anyhow::Result<()>` as the programmatic entrypoint;
-# the `shipper-cli` binary forwards to it for backward compatibility.
-# The `shipper` package on crates.io does the same forwarding.
+# Both binaries call `run_process()` for process-level signal handling.
+# Wrappers that own their signals can use `run()`. Both entry points
+# return `anyhow::Result<std::process::ExitCode>`.
 [[bin]]
 name = "shipper-cli"
 path = "src/main.rs"
