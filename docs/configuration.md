@@ -240,8 +240,14 @@ jitter = 0.5
 
 Supported strategies are `immediate`, `exponential`, `linear` and `constant`.
 The total attempt limit and base delay must be positive. The maximum delay
-must be at least the base delay. Set jitter in the range 0.0 through 1.0.
+must be at least the base delay.
 A remaining attempt never authorizes a blind retry after an ambiguous upload.
+
+Use a finite number from `0.0` through `1.0` for `retry.jitter`,
+`readiness.jitter_factor` and `--retry-jitter`. Both endpoints are valid.
+Shipper rejects `nan` and infinity. Fix invalid file values even if you plan
+to override them with a preset or a CLI flag. Run `shipper config validate`
+to check the file before running a plan.
 
 `retry.per_error` class policies are unsupported. Earlier versions accepted
 them without changing execution; remove every `retryable`, `ambiguous`, or
