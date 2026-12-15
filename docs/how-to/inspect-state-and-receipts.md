@@ -32,10 +32,52 @@ identity, cross-host liveness, or an unavailable process probe can remain
 `unknown`. A `NotLive` observation by itself is not permission to resume; use
 the reported rerun posture and reason.
 
+A malformed lock record leaves liveness uncertain. For an otherwise
+consistent unfinished run, expect `unknown` with `inspect_events` and no
+resume command.
+
+Run it from the matching Cargo workspace with the same manifest, package,
+configuration, registry and state-directory selection as the retained run.
+Durable status still invokes Cargo metadata to construct that plan. It does
+not probe the registry for publication visibility, but it is not a standalone
+artifact validator when the workspace or metadata is unavailable. The narrower
+`inspect-events` and `inspect-receipt` views do not establish this correlated
+result.
+
 Corrupt JSON or JSONL is a command error, not an `unknown` status. Evidence
 loading stops before the durable envelope is rendered: the command exits `1`,
 keeps stdout empty, and reports the parse failure on stderr. Preserve the
 original file for diagnosis instead of expecting a rerun posture.
+
+## Inspect a downloaded archive
+
+Point at the directory containing the plaintext files. For a multi-registry
+run, choose one registry subdirectory at a time.
+
+```bash
+shipper inspect-events --state-dir /archive/run --format json
+shipper inspect-receipt --state-dir /archive/run --format json
+```
+
+An explicit absolute path lets both commands run without Cargo or a checkout.
+Default and relative paths use the workspace. The message on stderr explains
+why the archived plan and Git details cannot establish workspace identity.
+Run durable status from the matching checkout before acting on a stopped run.
+
+The first command prints JSON Lines. It reads the publish journal first,
+then standalone preflight logs in filename order. JSON Lines carry no source
+label and a standalone audit alone can succeed. Use `events.jsonl` directly
+to follow just the publish history. The second command prints one
+receipt as JSON. Check the exit status before using the output. A damaged
+sidecar can leave earlier complete logs on stdout. See
+[archive error handling](inspect-a-stalled-run.md#read-an-archive-when-the-checkout-is-unavailable).
+
+Both receipt formats show the recorded execution result. For receipts written
+by Shipper 0.4.0 in schema v2, an omitted result means `partial_failure` if
+any package is neither published nor skipped. An explicit result wins.
+Inspection leaves the original bytes intact and never fills missing
+environment fields from your machine. A successful inspection means the
+file was readable. Check the result and the package rows separately.
 
 ## Reading events
 
@@ -134,20 +176,32 @@ set:
 
 ## Verifying consistency
 
-If you want to sanity-check that events and state agree:
+Use the supported correlated status for a consistency decision:
 
 ```bash
-# package_published events
-jq -r 'select(.event_type.type == "package_published") | .package' .shipper/events.jsonl | sort > /tmp/events_published.txt
-
-# packages with state.state == "published"
-jq -r '.packages[] | select(.state.state == "published") | "\(.name)@\(.version)"' .shipper/state.json | sort > /tmp/state_published.txt
-
-diff /tmp/events_published.txt /tmp/state_published.txt
+shipper status --durable --format json
 ```
 
-They should match exactly. If they do not, events are authoritative and the
-disagreement must be investigated rather than papered over by resume.
+Read `.outcome.status`, `.outcome.execution_result`,
+`.outcome.safe_to_resume` and `.outcome.next_action` together. `terminal`
+describes a completed invocation; it does not by itself say every package
+published successfully. A partial or failed terminal run still needs the
+reported next action. Command exit zero means a report was produced, not
+permission to publish or resume. Malformed evidence is a command error.
+
+The raw `package_published` filter above is a **partial view**, not an
+independent consistency checker. A trusted `package_skipped` event with reason
+`resume: state already published` can legitimately support a Published state
+without a `package_published` event in that segment. Repeated execution
+segments and packages outside a scoped invocation also need the engine's
+correlation rules. Consequently, counting or diffing those two raw lists can
+report a disagreement for valid recovery evidence, or miss a real discrepancy.
+
+For an `evidence_disagreement`, `identity_mismatch`, `ambiguous` or `unknown`
+report, preserve the original evidence and investigate the reported reason.
+Do not delete, sort, rewrite or manufacture events to make a raw projection
+match. Inspect the original receipt and reconciliation record alongside the
+journal; use the same selected plan for a later supported recovery decision.
 
 ## See also
 

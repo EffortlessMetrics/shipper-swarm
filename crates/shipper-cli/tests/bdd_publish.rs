@@ -3,6 +3,10 @@
 //! These tests describe the expected behavior of shipper in various scenarios
 //! using Given-When-Then style documentation.
 
+#[path = "support/registry.rs"]
+mod registry;
+
+use registry::TestRegistry;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -220,43 +224,22 @@ fn path_sep() -> &'static str {
     if cfg!(windows) { ";" } else { ":" }
 }
 
-struct TestRegistry {
+fn spawn_registry(statuses: Vec<u16>, expected_requests: usize) -> TestRegistry {
+    TestRegistry::new(statuses, expected_requests, "{}")
+}
+
+struct IndexRegistry {
     base_url: String,
     handle: thread::JoinHandle<()>,
 }
 
-impl TestRegistry {
+impl IndexRegistry {
     fn join(self) {
         self.handle.join().expect("join server");
     }
 }
 
-fn spawn_registry(statuses: Vec<u16>, expected_requests: usize) -> TestRegistry {
-    let server = Server::http("127.0.0.1:0").expect("server");
-    let base_url = format!("http://{}", server.server_addr());
-    let handle = thread::spawn(move || {
-        for idx in 0..expected_requests {
-            let req = match server.recv_timeout(Duration::from_secs(30)) {
-                Ok(Some(r)) => r,
-                _ => break,
-            };
-            let status = statuses
-                .get(idx)
-                .copied()
-                .or_else(|| statuses.last().copied())
-                .unwrap_or(404);
-            let resp = Response::from_string("{}")
-                .with_status_code(StatusCode(status))
-                .with_header(
-                    Header::from_bytes("Content-Type", "application/json").expect("header"),
-                );
-            req.respond(resp).expect("respond");
-        }
-    });
-    TestRegistry { base_url, handle }
-}
-
-fn spawn_index_readiness_registry(crate_name: &str, version: &str) -> TestRegistry {
+fn spawn_index_readiness_registry(crate_name: &str, version: &str) -> IndexRegistry {
     let server = Server::http("127.0.0.1:0").expect("server");
     let base_url = format!("http://{}", server.server_addr());
     let api_path = format!("/api/v1/crates/{crate_name}/{version}");
@@ -307,7 +290,7 @@ fn spawn_index_readiness_registry(crate_name: &str, version: &str) -> TestRegist
         assert_eq!(index_reads, 2, "precheck and post-upload index reads");
     });
 
-    TestRegistry { base_url, handle }
+    IndexRegistry { base_url, handle }
 }
 
 fn shipper_cmd() -> Command {
@@ -1151,106 +1134,58 @@ mod error_handling {
 
 mod ci_templates {
     use super::*;
+    use yaml_serde::Value;
 
-    // Scenario: GitHub Actions template is valid YAML
+    fn template(provider: &str) -> Value {
+        let td = tempdir().expect("tempdir");
+        create_workspace(td.path());
+
+        let output = loopback_shipper_cmd()
+            .arg("--manifest-path")
+            .arg(td.path().join("Cargo.toml"))
+            .arg("ci")
+            .arg(provider)
+            .assert()
+            .success();
+        yaml_serde::from_slice(&output.get_output().stdout).expect("valid CI template YAML")
+    }
+
     #[test]
     fn given_github_actions_template_then_is_valid_yaml() {
-        let td = tempdir().expect("tempdir");
-        create_workspace(td.path());
-
-        let mut cmd = loopback_shipper_cmd();
-        let out = cmd
-            .arg("--manifest-path")
-            .arg(td.path().join("Cargo.toml"))
-            .arg("ci")
-            .arg("github-actions")
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-
-        let stdout = String::from_utf8(out).expect("utf8");
-        // Basic YAML validation - should parse without error
-        let _: serde_yaml::Value = serde_yaml::from_str(&stdout).expect("should be valid YAML");
+        let yaml = template("github-actions");
+        let steps = yaml.as_sequence().expect("GitHub Actions steps");
+        assert!(steps.iter().any(|step| step["run"].is_string()));
+        assert!(steps.iter().any(|step| step["uses"].is_string()));
     }
 
-    // Scenario: GitLab CI template is valid YAML
     #[test]
     fn given_gitlab_template_then_is_valid_yaml() {
-        let td = tempdir().expect("tempdir");
-        create_workspace(td.path());
-
-        let mut cmd = loopback_shipper_cmd();
-        let out = cmd
-            .arg("--manifest-path")
-            .arg(td.path().join("Cargo.toml"))
-            .arg("ci")
-            .arg("gitlab")
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-
-        let stdout = String::from_utf8(out).expect("utf8");
-        let _: serde_yaml::Value = serde_yaml::from_str(&stdout).expect("should be valid YAML");
+        let yaml = template("gitlab");
+        let script = yaml["publish"]["script"]
+            .as_sequence()
+            .expect("publish script");
+        assert!(script.iter().any(|line| line == "shipper publish --quiet"));
     }
 
-    // Scenario: CircleCI template is valid YAML
     #[test]
     fn given_circleci_template_then_is_valid_yaml() {
-        let td = tempdir().expect("tempdir");
-        create_workspace(td.path());
-
-        let mut cmd = loopback_shipper_cmd();
-        let out = cmd
-            .arg("--manifest-path")
-            .arg(td.path().join("Cargo.toml"))
-            .arg("ci")
-            .arg("circleci")
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-
-        let stdout = String::from_utf8(out).expect("utf8");
-        let _: serde_yaml::Value = serde_yaml::from_str(&stdout).expect("should be valid YAML");
-        assert!(
-            stdout.contains("restore_cache"),
-            "CircleCI template should include restore_cache"
-        );
-        assert!(
-            stdout.contains("save_cache"),
-            "CircleCI template should include save_cache"
-        );
+        let yaml = template("circleci");
+        let steps = yaml["jobs"]["publish"]["steps"]
+            .as_sequence()
+            .expect("publish steps");
+        for action in ["restore_cache", "save_cache"] {
+            assert!(
+                steps.iter().any(|step| step[action].is_mapping()),
+                "missing {action}"
+            );
+        }
     }
 
-    // Scenario: Azure DevOps template is valid YAML
     #[test]
     fn given_azure_devops_template_then_is_valid_yaml() {
-        let td = tempdir().expect("tempdir");
-        create_workspace(td.path());
-
-        let mut cmd = loopback_shipper_cmd();
-        let out = cmd
-            .arg("--manifest-path")
-            .arg(td.path().join("Cargo.toml"))
-            .arg("ci")
-            .arg("azure-devops")
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-
-        let stdout = String::from_utf8(out).expect("utf8");
-        let _: serde_yaml::Value = serde_yaml::from_str(&stdout).expect("should be valid YAML");
-        assert!(
-            stdout.contains("Cache@2"),
-            "Azure DevOps template should include Cache task"
-        );
+        let yaml = template("azure-devops");
+        let steps = yaml["steps"].as_sequence().expect("Azure pipeline steps");
+        assert!(steps.iter().any(|step| step["task"] == "Cache@2"));
     }
 }
 
@@ -1280,7 +1215,7 @@ mod output_sanitization {
         }
         let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
 
-        let registry = spawn_registry(vec![404, 200], 4);
+        let registry = spawn_registry(vec![404, 200], 2);
 
         loopback_shipper_cmd()
             .arg("--manifest-path")
