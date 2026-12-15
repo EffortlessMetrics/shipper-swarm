@@ -36,7 +36,15 @@ and Git details describe the retained run. Use the matching checkout and
 permission.
 
 A one-time inspection exits with a nonzero status if the requested evidence
-is missing or malformed. The live
+is missing or malformed. One-time event inspection reads each regular log in
+full before printing its events. If a later regular preflight sidecar is
+malformed, stdout retains events from the earlier complete logs and stderr
+names the failed sidecar. Check the exit status before treating the output
+as a complete archive. A broken sidecar link fails during discovery, before
+output. If the journal is also malformed or is a directory, stderr names
+the journal first.
+
+The live
 `inspect-events --follow` mode waits for the authoritative log and its next
 complete event. Relative paths and the default directory continue to resolve
 against the Cargo workspace root.

@@ -98,6 +98,16 @@ pub fn preflight_only_events_path(state_dir: &Path, session_id: &str) -> PathBuf
 
 /// Return all preflight-only event sidecars in lexical order.
 pub fn preflight_only_events_paths(state_dir: &Path) -> Result<Vec<PathBuf>> {
+    discover_preflight_only_events(state_dir, false)
+}
+
+/// List regular retained sidecars, reporting any matching link whose target
+/// cannot be resolved. Linked targets are never included as sidecar inputs.
+pub fn retained_preflight_only_events_paths(state_dir: &Path) -> Result<Vec<PathBuf>> {
+    discover_preflight_only_events(state_dir, true)
+}
+
+fn discover_preflight_only_events(state_dir: &Path, check_links: bool) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
 
     if !state_dir.exists() {
@@ -109,14 +119,9 @@ pub fn preflight_only_events_paths(state_dir: &Path) -> Result<Vec<PathBuf>> {
     {
         let entry =
             entry.with_context(|| format!("failed to read entry in {}", state_dir.display()))?;
-        let file_type = entry
+        let kind = entry
             .file_type()
             .with_context(|| format!("failed to stat {}", entry.path().display()))?;
-
-        if !file_type.is_file() {
-            continue;
-        }
-
         let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -124,7 +129,14 @@ pub fn preflight_only_events_paths(state_dir: &Path) -> Result<Vec<PathBuf>> {
         if file_name.starts_with(PREFLIGHT_ONLY_EVENTS_FILE_PREFIX)
             && file_name.ends_with(PREFLIGHT_ONLY_EVENTS_FILE_SUFFIX)
         {
-            paths.push(entry.path());
+            let path = entry.path();
+            if kind.is_file() {
+                paths.push(path);
+            } else if check_links && kind.is_symlink() {
+                fs::metadata(&path).with_context(|| {
+                    format!("failed to resolve retained sidecar {}", path.display())
+                })?;
+            }
         }
     }
 

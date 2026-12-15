@@ -5158,19 +5158,14 @@ fn print_receipt(
     }
 }
 
-fn run_inspect_events(
-    state_dir: &Path,
-    format: &str,
-    follow: bool,
-    require_log: bool,
-) -> Result<()> {
+fn run_inspect_events(state_dir: &Path, format: &str, follow: bool, retained: bool) -> Result<()> {
     if follow {
         return follow_authoritative_event_log(state_dir, format);
     }
 
-    let event_logs = discover_event_logs(state_dir)?;
+    let event_logs = discover_event_logs(state_dir, retained)?;
     if event_logs.is_empty() {
-        if require_log {
+        if retained {
             bail!("No event logs found under {}", state_dir.display());
         }
         // In `--format json` this command emits JSON Lines — one event per
@@ -5186,8 +5181,7 @@ fn run_inspect_events(
     }
 
     for (idx, events_path) in event_logs.iter().enumerate() {
-        let event_log = shipper_core::state::events::EventLog::read_existing_from_file(events_path)
-            .with_context(|| format!("failed to read event log from {}", events_path.display()))?;
+        let event_log = read_inspection_log(events_path)?;
 
         if format != "json" {
             println!("Event log: {}", events_path.display());
@@ -5297,19 +5291,55 @@ fn write_follow_event_line<W: Write>(
     Ok(())
 }
 
-fn discover_event_logs(state_dir: &Path) -> Result<Vec<PathBuf>> {
+fn read_inspection_log(path: &Path) -> Result<shipper_core::state::events::EventLog> {
+    shipper_core::state::events::EventLog::read_existing_from_file(path)
+        .with_context(|| format!("failed to read event log from {}", path.display()))
+}
+
+fn discover_event_logs(state_dir: &Path, retained: bool) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     let authoritative = shipper_core::state::events::events_path(state_dir);
-    if authoritative.exists() {
-        paths.push(authoritative);
-    }
-
-    let mut seen = BTreeSet::new();
-    for path in shipper_core::state::events::preflight_only_events_paths(state_dir)? {
-        if seen.insert(path.clone()) {
-            paths.push(path);
+    // Resolve the authoritative link first so a broken sidecar cannot mask it.
+    match std::fs::symlink_metadata(&authoritative) {
+        Ok(entry) => {
+            if retained && entry.is_symlink() {
+                std::fs::metadata(&authoritative).with_context(|| {
+                    format!(
+                        "failed to resolve authoritative journal {}",
+                        authoritative.display()
+                    )
+                })?;
+            }
+            paths.push(authoritative);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to stat event log {}", authoritative.display()));
         }
     }
+
+    let sidecars = if retained {
+        match shipper_core::state::events::retained_preflight_only_events_paths(state_dir) {
+            Ok(sidecars) => sidecars,
+            Err(sidecar_error) => {
+                // Discovery precedes output. Preserve the journal's own read error
+                // when both sources are damaged, without opening a pipe or device.
+                if let Some(journal) = paths.first() {
+                    let kind = std::fs::metadata(journal)
+                        .with_context(|| format!("failed to stat event log {}", journal.display()))?
+                        .file_type();
+                    if kind.is_file() || kind.is_dir() {
+                        read_inspection_log(journal)?;
+                    }
+                }
+                return Err(sidecar_error);
+            }
+        }
+    } else {
+        shipper_core::state::events::preflight_only_events_paths(state_dir)?
+    };
+    paths.extend(sidecars);
 
     Ok(paths)
 }
@@ -6591,7 +6621,7 @@ impl PreparedCleanDirectory {
         }
 
         // Remove event logs (authoritative + preflight-only sidecars)
-        for events_path in discover_event_logs(dir)? {
+        for events_path in discover_event_logs(dir, false)? {
             if events_path.exists() {
                 std::fs::remove_file(&events_path).with_context(|| {
                     format!("failed to remove events file {}", events_path.display())
@@ -8567,7 +8597,7 @@ mode = "fast"
         let sidecar = state_dir.join("preflight-only-20260421T010101000000000Z-pid1.events.jsonl");
         fs::write(&sidecar, "{}").expect("write sidecar");
 
-        let discovered = discover_event_logs(&state_dir).expect("discover event logs");
+        let discovered = discover_event_logs(&state_dir, false).expect("discover event logs");
         assert_eq!(discovered, vec![sidecar]);
     }
 }

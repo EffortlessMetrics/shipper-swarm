@@ -3912,6 +3912,97 @@ fn retained_inspection_rejects_missing_and_corrupt_evidence() {
     assert!(!root.path().join("Cargo.lock").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn inspect_events_refuses_a_dangling_journal_before_reading_sidecars() {
+    let root = tempdir().unwrap();
+    let archive = root.path().join("archive");
+    let journal = archive.join("events.jsonl");
+    let sidecar = archive.join("preflight-only-other.events.jsonl");
+    let event = r#"{"timestamp":"2025-01-01T00:00:00Z","event_type":{"type":"plan_created","plan_id":"sidecar-only","package_count":1},"package":"all"}"#;
+    write_file(&sidecar, event);
+    std::os::unix::fs::symlink("missing-journal", &journal).unwrap();
+
+    for format in ["json", "text"] {
+        shipper_cmd()
+            .current_dir(root.path())
+            .arg("--state-dir")
+            .arg(&archive)
+            .args(["inspect-events", "--format", format])
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(contains(journal.display().to_string()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn retained_inspection_names_a_dangling_sidecar_with_or_without_a_journal() {
+    let root = tempdir().unwrap();
+    let archive = root.path().join("archive");
+    fs::create_dir(&archive).unwrap();
+    let sidecar = archive.join("preflight-only-other.events.jsonl");
+    std::os::unix::fs::symlink("missing-sidecar", &sidecar).unwrap();
+    let journal = archive.join("events.jsonl");
+    let event = r#"{"timestamp":"2025-01-01T00:00:00Z","event_type":{"type":"plan_created","plan_id":"retained","package_count":1},"package":"all"}"#;
+
+    for has_journal in [true, false] {
+        if has_journal {
+            write_file(&journal, event);
+        } else {
+            fs::remove_file(&journal).unwrap();
+        }
+        for format in ["json", "text"] {
+            shipper_cmd()
+                .current_dir(root.path())
+                .arg("--state-dir")
+                .arg(&archive)
+                .args(["inspect-events", "--format", format])
+                .assert()
+                .code(1)
+                .stdout("")
+                .stderr(contains(sidecar.display().to_string()));
+            assert_eq!(
+                fs::read_link(&sidecar).unwrap(),
+                Path::new("missing-sidecar")
+            );
+            assert!(!archive.join("missing-sidecar").exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn retained_inspection_reports_journal_damage_before_a_dangling_sidecar() {
+    for directory in [false, true] {
+        let root = tempdir().unwrap();
+        let archive = root.path().join("archive");
+        fs::create_dir(&archive).unwrap();
+        let journal = archive.join("events.jsonl");
+        if directory {
+            fs::create_dir(&journal).unwrap();
+        } else {
+            write_file(&journal, "{bad json\n");
+        }
+        let sidecar = archive.join("preflight-only-other.events.jsonl");
+        std::os::unix::fs::symlink("missing-sidecar", &sidecar).unwrap();
+
+        for format in ["json", "text"] {
+            shipper_cmd()
+                .current_dir(root.path())
+                .arg("--state-dir")
+                .arg(&archive)
+                .args(["inspect-events", "--format", format])
+                .assert()
+                .code(1)
+                .stdout("")
+                .stderr(contains(journal.display().to_string()))
+                .stderr(contains(sidecar.display().to_string()).not());
+        }
+    }
+}
+
 /// Snapshot: inspect-events with a populated events file.
 #[test]
 fn inspect_events_with_data_snapshot() {

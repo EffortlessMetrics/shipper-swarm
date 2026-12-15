@@ -1,5 +1,5 @@
 kind: added
-body: Inspect retained events and receipts from an absolute state directory without Cargo or the source checkout. Archive inspection reports unavailable workspace correlation and grants no permission to rerun.
+body: Inspect retained events and receipts from an absolute state directory without Cargo or the source checkout. Archive inspection reports unavailable workspace correlation and grants no permission to rerun. Broken journal and preflight sidecar links report their paths before retained events are displayed. A broken sidecar link does not mask a malformed journal or a directory at its path.
 time: 2026-11-20T00:00:00Z
 custom:
   Audience: Operators
