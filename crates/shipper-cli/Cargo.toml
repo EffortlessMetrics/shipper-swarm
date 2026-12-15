@@ -6,6 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 description = "CLI adapter for Shipper; install the user-facing `shipper` package unless embedding the adapter."
 readme = "README.md"
+# This integration test reads the workspace guide outside the crate.
+exclude = ["tests/e2e_config_guide.rs"]
 documentation = "https://docs.rs/shipper-cli"
 homepage.workspace = true
 repository.workspace = true
