@@ -70,6 +70,13 @@ receipt as JSON. Check the exit status before using the output. A damaged
 sidecar can leave earlier complete logs on stdout. See
 [archive error handling](inspect-a-stalled-run.md#read-an-archive-when-the-checkout-is-unavailable).
 
+Both receipt formats show the recorded execution result. For receipts written
+by Shipper 0.4.0 in schema v2, an omitted result means `partial_failure` if
+any package is neither published nor skipped. An explicit result wins.
+Inspection leaves the original bytes intact and never fills missing
+environment fields from your machine. A successful inspection means the
+file was readable. Check the result and the package rows separately.
+
 ## Reading events
 
 ```bash

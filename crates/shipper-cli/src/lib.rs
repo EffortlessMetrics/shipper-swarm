@@ -5686,9 +5686,9 @@ fn run_inspect_receipt(state_dir: &Path, format: &str) -> Result<()> {
             receipt_path.display()
         );
     }
-    let content = std::fs::read_to_string(&receipt_path)
+    let content = std::fs::read(&receipt_path)
         .with_context(|| format!("failed to read receipt from {}", receipt_path.display()))?;
-    let receipt: shipper_core::types::Receipt = serde_json::from_str(&content).map_err(|err| {
+    let receipt = shipper_core::cli_bridge::decode_retained_receipt(&content).map_err(|err| {
         anyhow::anyhow!(
             "failed to parse receipt from {} at line {}, column {}",
             receipt_path.display(),
@@ -5717,6 +5717,10 @@ fn run_inspect_receipt(state_dir: &Path, format: &str) -> Result<()> {
     println!("=======");
     println!();
     println!("Plan ID: {}", receipt.plan_id);
+    println!(
+        "Execution result: {}",
+        execution_result_name(&receipt.execution_result)
+    );
     println!(
         "Registry: {} ({})",
         receipt.registry.name, receipt.registry.api_base

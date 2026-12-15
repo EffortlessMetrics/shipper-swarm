@@ -3871,10 +3871,80 @@ fn retained_inspection_works_without_cargo_or_workspace() {
         .failure()
         .stderr(contains("failed to load release plan"));
     assert!(log.is_file());
+    assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
+    // A legacy migration would populate missing fields from the machine
+    // viewing the archive, including a Cargo probe. Fail without doing that.
+    fs::remove_file(&log).unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_slice(&receipt_bytes).unwrap();
+    legacy["receipt_version"] = "shipper.receipt.v1".into();
+    legacy.as_object_mut().unwrap().remove("environment");
+    let original = serde_json::to_vec(&legacy).unwrap();
+    fs::write(&receipt, &original).unwrap();
+    shipper_cmd()
+        .current_dir(outside.path())
+        .env("CARGO", &fake)
+        .env("SHIPPER_CARGO_BIN", &fake)
+        .env("PATH", &search_path)
+        .env("SHIPPER_FAKE_CARGO_LOG", &log)
+        .arg("--state-dir")
+        .arg(&evidence)
+        .args(["inspect-receipt", "--format", "json"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("failed to parse receipt"));
+    assert!(!log.exists());
+    assert_eq!(fs::read(receipt).unwrap(), original);
     assert_eq!(fs::read(events).unwrap(), event.as_bytes());
-    assert_eq!(fs::read(receipt).unwrap(), receipt_bytes);
     assert_eq!(fs::read_dir(evidence).unwrap().count(), 2);
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+#[serial_test::serial]
+fn retained_inspection_preserves_legacy_partial_and_explicit_results() {
+    let root = tempdir().unwrap();
+    create_workspace(root.path());
+    let archive = root.path().join(".shipper");
+    let path = archive.join("receipt.json");
+    write_remediation_receipt(&path);
+    let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    raw["environment"]["shipper_version"] = "0.4.0".into();
+    raw["packages"][0]["state"] = serde_json::json!({"state":"pending"});
+    raw["packages"][0]["attempts"] = 0.into();
+    raw.as_object_mut().unwrap().remove("execution_result");
+    for (explicit, expected) in [
+        (None, "partial_failure"),
+        (Some("success"), "success"),
+        (Some("complete_failure"), "complete_failure"),
+    ] {
+        if let Some(value) = explicit {
+            raw["execution_result"] = value.into();
+        }
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        for dir in [archive.as_path(), Path::new(".shipper")] {
+            let inspect = |format| {
+                shipper_cmd()
+                    .current_dir(root.path().join("demo"))
+                    .args(["inspect-receipt", "--format", format, "--state-dir"])
+                    .arg(dir)
+                    .assert()
+                    .success()
+                    .get_output()
+                    .stdout
+                    .clone()
+            };
+            let json: serde_json::Value = serde_json::from_slice(&inspect("json")).unwrap();
+            assert_eq!(json["execution_result"], expected);
+            let text = String::from_utf8(inspect("text")).unwrap();
+            assert!(
+                text.contains(&format!("Execution result: {expected}")),
+                "{text}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
 }
 
 #[test]
