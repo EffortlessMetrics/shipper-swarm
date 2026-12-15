@@ -193,6 +193,14 @@ fn normalize_tempdir_paths(raw: &str, tempdir: &Path) -> String {
         normalized = normalized.replace(drive_stripped, "<TMPDIR>");
     }
 
+    // Cargo can show the fixture relative to the current package. The
+    // common ancestor varies when testing an archive under the temp root.
+    // Match only complete components from this fixture, even with spaces.
+    for (separator, _) in slash_path.match_indices('/') {
+        let relative = &slash_path[separator + 1..];
+        normalized = normalized.replace(&format!("../{relative}/"), "<TMPDIR>/");
+    }
+
     if let Some(leaf_name) = tempdir.file_name().and_then(|name| name.to_str()) {
         let variants = [format!("Temp/{leaf_name}"), format!("temp/{leaf_name}")];
         for variant in variants {
@@ -227,6 +235,20 @@ fn normalize_tempdir_paths_handles_mnt_stripped_cargo_diagnostics() {
         normalize_tempdir_paths(raw, Path::new("/mnt/ci-scratch/tmp/run/.tmp123")),
         "--> <TMPDIR>/Cargo.toml:1:6"
     );
+}
+
+#[test]
+fn normalize_tempdir_paths_handles_cargo_relative_to_an_unpacked_crate() {
+    for relative in ["../../../.tmp123", "../../test build/.tmp123"] {
+        let raw = format!("--> {relative}/Cargo.toml:1:6 (also .tmp1234/Cargo.toml)");
+        assert_eq!(
+            normalize_stderr(&normalize_tempdir_paths(
+                &raw,
+                Path::new("/test build/.tmp123")
+            )),
+            "--> <TMPDIR>/Cargo.toml:1:6 (also .tmp1234/Cargo.toml)"
+        );
+    }
 }
 
 #[test]
@@ -1654,7 +1676,10 @@ fn plan_multi_crate_snapshot() {
 /// Snapshot: inspect-events output when no events file exists.
 #[test]
 fn inspect_events_empty_snapshot() {
-    let td = tempdir().expect("tempdir");
+    let td = tempfile::Builder::new()
+        .prefix("release evidence ")
+        .tempdir()
+        .expect("tempdir");
     create_workspace(td.path());
 
     let output = loopback_shipper_cmd()
@@ -1670,7 +1695,10 @@ fn inspect_events_empty_snapshot() {
         .clone();
 
     let stdout = String::from_utf8(output).expect("utf8");
-    assert_snapshot!("inspect_events_empty", normalize_output(&stdout));
+    assert_snapshot!(
+        "inspect_events_empty",
+        normalize_output(&normalize_tempdir_paths(&stdout, td.path()))
+    );
 }
 
 // ===========================================================================
@@ -3399,7 +3427,7 @@ fn resume_no_state_file_snapshot() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_snapshot!(
         "resume_no_state_file",
-        normalize_output(&normalize_stderr(&stderr))
+        normalize_output(&normalize_tempdir_stderr(&stderr, td.path()))
     );
 }
 
@@ -4266,7 +4294,10 @@ fn inspect_events_with_data_snapshot() {
 
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_snapshot!("inspect_events_with_data", normalize_output(&stdout));
+    assert_snapshot!(
+        "inspect_events_with_data",
+        normalize_output(&normalize_tempdir_paths(&stdout, td.path()))
+    );
 }
 
 /// Snapshot: inspect-events --format json omits human headers.
@@ -5000,7 +5031,7 @@ fn inspect_events_malformed_snapshot() {
     );
     assert_snapshot!(
         "inspect_events_malformed",
-        normalize_output(&normalize_stderr(&combined))
+        normalize_output(&normalize_tempdir_stderr(&combined, td.path()))
     );
 }
 
