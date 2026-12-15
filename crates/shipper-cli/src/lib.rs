@@ -2176,6 +2176,11 @@ pub fn run() -> Result<std::process::ExitCode> {
         return Ok(std::process::ExitCode::from(2));
     }
 
+    // Reject invalid explicit jitter before Cargo metadata can write a lockfile.
+    if let Some(jitter) = cli.retry_jitter {
+        shipper_config::validate_jitter("--retry-jitter", jitter)?;
+    }
+
     // Reject explicit encryption requests without launching Cargo. An implicit
     // workspace configuration still needs Cargo's authoritative root discovery.
     check_execution_encryption(&cli, cli.encrypt)?;

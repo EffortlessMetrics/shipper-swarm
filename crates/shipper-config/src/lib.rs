@@ -55,7 +55,7 @@ pub mod runtime;
 mod retry_support;
 mod runtime_options;
 
-pub use retry_support::validate_per_error_config;
+pub use retry_support::{validate_jitter, validate_per_error_config};
 
 /// Nested policy configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -719,10 +719,7 @@ impl ShipperConfig {
             bail!("retry.max_delay must be greater than or equal to retry.base_delay");
         }
 
-        // Validate jitter
-        if self.retry.jitter < 0.0 || self.retry.jitter > 1.0 {
-            bail!("retry.jitter must be between 0.0 and 1.0");
-        }
+        validate_jitter("retry.jitter", self.retry.jitter)?;
 
         // Validate lock_timeout
         if self.lock.timeout.is_zero() {
@@ -738,9 +735,7 @@ impl ShipperConfig {
             bail!("readiness.poll_interval must be greater than 0");
         }
 
-        if self.readiness.jitter_factor < 0.0 || self.readiness.jitter_factor > 1.0 {
-            bail!("readiness.jitter_factor must be between 0.0 and 1.0");
-        }
+        validate_jitter("readiness.jitter_factor", self.readiness.jitter_factor)?;
 
         // Validate parallel config
         if self.parallel.max_concurrent == 0 {
