@@ -239,6 +239,11 @@ Use [the archive guide](../how-to/inspect-state-and-receipts.md#inspect-a-downlo
 for file selection and handling partial output. Only the matching checkout
 can supply the plan for `status --durable`.
 
+Both commands return exit code `1` on a failed stdout write, including a
+closed pipe or a full destination. The error goes to stderr even with
+`--quiet`. Treat any partial output as incomplete. `inspect-receipt` adds
+status colors only on a terminal and honors a nonempty `NO_COLOR`.
+
 ## Check the installed version
 
 Use `shipper --version` for the package version on one line.
