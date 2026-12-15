@@ -287,6 +287,9 @@ workspace discovery.
   reports the minimum larger ceiling that can permit another attempt, or stops
   for investigation if the supported ceiling range is exhausted.
 - `--base-delay <duration>`, `--max-delay <duration>` — backoff envelope
+- `--retry-jitter <fraction>` controls how much to randomize the retry delay.
+  Use a finite number from `0.0` (no jitter) through `1.0` (full jitter).
+  The [retry settings](../configuration.md#retry) in the file must also be valid.
 - `--readiness-timeout <duration>` and `--readiness-poll <duration>` control
   registry visibility waits. Legacy `--verify-timeout` and `--verify-poll`
   still parse but have no effect on this wait.
