@@ -43,8 +43,8 @@ use shipper_core::registry::{RegistryPolicy, ValidatedRegistry};
 use shipper_core::runtime::execution::pkg_key;
 use shipper_core::types::{
     ErrorClass, EventType, ExecutionResult, ExecutionState, Finishability, PackageProgress,
-    PackageState, PlannedPackage, PreflightPackage, PreflightReport, PublishEvent, Registry,
-    ReleasePlan, ReleaseSpec, RuntimeOptions,
+    PackageState, PlannedPackage, PreflightCheckStatus, PreflightPackage, PreflightReport,
+    PublishEvent, Registry, ReleasePlan, ReleaseSpec, RuntimeOptions,
 };
 
 mod ci;
@@ -120,14 +120,14 @@ struct Cli {
     #[arg(long, global = true)]
     allow_dirty: bool,
 
-    /// Skip owners/permissions preflight.
+    /// Skip the public owners query during preflight.
     #[arg(long, global = true)]
     skip_ownership_check: bool,
 
     /// Require a registry token during strict-ownership preflight and before publish execution.
-    /// Preflight also fails when ownership verification fails.
+    /// Preflight also fails on public owners query errors.
     ///
-    /// Note: crates.io token scopes may not allow querying owners; this is best-effort.
+    /// A successful public owners query does not prove publish authority.
     #[arg(long, global = true)]
     strict_ownership: bool,
 
@@ -397,28 +397,51 @@ fn uses_catalog_targets(cli: &Cli) -> bool {
     )
 }
 
-// Clap has already validated option syntax, but a repeated global option on
-// the other side of the command replaces its earlier value in ArgMatches.
-// Reject this ambiguity before interpreting the surviving destination.
-fn validate_destination_occurrences(
+// Clap validates each level separately, then replaces the parent's global
+// values with the child's, even for Append. Check the original occurrences
+// before planning so a wrapper and its caller cannot silently change targets.
+fn global_package_selection(
+    command: &Command,
     args: impl Iterator<Item = std::ffi::OsString>,
-) -> std::result::Result<(), clap::Error> {
+) -> std::result::Result<Vec<String>, clap::Error> {
+    let single: BTreeSet<_> = command
+        .get_arguments()
+        .filter(|arg| arg.is_global_set() && matches!(arg.get_action(), clap::ArgAction::Set))
+        .filter_map(|arg| arg.get_long())
+        .collect();
     let mut seen = BTreeSet::new();
-    for arg in args.take_while(|arg| arg != "--") {
-        let Some(value) = arg.to_str() else { continue };
-        let flag = value.split_once('=').map_or(value, |(flag, _)| flag);
-        if matches!(
-            flag,
-            "--registry" | "--registries" | "--api-base" | "--rehearsal-registry"
-        ) && !seen.insert(flag.to_owned())
-        {
+    let mut packages = Vec::new();
+    let mut args = args.take_while(|arg| arg != "--");
+    while let Some(arg) = args.next() {
+        // Keep non-UTF-8 path values opaque. Only the ASCII flag name is
+        // compared, and errors never include the supplied value.
+        let arg = arg.to_string_lossy();
+        let Some(option) = arg.strip_prefix("--") else {
+            continue;
+        };
+        let (name, attached) = option
+            .split_once('=')
+            .map_or((option, None), |(name, value)| (name, Some(value)));
+        if name == "package" {
+            // Both forms have already passed Clap's required String parser.
+            let package = attached
+                .map(String::from)
+                .or_else(|| args.next()?.into_string().ok())
+                .ok_or_else(|| {
+                    cli_command().error(
+                        clap::error::ErrorKind::InvalidValue,
+                        "expected --package <name>",
+                    )
+                })?;
+            packages.push(package);
+        } else if single.contains(name) && !seen.insert(name.to_owned()) {
             return Err(cli_command().error(
                 clap::error::ErrorKind::ArgumentConflict,
-                format!("{flag} cannot be used multiple times"),
+                format!("--{name} cannot be used multiple times"),
             ));
         }
     }
-    Ok(())
+    Ok(packages)
 }
 
 fn validate_cli_combinations(cli: &Cli) -> std::result::Result<(), clap::Error> {
@@ -599,6 +622,9 @@ registry reachability, token availability, dry-run, ownership — and
 prints a `Finishability` verdict (PROVEN / NOT PROVEN / FAILED). No
 crate is uploaded. Run this before `publish` on any run you cannot
 afford to restart from scratch.
+
+Preflight reserves the journal and isolates its audit when publication
+evidence exists. Use --preflight-only to avoid reading the retained run.
 
 EXAMPLES:
     # Run preflight across the whole workspace:
@@ -820,6 +846,7 @@ EXAMPLES:
     /// Clean state files (state.json, receipt.json, events.jsonl, preflight-only-*.events.jsonl).
     #[command(long_about = "\
 Delete the run artifacts under `state_dir` (default `.shipper`).
+Keep sparse-index data and guard files, including in a registry named `cache`.
 
 Removes `state.json`, `receipt.json`, `events.jsonl`, and any
 `preflight-only-*.events.jsonl` sidecars. This discards the authoritative
@@ -1133,6 +1160,10 @@ impl CliReporter {
 }
 
 impl Reporter for CliReporter {
+    fn suppress_webhook_warnings(&self) -> bool {
+        self.suppress_errors
+    }
+
     fn info(&mut self, msg: &str) {
         if !self.quiet {
             eprintln!("[info] {msg}");
@@ -1699,7 +1730,26 @@ fn mark_resume_engine_error(
     format: &str,
     configured_state_dir: &Path,
     evidence_state_dir: &Path,
+    multi_target: Option<&str>,
 ) -> anyhow::Error {
+    if shipper_core::cli_bridge::is_empty_resume(&error) {
+        if let Some(registry) = multi_target {
+            return anyhow::anyhow!(
+                "no publish state for registry '{registry}' in {}. Other targets may have published. \
+                 Preserve each directory and run `shipper status --durable` separately with \
+                 each registry's `--state-dir` and a single-registry `--config` matching its \
+                 name, API, index and policy before continuing.",
+                evidence_state_dir.display()
+            );
+        }
+        return anyhow::anyhow!(
+            "nothing to resume: no publish state at {}\n  \
+             * run `shipper plan` to preview the release\n  \
+             * run `shipper publish` to start it — `resume` continues \
+             an interrupted run, it does not begin one",
+            shipper_core::state::execution_state::state_path(evidence_state_dir).display()
+        );
+    }
     if matches!(
         engine::classify_publish_stop(&error),
         Some(engine::PublishStopClassification::CleanupIncomplete)
@@ -1977,23 +2027,24 @@ pub fn run() -> Result<std::process::ExitCode> {
     // help flags) so the manual Command can carry long_help-only arg scoping
     // that derive-only Cli::parse() cannot express. Return ExitCode (PR #417:
     // exit-code vocabulary) so the process can exit 2 on PartialFailure.
-    let matches = cli_command().get_matches();
-    let cli = Cli::from_arg_matches(&matches)?;
+    let mut command = cli_command();
+    let matches = command.get_matches_mut();
+    let mut cli = Cli::from_arg_matches(&matches)?;
 
     if cli.version {
         print_version(cli.verbose);
         return Ok(std::process::ExitCode::SUCCESS);
     }
 
-    if let Err(error) = validate_destination_occurrences(std::env::args_os().skip(1))
-        .and_then(|()| validate_cli_combinations(&cli))
-    {
+    cli.packages = global_package_selection(&command, std::env::args_os().skip(1))
+        .unwrap_or_else(|error| error.exit());
+    if let Err(error) = validate_cli_combinations(&cli) {
         error.exit();
     }
 
     // Handle Config commands early (they don't need workspace plan)
     if let Some(Commands::Config(config_cmd)) = &cli.cmd {
-        run_config_with_loopback(config_cmd.clone(), cli.allow_loopback)?;
+        run_config_with_loopback(config_cmd.clone(), cli.allow_loopback, cli.quiet)?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
 
@@ -2310,9 +2361,10 @@ pub fn run() -> Result<std::process::ExitCode> {
     }
     let planned = &planned_workspaces[0];
 
-    let structured_publish =
-        matches!(cli.cmd.as_ref(), Some(Commands::Publish)) && cli.format == "json";
-    let mut reporter = CliReporter::new(cli.quiet || structured_publish, structured_publish);
+    let structured_execution =
+        matches!(cli.cmd.as_ref(), Some(Commands::Publish | Commands::Resume))
+            && cli.format == "json";
+    let mut reporter = CliReporter::new(cli.quiet || structured_execution, structured_execution);
 
     match cli.cmd.expect("subcommand checked above") {
         Commands::Plan => {
@@ -2347,7 +2399,7 @@ pub fn run() -> Result<std::process::ExitCode> {
             let mut worst_outcome: Option<ExecutionResult> = None;
             for current_planned in planned_workspaces {
                 let reg = &current_planned.plan.registry;
-                if opts.registries.len() > 1 && !structured_publish {
+                if opts.registries.len() > 1 && !structured_execution {
                     println!(
                         "\n🚀 Publishing to registry: {} ({})",
                         reg.name, reg.api_base
@@ -2362,7 +2414,7 @@ pub fn run() -> Result<std::process::ExitCode> {
 
                 let total_packages = current_planned.plan.packages.len();
                 let mut progress =
-                    ProgressReporter::new(total_packages, cli.quiet || structured_publish);
+                    ProgressReporter::new(total_packages, cli.quiet || structured_execution);
                 let package_positions: BTreeMap<String, usize> = current_planned
                     .plan
                     .packages
@@ -2429,16 +2481,11 @@ pub fn run() -> Result<std::process::ExitCode> {
             let mut worst_outcome: Option<ExecutionResult> = None;
             for current_planned in planned_workspaces {
                 let reg = &current_planned.plan.registry;
-                if opts.registries.len() > 1 {
-                    if cli.format == "json" {
-                        eprintln!();
-                        eprintln!("Resuming for registry: {} ({})", reg.name, reg.api_base);
-                    } else {
-                        println!(
-                            "\n🔄 Resuming for registry: {} ({})",
-                            reg.name, reg.api_base
-                        );
-                    }
+                if opts.registries.len() > 1 && !structured_execution {
+                    println!(
+                        "\n🔄 Resuming for registry: {} ({})",
+                        reg.name, reg.api_base
+                    );
                 }
 
                 let mut current_opts = opts.clone();
@@ -2450,34 +2497,10 @@ pub fn run() -> Result<std::process::ExitCode> {
                     &current_planned.workspace_root,
                     &current_opts.state_dir,
                 );
-                let resumable_state =
-                    evidence_state_dir.join(shipper_core::state::execution_state::STATE_FILE);
-                if !resumable_state.exists() {
-                    // A hold may be retained only in events if the projection
-                    // save failed. Missing state must never turn that hold into
-                    // advice to start another publish. Existing state goes
-                    // through the engine's shared admission boundary below.
-                    engine::validate_publish_cleanup_safety(&evidence_state_dir).map_err(
-                        |error| {
-                            mark_resume_engine_error(
-                                error,
-                                &cli.format,
-                                &current_opts.state_dir,
-                                &evidence_state_dir,
-                            )
-                        },
-                    )?;
-                    bail!(
-                        "nothing to resume: no publish state at {}\n  \
-                         * run `shipper plan` to preview the release\n  \
-                         * run `shipper publish` to start it — `resume` continues \
-                         an interrupted run, it does not begin one",
-                        resumable_state.display()
-                    );
-                }
 
                 let total_packages = current_planned.plan.packages.len();
-                let progress = ProgressReporter::new(total_packages, cli.quiet);
+                let progress =
+                    ProgressReporter::new(total_packages, cli.quiet || structured_execution);
                 let package_positions: BTreeMap<String, usize> = current_planned
                     .plan
                     .packages
@@ -2505,6 +2528,7 @@ pub fn run() -> Result<std::process::ExitCode> {
                             &cli.format,
                             &current_opts.state_dir,
                             &evidence_state_dir,
+                            (opts.registries.len() > 1).then_some(reg.name.as_str()),
                         )
                     })?;
 
@@ -3978,8 +4002,18 @@ fn print_preflight(rep: &PreflightReport, format: &str) {
                     Some(shipper_core::types::AuthType::Unknown) => "Unknown",
                     None => "-",
                 };
-                let ownership = if p.ownership_verified { "✓" } else { "✗" };
-                let dry_run = if p.dry_run_passed { "✓" } else { "✗" };
+                let ownership = if p.ownership_verified {
+                    "verified"
+                } else {
+                    "unverified"
+                };
+                let dry_run = match p.dry_run_status {
+                    PreflightCheckStatus::Passed => "passed",
+                    PreflightCheckStatus::Failed => "failed",
+                    PreflightCheckStatus::Skipped => "skipped",
+                    PreflightCheckStatus::NotApplicable => "n/a",
+                    PreflightCheckStatus::Unknown => "unknown",
+                };
 
                 println!(
                     "│ {:<19} │ {:<7} │ {:<8} │ {:<8} │ {:<13} │ {:<11} │ {:<11} │",
@@ -3995,7 +4029,9 @@ fn print_preflight(rep: &PreflightReport, format: &str) {
             let failed_packages: Vec<_> = rep
                 .packages
                 .iter()
-                .filter(|p| !p.dry_run_passed && p.dry_run_output.is_some())
+                .filter(|p| {
+                    p.dry_run_status == PreflightCheckStatus::Failed && p.dry_run_output.is_some()
+                })
                 .collect();
 
             if !failed_packages.is_empty() {
@@ -4019,7 +4055,11 @@ fn print_preflight(rep: &PreflightReport, format: &str) {
             let already_published = rep.packages.iter().filter(|p| p.already_published).count();
             let new_crates = rep.packages.iter().filter(|p| p.is_new_crate).count();
             let ownership_verified = rep.packages.iter().filter(|p| p.ownership_verified).count();
-            let dry_run_passed = rep.packages.iter().filter(|p| p.dry_run_passed).count();
+            let dry_run_passed = rep
+                .packages
+                .iter()
+                .filter(|p| p.dry_run_status.is_passed())
+                .count();
 
             println!("Summary:");
             println!("  Total packages: {}", total);
@@ -4039,7 +4079,7 @@ fn print_preflight(rep: &PreflightReport, format: &str) {
             }
             println!();
 
-            print_preflight_proof_explanation(rep, total, dry_run_passed);
+            print_preflight_proof_explanation(rep);
 
             println!("Result: {}", preflight_outcome_summary(&report.outcome));
             match report.outcome.next_action.command_line() {
@@ -4068,7 +4108,7 @@ fn build_preflight_outcome(rep: &PreflightReport) -> PreflightOutcomeReport {
         }
         Finishability::NotProven => OperatorAction::posture(
             ActionKind::InvestigateUnknowns,
-            "inspect the ownership and authentication gaps, correct configuration if needed, then rerun preflight with the same selection",
+            "inspect the verification, ownership and authentication gaps, correct configuration if needed, then rerun preflight with the same selection",
         ),
         Finishability::Failed => OperatorAction::posture(
             ActionKind::ResolveBlockers,
@@ -4085,10 +4125,9 @@ fn build_preflight_outcome(rep: &PreflightReport) -> PreflightOutcomeReport {
 
 fn all_packages_are_first_publish_candidates(rep: &PreflightReport) -> bool {
     !rep.packages.is_empty()
-        && rep
-            .packages
-            .iter()
-            .all(|package| package.is_new_crate && package.dry_run_passed)
+        && rep.packages.iter().all(|package| {
+            package.is_new_crate && !package.already_published && package.dry_run_status.is_passed()
+        })
 }
 
 fn preflight_outcome_summary(outcome: &PreflightOutcomeReport) -> &'static str {
@@ -4138,7 +4177,17 @@ mod preflight_outcome_tests {
             is_new_crate,
             auth_type: None,
             ownership_verified,
+            owners_query_status: if ownership_verified {
+                PreflightCheckStatus::Passed
+            } else {
+                PreflightCheckStatus::Failed
+            },
             dry_run_passed,
+            dry_run_status: if dry_run_passed {
+                PreflightCheckStatus::Passed
+            } else {
+                PreflightCheckStatus::Failed
+            },
             dry_run_output: None,
         }
     }
@@ -4217,15 +4266,93 @@ mod preflight_outcome_tests {
         ensure!(!outcome.next_action.requires_confirmation);
         Ok(())
     }
+
+    #[test]
+    fn skipped_and_legacy_checks_create_gaps_without_fabricating_passes_or_failures() {
+        for (status, gap) in [
+            (PreflightCheckStatus::Skipped, "dry_run_skipped"),
+            (
+                PreflightCheckStatus::NotApplicable,
+                "dry_run_not_applicable",
+            ),
+            (PreflightCheckStatus::Unknown, "dry_run_unverified"),
+        ] {
+            let mut checked = package("new", true, false, true);
+            // Legacy booleans cannot override factual execution status.
+            checked.dry_run_status = status;
+            let assessment = report(Finishability::NotProven, true, vec![checked]);
+            let output = build_preflight_json_report(&assessment);
+            assert!(
+                output
+                    .proofs
+                    .iter()
+                    .all(|item| !item.id.starts_with("local_dry_run"))
+            );
+            assert!(output.failed_checks.is_empty());
+            assert!(
+                output
+                    .gaps
+                    .iter()
+                    .any(|item| item.id == gap && item.packages == ["new@1.0.0"])
+            );
+            assert_eq!(
+                output.outcome.next_action.kind,
+                ActionKind::InvestigateUnknowns
+            );
+        }
+    }
+
+    #[test]
+    fn successful_public_query_is_separate_from_publish_authority() {
+        let mut checked = package("existing", false, false, true);
+        checked.owners_query_status = PreflightCheckStatus::Passed;
+        let assessment = report(Finishability::NotProven, true, vec![checked]);
+        let output = build_preflight_json_report(&assessment);
+        assert!(
+            output
+                .proofs
+                .iter()
+                .any(|item| item.id == "owners_query" && item.status == "completed")
+        );
+        assert!(
+            output
+                .proofs
+                .iter()
+                .any(|item| item.id == "local_dry_run" && item.status == "passed")
+        );
+        assert_eq!(output.gaps.len(), 1);
+        assert_eq!(output.gaps[0].id, "ownership_unverified");
+        assert_eq!(output.outcome.status, Finishability::NotProven);
+        assert_eq!(
+            output.outcome.next_action.kind,
+            ActionKind::InvestigateUnknowns
+        );
+    }
+
+    #[test]
+    fn only_executed_failures_enter_failed_checks() {
+        let failed = package("failed", false, false, false);
+        let mut skipped = package("skipped", false, false, false);
+        skipped.dry_run_status = PreflightCheckStatus::Skipped;
+        let assessment = report(Finishability::Failed, true, vec![failed, skipped]);
+        let output = build_preflight_json_report(&assessment);
+        assert_eq!(output.failed_checks.len(), 1);
+        assert_eq!(output.failed_checks[0].packages, ["failed@1.0.0"]);
+        assert!(output.gaps.iter().any(|item| item.id == "dry_run_skipped"));
+    }
 }
 
 fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_> {
     let total = rep.packages.len();
-    let dry_run_passed = rep.packages.iter().filter(|p| p.dry_run_passed).count();
+    let dry_run_passed = rep
+        .packages
+        .iter()
+        .filter(|p| p.dry_run_status.is_passed())
+        .count();
     let dry_run_failed = rep
         .packages
         .iter()
-        .filter(|p| !p.dry_run_passed)
+        .filter(|p| p.dry_run_status == PreflightCheckStatus::Failed)
         .collect::<Vec<_>>();
     let ownership_unverified = rep
         .packages
@@ -4234,7 +4361,7 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
         .collect::<Vec<_>>();
 
     let mut proofs = Vec::new();
-    if dry_run_failed.is_empty() {
+    if total > 0 && dry_run_passed == total {
         proofs.push(PreflightEvidenceItem {
             id: "local_dry_run",
             status: "passed",
@@ -4259,22 +4386,24 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
             packages: rep
                 .packages
                 .iter()
-                .filter(|p| p.dry_run_passed)
+                .filter(|p| p.dry_run_status.is_passed())
                 .map(package_ref)
                 .collect(),
         });
     }
 
-    proofs.push(PreflightEvidenceItem {
-        id: "registry_version_checks",
-        status: "completed",
-        summary: format!(
-            "Registry version/new-crate checks completed for {} {}.",
-            total,
-            package_noun(total)
-        ),
-        packages: rep.packages.iter().map(package_ref).collect(),
-    });
+    if total > 0 {
+        proofs.push(PreflightEvidenceItem {
+            id: "registry_version_checks",
+            status: "completed",
+            summary: format!(
+                "Registry version/new-crate checks completed for {} {}.",
+                total,
+                package_noun(total)
+            ),
+            packages: rep.packages.iter().map(package_ref).collect(),
+        });
+    }
 
     if let Some(estimate) = &rep.estimated_publish_duration {
         proofs.push(PreflightEvidenceItem {
@@ -4288,13 +4417,63 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
         });
     }
 
+    let queried = rep
+        .packages
+        .iter()
+        .filter(|p| p.owners_query_status.is_passed())
+        .map(package_ref)
+        .collect::<Vec<_>>();
+    if !queried.is_empty() {
+        proofs.push(PreflightEvidenceItem {
+            id: "owners_query",
+            status: "completed",
+            summary: format!(
+                "Public owners queries succeeded for {} of {} {}; this does not establish credential scope or publish authority.",
+                queried.len(), total, package_noun(total)
+            ),
+            packages: queried,
+        });
+    }
+
     let mut gaps = Vec::new();
+    for (status, id, summary) in [
+        (
+            PreflightCheckStatus::Skipped,
+            "dry_run_skipped",
+            "Dry-run verification was skipped by policy or configuration.",
+        ),
+        (
+            PreflightCheckStatus::NotApplicable,
+            "dry_run_not_applicable",
+            "No applicable dry-run verification was executed.",
+        ),
+        (
+            PreflightCheckStatus::Unknown,
+            "dry_run_unverified",
+            "Dry-run execution evidence is missing or from an older unqualified report.",
+        ),
+    ] {
+        let packages = rep
+            .packages
+            .iter()
+            .filter(|p| p.dry_run_status == status)
+            .map(package_ref)
+            .collect::<Vec<_>>();
+        if !packages.is_empty() {
+            gaps.push(PreflightEvidenceItem {
+                id,
+                status: "not_proven",
+                summary: summary.to_string(),
+                packages,
+            });
+        }
+    }
     if !ownership_unverified.is_empty() {
         gaps.push(PreflightEvidenceItem {
             id: "ownership_unverified",
             status: "not_proven",
             summary: format!(
-                "Ownership was not verified for {} of {} {}.",
+                "Publish authority was not established for {} of {} {}; a public owners query does not prove credential scope.",
                 ownership_unverified.len(),
                 total,
                 package_noun(total)
@@ -4310,7 +4489,7 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
         gaps.push(gap);
     }
 
-    let failed_checks = dry_run_failed
+    let mut failed_checks: Vec<_> = dry_run_failed
         .iter()
         .copied()
         .map(|package| PreflightEvidenceItem {
@@ -4320,6 +4499,16 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
             packages: vec![package_ref(package)],
         })
         .collect();
+    // The engine can report an executed workspace failure with no selected
+    // packages. There is no package row on which to preserve that failure.
+    if total == 0 && rep.finishability == Finishability::Failed {
+        failed_checks.push(PreflightEvidenceItem {
+            id: "workspace_dry_run",
+            status: "failed",
+            summary: "Workspace dry-run verification failed.".to_string(),
+            packages: Vec::new(),
+        });
+    }
 
     let live_release_evidence = vec![PreflightEvidenceItem {
         id: "registry_acceptance_visibility",
@@ -4358,76 +4547,24 @@ fn build_preflight_json_report(rep: &PreflightReport) -> PreflightJsonReport<'_>
     }
 }
 
-fn print_preflight_proof_explanation(rep: &PreflightReport, total: usize, dry_run_passed: usize) {
-    let dry_run_failed = rep
-        .packages
-        .iter()
-        .filter(|package| !package.dry_run_passed)
-        .collect::<Vec<_>>();
-    let ownership_unverified = rep
-        .packages
-        .iter()
-        .filter(|package| !package.ownership_verified)
-        .collect::<Vec<_>>();
-
+fn print_preflight_proof_explanation(rep: &PreflightReport) {
+    let report = build_preflight_json_report(rep);
     println!("Proof explanation:");
-    println!("  Proven now:");
-    println!(
-        "    - local package dry-run passed for {} of {} {}.",
-        dry_run_passed,
-        total,
-        package_noun(total)
-    );
-    println!(
-        "    - registry version/new-crate checks completed for {} {}.",
-        total,
-        package_noun(total)
-    );
-    if let Some(estimate) = &rep.estimated_publish_duration {
-        println!(
-            "    - registry pacing estimate generated from the {} profile.",
-            estimate.registry_profile
-        );
+    for (heading, items) in [
+        ("Proven now", &report.proofs),
+        ("Proof gaps", &report.gaps),
+        ("Failed checks", &report.failed_checks),
+        ("Live-release evidence", &report.live_release_evidence),
+    ] {
+        println!("  {heading}:");
+        if items.is_empty() {
+            println!("    - none.");
+        }
+        for item in items {
+            println!("    - {}", evidence_bullet(&item.summary));
+        }
     }
-
-    println!("  Proof gaps:");
-    if ownership_unverified.is_empty() {
-        println!("    - none from local preflight.");
-    } else {
-        println!(
-            "    - ownership was not verified for {} of {} {}: {}.",
-            ownership_unverified.len(),
-            total,
-            package_noun(total),
-            package_refs(ownership_unverified.iter().copied())
-        );
-    }
-    if let Some(gap) = preflight_auth_gap(rep) {
-        println!("    - {}", evidence_bullet(&gap.summary));
-    }
-
-    println!("  Failed checks:");
-    if dry_run_failed.is_empty() {
-        println!("    - none.");
-    } else {
-        println!(
-            "    - dry-run failed for {} of {} {}: {}.",
-            dry_run_failed.len(),
-            total,
-            package_noun(total),
-            package_refs(dry_run_failed.iter().copied())
-        );
-    }
-
-    println!("  Live-release evidence:");
-    println!(
-        "    - registry acceptance and post-publish visibility are recorded during publish/resume."
-    );
     println!();
-}
-
-fn package_refs<'a>(packages: impl Iterator<Item = &'a PreflightPackage>) -> String {
-    packages.map(package_ref).collect::<Vec<_>>().join(", ")
 }
 
 fn package_ref(package: &PreflightPackage) -> String {
@@ -5486,7 +5623,7 @@ fn run_inspect_receipt(
         bail!(
             "no receipt at {} — receipts are written at the end of a `shipper publish` \
              or `shipper resume` run\n  \
-             * run `shipper publish` first, or point at another run with `--state-dir <path>`\n  \
+             * preserve the run and check `shipper status --durable` with the same `--state-dir <path>`\n  \
              * `shipper inspect-events` reads the authoritative event log, which exists \
              from the first event onward",
             receipt_path.display()
@@ -6625,16 +6762,13 @@ fn run_clean(
         return Ok(());
     }
 
-    // Identify all directories to clean (base + any registry subdirs)
+    // Every immediate subdirectory can be a registry, including "cache".
+    // Never descend through symlinks or recursively erase an evidence tree.
     let mut dirs_to_clean = vec![abs_state.clone()];
-    if let Ok(entries) = std::fs::read_dir(&abs_state) {
-        for entry in entries.flatten() {
-            if let Ok(file_type) = entry.file_type()
-                && file_type.is_dir()
-                && entry.file_name() != "cache"
-            {
-                dirs_to_clean.push(entry.path());
-            }
+    for entry in std::fs::read_dir(&abs_state)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            dirs_to_clean.push(entry.path());
         }
     }
 
@@ -6642,13 +6776,16 @@ fn run_clean(
     // acquired owner alive through the entire deletion pass, so a cooperating
     // publisher cannot add a hold after validation or enter an earlier directory
     // while a later directory is still being cleaned.
-    let prepared = dirs_to_clean
+    let mut prepared = dirs_to_clean
         .into_iter()
         .map(|dir| PreparedCleanDirectory::acquire(dir, workspace_root, force))
         .collect::<Result<Vec<_>>>()?;
     let mut actions = Vec::new();
     for directory in &prepared {
         actions.extend(directory.clean(keep_receipt)?);
+    }
+    for directory in &mut prepared {
+        directory.owner.finish()?;
     }
 
     if json {
@@ -6682,32 +6819,27 @@ fn print_clean_report(state_dir: &Path, existed: bool, actions: Vec<CleanAction>
 
 struct PreparedCleanDirectory {
     path: PathBuf,
-    _owner: shipper_core::lock::LockFile,
+    owner: shipper_core::lock::CleanupReservation,
 }
 
 impl PreparedCleanDirectory {
     fn acquire(dir: PathBuf, workspace_root: &Path, force: bool) -> Result<Self> {
-        let lock_path = shipper_core::lock::lock_path(&dir, Some(workspace_root));
-
         // Ownership spans every deletion, even if the advisory JSON is missing.
         // Never unlink the persistent OS guard or steal it with --force.
-        let owner = if force {
-            if lock_path.exists() {
-                eprintln!(
-                    "[warn] --force assumes any legacy or foreign publisher is quiescent; acquiring ownership before cleaning {}",
+        let owner = shipper_core::lock::CleanupReservation::acquire(&dir, workspace_root, force)
+            .with_context(|| {
+                format!(
+                    "cannot clean: active lock exists or ownership is unavailable in {}",
                     dir.display()
-                );
-            }
-            shipper_core::lock::LockFile::acquire_with_timeout_and_force(
-                &dir,
-                Some(workspace_root),
-                Duration::ZERO,
-                true,
-            )
-        } else {
-            shipper_core::lock::LockFile::acquire(&dir, Some(workspace_root))
+                )
+            })?;
+
+        if force && owner.has_predecessor() {
+            eprintln!(
+                "[warn] --force assumes any legacy or foreign publisher is quiescent before cleaning {}",
+                dir.display()
+            );
         }
-        .with_context(|| format!("cannot clean: active lock exists or ownership is unavailable in {}", dir.display()))?;
 
         // The absence of a live publisher owner does not prove that a prior
         // process's descendants were contained. Clean is not a hold-clearing
@@ -6724,10 +6856,7 @@ impl PreparedCleanDirectory {
             ));
         }
 
-        Ok(Self {
-            path: dir,
-            _owner: owner,
-        })
+        Ok(Self { path: dir, owner })
     }
 
     fn clean(&self, keep_receipt: bool) -> Result<Vec<CleanAction>> {
@@ -6785,15 +6914,6 @@ impl PreparedCleanDirectory {
             actions.push(CleanAction::Kept(reconciliation_path.display().to_string()));
         }
 
-        // Remove cache directory if exists
-        let cache_dir = dir.join("cache");
-        if cache_dir.exists() {
-            std::fs::remove_dir_all(&cache_dir).with_context(|| {
-                format!("failed to remove cache directory {}", cache_dir.display())
-            })?;
-            actions.push(CleanAction::Removed(cache_dir.display().to_string()));
-        }
-
         Ok(actions)
     }
 }
@@ -6814,10 +6934,13 @@ fn clean_single_dir(
     keep_receipt: bool,
     force: bool,
 ) -> Result<Vec<CleanAction>> {
-    PreparedCleanDirectory::acquire(dir.to_path_buf(), workspace_root, force)?.clean(keep_receipt)
+    let mut prepared = PreparedCleanDirectory::acquire(dir.to_path_buf(), workspace_root, force)?;
+    let actions = prepared.clean(keep_receipt)?;
+    prepared.owner.finish()?;
+    Ok(actions)
 }
 
-fn run_config_with_loopback(cmd: ConfigCommands, allow_loopback: bool) -> Result<()> {
+fn run_config_with_loopback(cmd: ConfigCommands, allow_loopback: bool, quiet: bool) -> Result<()> {
     match cmd {
         ConfigCommands::Init { output } => {
             let template = ShipperConfig::default_toml_template();
@@ -6841,16 +6964,27 @@ fn run_config_with_loopback(cmd: ConfigCommands, allow_loopback: bool) -> Result
                         output.display()
                     )
                 })?;
-            println!("Created configuration file: {}", output.display());
-            println!();
-            println!("Edit the file to customize shipper settings for your workspace.");
-            println!("Run `shipper config validate` to check the configuration.");
+            if !quiet {
+                println!("Created configuration file: {}", output.display());
+                println!();
+                println!("Edit the file to customize shipper settings for your workspace.");
+                if output == Path::new(".shipper.toml") {
+                    println!("Run `shipper config validate` to check the configuration.");
+                } else {
+                    println!(
+                        "Run `shipper config validate --path <file>` with the path shown above."
+                    );
+                }
+            }
         }
         ConfigCommands::Validate { path } => {
-            if !path.exists() {
+            if !path
+                .try_exists()
+                .with_context(|| format!("Failed to access config file: {}", path.display()))?
+            {
                 bail!(
                     "Config file not found: {}\n  \
-                     * run `shipper config init` to write a documented default there\n  \
+                     * run `shipper config init --output <file>` with that path to create a default\n  \
                      * or point at an existing file with `shipper config validate --path <file>`\n  \
                      Shipper runs fine without a config file — every setting has a default \
                      and CLI flags override both.",
@@ -6864,7 +6998,9 @@ fn run_config_with_loopback(cmd: ConfigCommands, allow_loopback: bool) -> Result
                 .with_context(|| {
                     format!("Configuration validation failed for {}", path.display())
                 })?;
-            println!("Configuration file is valid: {}", path.display());
+            if !quiet {
+                println!("Configuration file is valid: {}", path.display());
+            }
         }
     }
     Ok(())
@@ -7468,7 +7604,10 @@ mod tests {
             "--",
             "--registry=other",
         ];
-        assert!(validate_destination_occurrences(args.into_iter().map(Into::into)).is_ok());
+        assert_eq!(
+            global_package_selection(&cli_command(), args.into_iter().map(Into::into)).unwrap(),
+            ["--registry"]
+        );
     }
 
     #[test]
@@ -8202,6 +8341,7 @@ mod tests {
                 output: config_path.clone(),
             },
             false,
+            false,
         )
         .expect("config init should succeed");
 
@@ -8259,6 +8399,7 @@ timeout = "1h"
                 path: config_path.clone(),
             },
             false,
+            false,
         )
         .expect("config validate should succeed for valid file");
     }
@@ -8280,6 +8421,7 @@ lines = 0
             ConfigCommands::Validate {
                 path: config_path.clone(),
             },
+            false,
             false,
         );
 
@@ -8305,6 +8447,7 @@ lines = 0
             ConfigCommands::Validate {
                 path: config_path.clone(),
             },
+            false,
             false,
         );
 

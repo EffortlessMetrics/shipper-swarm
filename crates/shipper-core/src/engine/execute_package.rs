@@ -33,7 +33,7 @@ use shipper_types::{
 
 use crate::engine::parallel::SendReporter;
 use crate::engine::parallel::policy::policy_effects;
-use crate::engine::parallel::webhook::{WebhookEvent, maybe_send_event};
+use crate::engine::parallel::webhook::WebhookEvent;
 use crate::engine::reconcile::reconcile_ambiguous_upload;
 
 /// No Cargo attempt was started for this inconclusive visibility check.
@@ -91,7 +91,7 @@ pub(crate) fn run_sequential_scheduler(
         event_log,
         events::EventLog::new(),
     )));
-    let send_reporter = Arc::new(crate::engine::parallel::SendReporter::default());
+    let send_reporter = Arc::new(SendReporter::new(reporter.suppress_webhook_warnings()));
     let mut reached_resume_point = opts.resume_from.is_none();
     let run_result = (|| -> Result<Vec<PackageReceipt>> {
         let mut receipts = Vec::new();
@@ -825,27 +825,14 @@ pub(crate) fn publish_package_with_timeout(
         verify_legacy_exhaustion || progress.state == PackageState::Uploaded
     };
 
-    let (mut attempt, ambiguous_prior, check_existing_version) = {
-        // Registry visibility may have changed between invocations. A retained
-        // retryable failure needs the same pre-attempt check as pending work;
-        // keep Ambiguous and Uploaded on their dedicated reconciliation paths.
-        let check_existing_version = matches!(
-            &progress.state,
-            PackageState::Pending
-                | PackageState::Failed {
-                    class: ErrorClass::Retryable,
-                    ..
-                }
-        );
-        let ambiguous_prior = match &progress.state {
-            PackageState::Ambiguous { message } => Some(message.clone()),
-            PackageState::Failed {
-                class: ErrorClass::Ambiguous,
-                message,
-            } if !verify_retained_upload => Some(message.clone()),
-            _ => None,
-        };
-        (progress.attempts, ambiguous_prior, check_existing_version)
+    let mut attempt = progress.attempts;
+    let ambiguous_prior = match &progress.state {
+        PackageState::Ambiguous { message } => Some(message.clone()),
+        PackageState::Failed {
+            class: ErrorClass::Ambiguous,
+            message,
+        } if !verify_retained_upload => Some(message.clone()),
+        _ => None,
     };
 
     reporter.info(&format!("{}@{}: publishing...", p.name, p.version));
@@ -869,6 +856,21 @@ pub(crate) fn publish_package_with_timeout(
             readiness_config.method,
             ReadinessMethod::Both | ReadinessMethod::Index
         );
+    // Registry visibility can change between invocations. An explicit
+    // resume after a permanent failure must also honor an indexed check,
+    // without scheduling an automatic retry or changing API-only behavior.
+    let mut check_existing_version = match &progress.state {
+        PackageState::Pending
+        | PackageState::Failed {
+            class: ErrorClass::Retryable,
+            ..
+        } => true,
+        PackageState::Failed {
+            class: ErrorClass::Permanent,
+            ..
+        } => indexed,
+        _ => false,
+    };
     let visible_before_upload = || {
         if !indexed {
             return reg
@@ -954,7 +956,7 @@ pub(crate) fn publish_package_with_timeout(
                     p.version,
                     reconciliation_report_path.display()
                 ));
-                maybe_send_event(
+                reporter.send_webhook(
                     &opts.webhook,
                     WebhookEvent::PublishSucceeded {
                         plan_id: ws.plan.plan_id.clone(),
@@ -1007,7 +1009,11 @@ pub(crate) fn publish_package_with_timeout(
                     p.version,
                     reconciliation_report_path.display()
                 ));
-                // Fall through to the normal retry loop below.
+                // Index-only reconciliation establishes index absence but
+                // does not cover the API. Newly pending work needs the same
+                // two-source precheck as an ordinary indexed retry.
+                check_existing_version =
+                    indexed && readiness_config.method == ReadinessMethod::Index;
             }
             ReconciliationOutcome::StillUnknown { reason, .. } => {
                 if let Err(e) = commit_pending_transition(
@@ -1037,7 +1043,7 @@ pub(crate) fn publish_package_with_timeout(
                     reconciliation_report_path.display(),
                     reason
                 ));
-                maybe_send_event(
+                reporter.send_webhook(
                     &opts.webhook,
                     WebhookEvent::PublishFailed {
                         plan_id: ws.plan.plan_id.clone(),
@@ -1125,7 +1131,7 @@ pub(crate) fn publish_package_with_timeout(
                             ))),
                         };
                     }
-                    maybe_send_event(
+                    reporter.send_webhook(
                         &opts.webhook,
                         WebhookEvent::PublishSucceeded {
                             plan_id: ws.plan.plan_id.clone(),
@@ -1824,7 +1830,7 @@ pub(crate) fn publish_package_with_timeout(
 
                             // Notify operators: reconciliation was inconclusive
                             // and human judgment is required.
-                            maybe_send_event(
+                            reporter.send_webhook(
                                 &opts.webhook,
                                 WebhookEvent::PublishFailed {
                                     plan_id: ws.plan.plan_id.clone(),
@@ -1921,7 +1927,7 @@ pub(crate) fn publish_package_with_timeout(
                         }
 
                         // Send webhook notification: package failed
-                        maybe_send_event(
+                        reporter.send_webhook(
                             &opts.webhook,
                             WebhookEvent::PublishFailed {
                                 plan_id: ws.plan.plan_id.clone(),
@@ -2306,7 +2312,7 @@ pub(crate) fn publish_package_with_timeout(
                     }
 
                     // Send webhook notification: publication did not finish
-                    maybe_send_event(
+                    reporter.send_webhook(
                         &opts.webhook,
                         WebhookEvent::PublishFailed {
                             plan_id: ws.plan.plan_id.clone(),
@@ -2372,7 +2378,7 @@ pub(crate) fn publish_package_with_timeout(
     }
 
     if successful {
-        maybe_send_event(
+        reporter.send_webhook(
             &opts.webhook,
             WebhookEvent::PublishSucceeded {
                 plan_id: ws.plan.plan_id.clone(),

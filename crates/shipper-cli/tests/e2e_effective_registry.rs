@@ -595,6 +595,121 @@ allow_loopback = true
 
 #[test]
 #[serial_test::serial]
+fn split_package_selection_preserves_the_whole_plan_and_rejects_ineligible_targets() {
+    let fixture = Fixture::new();
+    let public = LocalRegistry::new(&fixture, "crates-io");
+    let private = LocalRegistry::new(&fixture, "private-reg");
+    fixture.catalog(&public.api, &private.api);
+    let plan = |args: &[&str]| {
+        json(
+            fixture
+                .command()
+                .args(["--allow-loopback", "--registries", "private-reg"])
+                .args(args),
+        )
+    };
+    let expected = plan(&["plan", "--package", "private-only", "--package", "common"]);
+    assert_eq!(package_names(&expected), ["common", "private-only"]);
+    for args in [
+        ["--package=private-only", "plan", "--package", "common"],
+        ["--package", "private-only", "plan", "--package=common"],
+        // common alone does not pull in private-only as a dependency.
+        ["--package", "common", "plan", "--package=private-only"],
+    ] {
+        assert_eq!(plan(&args), expected);
+    }
+
+    // The private-only selection must not disappear on the public target.
+    for command in ["preflight", "publish", "resume"] {
+        fixture
+            .command()
+            .args([
+                "--allow-loopback",
+                "--registries",
+                "crates-io",
+                "--package",
+                "private-only",
+                command,
+                "--package=common",
+            ])
+            .assert()
+            .code(1)
+            .stdout(predicates::str::is_empty());
+    }
+    fixture.assert_no_execution();
+    public.assert_no_requests();
+    private.assert_no_requests();
+
+    for (command, first, last) in [
+        ("publish", "--package=common", "private-only"),
+        ("resume", "--package=private-only", "common"),
+    ] {
+        let result = json(fixture.command().args([
+            "--allow-loopback",
+            "--registries",
+            "private-reg",
+            "--verify-mode",
+            "none",
+            first,
+            command,
+            "--package",
+            last,
+        ]));
+        assert_eq!(result["plan_id"], expected["plan_id"]);
+        assert_eq!(package_names(&result), ["common", "private-only"]);
+    }
+    public.assert_no_requests();
+    let uploads = fs::read_to_string(fixture.root().join("cargo.log")).expect("publish log");
+    assert_eq!(
+        uploads.lines().count(),
+        2,
+        "resume must not re-upload: {uploads}"
+    );
+    for name in ["common", "private-only"] {
+        assert!(
+            fixture
+                .root()
+                .join("markers/private-reg")
+                .join(name)
+                .is_file()
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn repeated_global_inputs_fail_before_workspace_discovery() {
+    let fixture = Fixture::new();
+    let server = LocalRegistry::new(&fixture, "private-reg");
+    fixture.config(&server.api);
+    for (flag, first, last) in [
+        ("--manifest-path", "missing.toml", "Cargo.toml"),
+        ("--config", "missing.toml", "empty.toml"),
+        ("--state-dir", "first", "last"),
+        ("--resume-from", "private-only", "common"),
+        ("--max-attempts", "1", "2"),
+        ("--policy", "safe", "fast"),
+        ("--verify-mode", "workspace", "none"),
+    ] {
+        for command in ["plan", "publish", "resume"] {
+            fixture
+                .command()
+                .arg("--allow-loopback")
+                .args([flag, first, command])
+                .arg(format!("{flag}={last}"))
+                .assert()
+                .code(2)
+                .stdout(predicates::str::is_empty())
+                .stderr(predicates::str::contains(flag));
+        }
+    }
+    assert!(!fixture.root().join("Cargo.lock").exists());
+    fixture.assert_no_execution();
+    server.assert_no_requests();
+}
+
+#[test]
+#[serial_test::serial]
 fn repeated_global_destinations_are_rejected_across_subcommands() {
     let fixture = Fixture::new();
     for (flag, first, second) in [
@@ -750,6 +865,134 @@ fn catalog_selection_requires_configured_targets_except_for_the_builtin() {
 
 #[test]
 #[serial_test::serial]
+fn an_empty_registry_cannot_authorize_a_fresh_multi_registry_run() {
+    let fixture = Fixture::new();
+    let public = LocalRegistry::new(&fixture, "crates-io");
+    let private = LocalRegistry::new(&fixture, "private-reg");
+    fixture.catalog(&public.api, &private.api);
+    fixture
+        .command()
+        .args([
+            "--allow-loopback",
+            "--registries",
+            "private-reg",
+            "--state-dir",
+            "release/private-reg",
+            "--verify-mode",
+            "none",
+            "--no-readiness",
+            "publish",
+        ])
+        .assert()
+        .success();
+    let ledger = fs::read(fixture.root().join("cargo.log")).unwrap();
+    for targets in ["crates-io,private-reg", "private-reg,crates-io"] {
+        let refused = fixture
+            .command()
+            .args([
+                "--allow-loopback",
+                "--registries",
+                targets,
+                "--state-dir",
+                "release",
+                "--verify-mode",
+                "none",
+                "--no-readiness",
+                "resume",
+            ])
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        let error = String::from_utf8(refused.stderr).unwrap();
+        assert!(error.contains("crates-io"), "{error}");
+        assert!(error.contains("status --durable"), "{error}");
+        assert!(error.contains("--config"), "{error}");
+        assert!(!error.contains("shipper publish"), "{error}");
+        assert!(!error.contains("shipper plan"), "{error}");
+        assert_eq!(refused.stdout.is_empty(), targets.starts_with("crates-io"));
+        assert_eq!(fs::read(fixture.root().join("cargo.log")).unwrap(), ledger);
+    }
+    public.assert_no_requests();
+
+    // Follow the documented per-target inspection, without relying on
+    // the exit code alone. A catalog by itself does not select the API.
+    fixture.config(&private.api);
+    fs::rename(
+        fixture.root().join(".shipper.toml"),
+        fixture.root().join("private-reg.toml"),
+    )
+    .unwrap();
+    fixture.catalog(&public.api, &private.api);
+    let status = json(fixture.command().args([
+        "--allow-loopback",
+        "status",
+        "--durable",
+        "--config",
+        "private-reg.toml",
+        "--registry",
+        "private-reg",
+        "--state-dir",
+        "release/private-reg",
+    ]));
+    assert_eq!(status["outcome"]["status"], "terminal", "{status}");
+    assert_eq!(status["outcome"]["next_action"]["kind"], "none_complete");
+    assert_eq!(fs::read(fixture.root().join("cargo.log")).unwrap(), ledger);
+}
+
+#[test]
+#[serial_test::serial]
+fn later_registry_hold_keeps_resume_json_streams_separate() {
+    use shipper_core::state::events::{EventLog, events_path};
+    use shipper_core::types::{EventType, PublishEvent};
+
+    let fixture = Fixture::new();
+    let public = LocalRegistry::new(&fixture, "crates-io");
+    let private = LocalRegistry::new(&fixture, "private-reg");
+    fixture.catalog(&public.api, &private.api);
+    execution_command(&fixture, "publish", "1")
+        .assert()
+        .success();
+
+    // A later target can retain a cleanup hold even after the earlier
+    // registry produced a receipt. No additional upload is allowed.
+    let path = events_path(&fixture.root().join(".shipper/private-reg"));
+    let mut log = EventLog::new();
+    log.record(PublishEvent {
+        timestamp: chrono::Utc::now(),
+        package: "private-only@0.1.0".into(),
+        event_type: EventType::PackageCleanupIncomplete {
+            message: "cleanup unconfirmed".into(),
+        },
+    });
+    log.write_to_file(&path).expect("record hold");
+    let events = fs::read(&path).expect("retained journal");
+    let ledger = fs::read(fixture.root().join("cargo.log")).expect("first publish log");
+    for quiet in [false, true] {
+        let mut command = execution_command(&fixture, "resume", "2");
+        // A detached delivery failure must not prefix the typed error.
+        command.args(["--webhook-url", "invalid-url"]);
+        if quiet {
+            command.args(["--quiet", "--parallel"]);
+        }
+        let refused = command.assert().failure().get_output().clone();
+        let completed: Value =
+            serde_json::from_slice(&refused.stdout).expect("only the earlier receipt");
+        assert_eq!(completed["schema_version"], "shipper.resume.v1");
+        assert_eq!(package_names(&completed["receipt"]), ["common"]);
+        let failure: Value = serde_json::from_slice(&refused.stderr).unwrap_or_else(|error| {
+            panic!("{error}: {}", String::from_utf8_lossy(&refused.stderr))
+        });
+        assert_eq!(failure["schema_version"], "shipper.resume.error.v1");
+        assert_eq!(failure["category"], "cleanup_incomplete");
+        assert_eq!(failure["safe_to_resume"]["value"], false);
+        assert_eq!(fs::read(fixture.root().join("cargo.log")).unwrap(), ledger);
+        assert_eq!(fs::read(&path).unwrap(), events);
+    }
+}
+
+#[test]
+#[serial_test::serial]
 fn publish_and_resume_use_each_targets_graph_and_id() {
     let fixture = Fixture::new();
     let public = LocalRegistry::new(&fixture, "crates-io");
@@ -858,6 +1101,7 @@ fn publish_and_resume_use_each_targets_graph_and_id() {
     let resumed = execution_command(&fixture, "resume", "2")
         .assert()
         .success()
+        .stderr(predicates::str::is_empty())
         .get_output()
         .stdout
         .clone();

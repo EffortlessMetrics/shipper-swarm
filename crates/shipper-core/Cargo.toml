@@ -24,6 +24,7 @@ shipper-cargo-failure.workspace = true
 shipper-output-sanitizer.workspace = true
 
 anyhow = "1.0.102"
+tempfile = "3.26.0"
 thiserror = "2.0.18"
 cargo_metadata = "0.23.1"
 serde.workspace = true
@@ -55,7 +56,6 @@ workspace = true
 
 [dev-dependencies]
 toml = { workspace = true, features = ["display"] }
-tempfile = "3.26.0"
 insta = { workspace = true }
 proptest = { workspace = true }
 serial_test = { workspace = true }

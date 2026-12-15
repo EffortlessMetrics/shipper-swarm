@@ -83,15 +83,17 @@ When `--from-receipt` is omitted, `plan-yank` and `fix-forward` read
 ### Containment evidence failures
 
 Direct yanks, yank-plan execution and remediation execution take the same
-lock as publishing for the selected workspace and state directory. They
+directory-wide lock as publishing for the selected state directory. They
 hold it through the Cargo calls and evidence updates. A competing owner
-or retained lock record for that key blocks execution before any yank.
+or retained lock record from any workspace key blocks execution before any yank.
 Check the holder and preserve the evidence. Read-only plans and dry runs
 do not require this ownership.
 
-Use a separate state directory for each workspace. Different workspace
-roots can acquire separate locks even when they share an absolute
-`--state-dir` path.
+Use separate state directories for unrelated release evidence. Different
+workspace roots sharing an absolute `--state-dir` path share ownership of
+that directory; serialization does not make another plan's retained evidence
+valid for the current plan. Stop older writers before upgrading a shared
+directory; concurrent mixed-version writing is unsupported.
 
 Before starting a yank, Shipper prepares the event-log destination. A requested
 `--mark-compromised` amendment also requires a readable receipt for the selected
@@ -123,7 +125,7 @@ execution does not define another JSON result envelope.
 | Command | What it does | Writes state? |
 |---|---|---|
 | `shipper plan` | Compute and print the deterministic publish order | No |
-| `shipper preflight` | Run safety checks without publishing | Appends events to the journal |
+| `shipper preflight` | Run safety checks without publishing | Uses a separate session log when publication evidence exists, otherwise appends to the journal |
 | `shipper preflight --preflight-only` | Run a standalone assessment | Writes a separate session event log |
 | `shipper publish` | Publish missing workspace versions; skip already-published `name@version` pairs | Yes |
 | `shipper resume` | Continue from the last persisted state | Yes |
@@ -132,7 +134,7 @@ execution does not define another JSON result envelope.
 | `shipper doctor` | Environment / auth / connectivity diagnostics | No retained state (disposable directory-access probe) |
 | `shipper inspect-events` | View the event log | No |
 | `shipper inspect-receipt` | View the end-of-run receipt | No |
-| `shipper clean` | Clean `.shipper/` state files | Yes (destructive) |
+| `shipper clean` | Clean run evidence in the state directory and immediate registry directories. Retain sparse-index data and guard files. | Yes (destructive) |
 | `shipper yank` | Yank one `crate@version`, or execute a reviewed yank plan — containment, not undo | Yes (events; registry-mutating) |
 | `shipper plan-yank` | Generate a reverse-topological yank plan from a receipt | No (prints the plan) |
 | `shipper fix-forward` | Generate a supersession plan from a receipt marked compromised | No (prints the plan) |
@@ -141,6 +143,20 @@ execution does not define another JSON result envelope.
 | `shipper config validate` | Validate an existing config | No |
 | `shipper completion <shell>` | Generate shell completion scripts | No |
 | `shipper ci <platform>` | Print a CI workflow template | No |
+
+`config init` and `config validate` use `.shipper.toml` in the current
+directory by default. To work on a separate file, use the same path for
+both commands. The parent directory must exist.
+
+```sh
+shipper config init --output "release settings.toml"
+shipper config validate --path "release settings.toml"
+```
+
+Both commands accept `-q` / `--quiet` to omit the success message.
+Initialization still creates the file and refuses to overwrite an existing
+path, even with `--force`. Failures exit nonzero and print diagnostics to
+stderr, including in quiet mode.
 
 `shipper rehearse` requires the rehearsal catalog entry to have a different
 name and a distinct normalized API/index authority from the live target. It
@@ -154,6 +170,17 @@ DNS, resolved-address, account, namespace, or administrative isolation.
 
 ### Global
 
+Global options can appear before or after the command. Supply each
+single-value option once. A wrapper that sets `--manifest-path`, `--config`,
+`--state-dir` or a policy option must leave that option out of the forwarded
+arguments. Repeating it across the command exits with usage code `2` before
+workspace discovery.
+
+- `--package <name>` — repeat to select several workspace members and their
+  required workspace dependencies. Shipper combines both sides of the command.
+  For example, `shipper --package core-lib plan --package cli` selects the same
+  plan as `shipper plan --package core-lib --package cli`. Each selected name
+  must be publishable on every requested target.
 - `--config <path>` — path to a custom `.shipper.toml`
 - `--manifest-path <path>` — path to the workspace `Cargo.toml`
 - `--registry <name>` — Cargo registry name (default `crates-io`). Shipper passes
@@ -202,6 +229,27 @@ DNS, resolved-address, account, namespace, or administrative isolation.
 - `--strict-ownership` — fail preflight on any ownership ambiguity
 
 ### Resume
+
+If `state.json` is missing, preserve the evidence directory. A retained
+execution event, receipt or reconciliation report can outlive the state
+file. Run `shipper status --durable` against the same directory and recover
+the matching checkpoint before retrying. A missing receipt alone does not
+mean that no upload occurred. Check `shipper inspect-events` for attempts.
+
+For multiple registries, inspect each directory separately. Keep the original
+checkout and package selection. Use a configuration with a single
+`[registry]` matching the target's name, API, index and policy. The singular
+`--registry` flag alone does not load these settings from the catalog.
+For example, for a run with `--state-dir release` and a target named
+`private-reg`, use its matching configuration file.
+
+```sh
+shipper status --durable --config private-reg.toml \
+  --registry private-reg --state-dir release/private-reg --format json
+```
+
+Read `outcome.status` and the next action even on exit 0. An empty directory
+for one target says nothing about the other targets.
 
 - `--force-resume` — allow a different plan ID on the same registry. The saved Cargo registry name, API base and effective index must still match. This override can cause duplicate publish attempts.
 - `--resume-from <crate>` — select where resume begins. Sequential mode starts
@@ -259,14 +307,24 @@ top-level fields. Ambiguous registry truth stops for reconciliation, uploaded
 work waits for registry visibility, permanent failures require repair, and
 only durable pending or retryable work recommends resume.
 
+With multiple registries, `shipper resume --format json` writes one JSON
+document per completed target to stdout, in order. Read it as a stream of
+JSON values. A later refusal can leave earlier documents on stdout. For a
+cleanup hold or an exhausted controlled-stop retry ceiling, stderr contains
+one `shipper.resume.error.v1` document without progress or registry banners.
+JSON publish and resume still send configured webhooks. They suppress
+background delivery warnings on stderr, so check delivery at the receiver.
+Check the process exit code as well. Other failures can use text diagnostics.
+
 A controlled NotPublished stop can remain safe to resume while a particular
 resume invocation is rejected because its cumulative `--max-attempts` ceiling
 is exhausted. Human stderr reports the package and current, requested, and
 minimum usable attempt counts. JSON stderr emits the same fields in
 `shipper.resume.error.v1`, with `safe_to_resume`, a typed next action, and the
-unchanged retained evidence paths. Increase the explicit ceiling only after
-reviewing that evidence; the rejected command does not consume the controlled
-resume authorization.
+unchanged retained evidence paths. Check that evidence before increasing
+the ceiling. A rejected command preserves the controlled stop. Conflicting
+upload records or a plan that omits unfinished work block retry advice.
+Resolve the conflict or restore the original plan before trying again.
 
 Resume's plan guard compares the stored and recomputed `plan_id`. That ID is a
 hash of the registry API base and ordered package names/versions. It does not
@@ -290,11 +348,51 @@ The singular `--registry` flag changes the name without looking up endpoints
 in the multi-registry list. All three modes run Cargo metadata during discovery.
 Durable status reports one of `no_evidence`, `terminal`, `interrupted`,
 `ambiguous`, `identity_mismatch`, `live`, `unknown`, or
-`evidence_disagreement`. All but a coherent `interrupted` result are commandless
-and fail closed. A `NotLive` process
-observation is necessary but is not by itself permission to resume. Corrupt or
-unreadable evidence is a command error (exit `1`, empty stdout, diagnostic on
-stderr) before a durable envelope can be classified.
+`evidence_disagreement`. Check `outcome.safe_to_resume.value` and
+`outcome.next_action.kind` together. A `terminal` result describes a finalized
+invocation. A partial failure can still have pending work. An unfinished run
+needs evidence that its publisher has stopped before status can recommend
+resume. Each package must have evidence compatible with its next operation.
+A retry that requires a controlled stop must retain its matching stop marker.
+Durable status reads this evidence without acquiring
+writer ownership or changing the retained files. If Shipper cannot load the
+run evidence, such as a malformed events file, it exits with code `1`,
+leaves stdout empty and writes a diagnostic to stderr. A malformed lock
+record alone leaves publisher liveness uncertain. For an otherwise consistent
+unfinished run, durable status returns `unknown` and recommends
+`inspect_events`. Confirm the publisher has stopped before resuming.
+
+If Cargo accepted an upload and the registry has yet to show the version,
+the publish summary can report `wait_for_registry`. With matching upload
+evidence, `status --durable` can then recommend `resume`. For that package
+Shipper checks visibility and preserves the original Cargo attempt. It
+does not submit it again. A missing version or an unavailable registry
+leaves the upload pending verification. Other packages can still need a
+first upload or a retry. Check the whole plan before resuming with the
+original manifest, registry and state directory.
+
+An `Uploaded` state alone cannot prove Cargo accepted the upload. Neither
+an older acceptance nor a resume marker that repeats a saved decision
+can settle a newer attempt. Proof that Cargo never started applies only
+to the named attempt. An ambiguous upload needs a conclusive registry
+result before a retry. Once a journal contains current-format events, a
+later attempt without a retry limit cannot claim the historical format.
+Keep the original files and investigate these conflicts before retrying.
+
+Shipper also withholds resume advice for unfinished packages outside
+the plan, conflicting identities, or an unfinished run whose publisher
+may still be live. Encrypted evidence is
+available for [inspection only](state-files.md). Preserve the encrypted
+files and use a workflow that meets your encryption requirements.
+
+Durable status checks each crate version’s ordered reconciliation outcomes
+against the event log.
+The last appended outcome for each `name@version` determines whether that
+version still has an unresolved `still_unknown` result. A later `published`
+or `not_published` for the same version resolves that uncertainty. Preserve
+the earlier records. An unresolved outcome for another crate or version
+still requires reconciliation. A mismatched package identity or an operator
+action that contradicts its recorded outcome yields `evidence_disagreement`.
 
 ### Parallel
 
@@ -364,7 +462,7 @@ workspace publishing and recovery.
 | `shipper status` | Mixed registry state read succeeds | `0` |
 | `shipper status` | Registry/query failure | `1` |
 | `shipper status --durable` | Valid local evidence posture, including fail-closed classified outcomes | `0` |
-| `shipper status --durable` | Malformed or unreadable evidence | `1` |
+| `shipper status --durable` | Cannot load run evidence, such as an invalid events file | `1` |
 
 Non-watch `status` is a read-only registry observation. Its additive
 `shipper.status.v1.outcome` reports `all_published`, `partially_published`,
