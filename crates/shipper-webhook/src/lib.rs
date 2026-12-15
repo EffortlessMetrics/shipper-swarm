@@ -7,17 +7,21 @@
 //!
 //! # Example
 //!
+//! This sends a notification. Use a test endpoint and synthetic package data.
+//!
 //! ```no_run
 //! use shipper_webhook::{publish_success_payload, send_webhook, WebhookConfig, WebhookType};
 //!
-//! let config = WebhookConfig {
-//!     url: std::env::var("NOTIFICATION_URL")?,
-//!     webhook_type: WebhookType::Slack,
-//!     ..WebhookConfig::default()
-//! };
-//! let payload = publish_success_payload("demo", "1.0.0", "staging");
-//! send_webhook(&config, &payload)?;
-//! # Ok::<(), anyhow::Error>(())
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let config = WebhookConfig {
+//!         url: std::env::var("NOTIFICATION_URL")?,
+//!         webhook_type: WebhookType::Slack,
+//!         ..WebhookConfig::default()
+//!     };
+//!     let payload = publish_success_payload("demo", "1.0.0", "staging");
+//!     send_webhook(&config, &payload)?;
+//!     Ok(())
+//! }
 //! ```
 
 use std::time::Duration;

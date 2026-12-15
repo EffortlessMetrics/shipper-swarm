@@ -19,16 +19,19 @@
 //!
 //! # Example
 //!
+//! This example uses `shipper-registry` and `shipper-types` and makes an HTTP request.
+//!
 //! ```no_run
 //! use shipper_registry::RegistryClient;
 //! use shipper_types::Registry;
 //!
-//! let registry = Registry::crates_io();
-//! let client = RegistryClient::new(registry)?;
-//! // Preserve request errors. An unavailable registry cannot prove absence.
-//! let visible = client.version_exists("serde", "1.0.0")?;
-//! println!("Version visible: {visible}");
-//! # Ok::<(), anyhow::Error>(())
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let client = RegistryClient::new(Registry::crates_io())?;
+//!     // Preserve request errors. An unavailable registry cannot prove absence.
+//!     let visible = client.version_exists("serde", "1.0.0")?;
+//!     println!("Version visible: {visible}");
+//!     Ok(())
+//! }
 //! ```
 
 pub mod context;
