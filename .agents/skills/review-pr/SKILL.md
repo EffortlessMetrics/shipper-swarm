@@ -43,6 +43,10 @@ such as a code location, failing fixture, output or artifact identity.
 Follow up on what the previous answer left uncertain. Reuse the challenge
 packet if available. A direct review can start here.
 
+If the thread is lost, disclose the break, reload the exact subject and
+open findings, and recheck affected answers against the source. An inherited
+summary alone cannot establish a current review.
+
 For example, a claim that resume prevents duplicate uploads might lead to
 the following exchange. Adapt the next question to the evidence.
 

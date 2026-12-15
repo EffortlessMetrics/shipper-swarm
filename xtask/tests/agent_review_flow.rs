@@ -256,11 +256,17 @@ fn directed_review_retains_context_from_challenge_through_repair() {
         assert!(read(&root, entry).contains("directed review"));
         assert!(skill("finish-pr").contains("one active review thread"));
         assert!(skill("final-challenge").contains("same reviewer"));
+        let review = skill("review-pr");
+        let prose = review.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(prose.contains("a vote cannot establish the result"));
+        assert!(prose.contains("cannot count as independent verification"));
         assert_in_order(
-            &skill("review-pr"),
+            &prose,
             &[
                 "Directed review in one thread",
                 "Ask one question at a time",
+                "If the thread is lost",
+                "recheck affected answers",
                 "Decisive questions and evidence",
                 "return to the same reviewer",
             ],
@@ -284,7 +290,10 @@ fn live_rules_and_local_authoring_evidence_have_separate_authority() {
             assert!(text.contains("NOT_EXECUTED"));
         }
         let path = format!("{provider}/skills/verify-live-ci/SKILL.md");
-        let verify = read(&root, &path);
+        let text = read(&root, &path);
+        let verify = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(verify.contains("If execution is unknown, record that uncertainty."));
+        assert!(verify.contains("Neither creates a hosted gate."));
         assert_in_order(
             &verify,
             &[
