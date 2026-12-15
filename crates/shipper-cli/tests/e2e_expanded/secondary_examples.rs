@@ -39,7 +39,16 @@ fn secondary_help_shows_examples_and_scopes_global_flags() {
         "remediate",
     ] {
         let text = help(command);
-        assert!(text.contains(&format!("shipper {command}")), "{text}");
+        let prefix = format!("shipper {command}");
+        assert!(
+            text.lines().any(|line| {
+                let line = line.trim_start();
+                line.strip_prefix("Example: ")
+                    .unwrap_or(line)
+                    .starts_with(&prefix)
+            }),
+            "missing example for {command}: {text}"
+        );
         for flag in [
             "--force-resume",
             "--webhook-secret",

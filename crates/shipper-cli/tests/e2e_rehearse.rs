@@ -556,16 +556,19 @@ fn rehearsal_authority_distinct_loopback_runs_selected_catalog_entry() {
     let (rehearsal_url, rehearsal_stop, rehearsal_requests) = spawn_counting_registry(200);
     write_rehearsal_isolation_config(td.path(), &live_url, &rehearsal_url);
 
+    let example = "rehearse --registries rehearsal --rehearsal-registry rehearsal";
+    let help = loopback_shipper_cmd()
+        .args(["rehearse", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains(&format!("shipper {example}")));
     let output = loopback_shipper_cmd()
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
-        .arg("--registries")
-        .arg("rehearsal")
-        .arg("--rehearsal-registry")
-        .arg("rehearsal")
         .arg("--state-dir")
         .arg(&state_dir)
-        .arg("rehearse")
+        .args(example.split_ascii_whitespace())
         .env("SHIPPER_CARGO_BIN", &fake_cargo)
         .env("SHIPPER_FAKE_CARGO_LOG", &cargo_log)
         .output()

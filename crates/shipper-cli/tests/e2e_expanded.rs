@@ -1266,7 +1266,8 @@ fn error_missing_ci_subcommand_snapshot() {
         .output()
         .expect("failed to run");
 
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
     let normalized = normalize_stderr(&stderr);
     assert_snapshot!("error_missing_ci_subcommand", normalized);
@@ -3218,7 +3219,8 @@ fn error_missing_config_subcommand_snapshot() {
         .output()
         .expect("failed to run");
 
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_snapshot!("error_missing_config_subcommand", normalize_stderr(&stderr));
 }
