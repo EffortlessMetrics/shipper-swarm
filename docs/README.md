@@ -25,6 +25,7 @@ Task-oriented recipes. Each solves one focused problem.
 
 - [Install shell completions](how-to/install-shell-completions.md)
 - [Run a release in GitHub Actions](how-to/run-in-github-actions.md)
+- [Run Shipper in GitLab CI, CircleCI or Azure Pipelines](how-to/run-in-ci.md)
 - [Publish missing workspace crates](how-to/publish-missing-workspace-crates.md)
 - [Inspect state, events, and receipts](how-to/inspect-state-and-receipts.md) — post-hoc inspection ("what happened")
 - [Inspect a stalled or interrupted run](how-to/inspect-a-stalled-run.md) — live triage ("is it alive?")
