@@ -2007,6 +2007,77 @@ fn plan_yank_reason_matches_human_json_and_compromised_modes() {
 }
 
 #[test]
+#[serial_test::serial]
+fn containment_help_examples_execute_only_the_reviewed_json_plan() {
+    let td = tempdir().unwrap();
+    create_multi_crate_workspace(td.path());
+    let state = td.path().join(".shipper");
+    let receipt = state.join("receipt.json");
+    write_remediation_receipt(&receipt);
+    let before = fs::read(&receipt).unwrap();
+    let fake = write_fake_yank_cargo(td.path(), false);
+    let log = td.path().join("cargo-yank.log");
+    let help = shipper_cmd()
+        .args(["plan-yank", "--help"])
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&help.get_output().stdout);
+    // Parse the documented argv without a shell. Limit effectful tests to
+    // this one exact fake-Cargo invocation and a temporary workspace.
+    let example = |prefix: &str| {
+        text.lines()
+            .map(str::trim)
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing example {prefix}"))
+    };
+    let run = |line: &str| {
+        let mut cmd = shipper_cmd();
+        cmd.current_dir(td.path())
+            .env("SHIPPER_CARGO_BIN", &fake)
+            .env("SHIPPER_FAKE_CARGO_LOG", &log)
+            .args(line.split_whitespace().skip(1));
+        cmd
+    };
+    let plan = example("shipper plan-yank ")
+        .strip_suffix(" > yank-plan.json")
+        .unwrap();
+    assert_eq!(
+        plan,
+        "shipper plan-yank --registry crates-io --starting-crate top-app --reason affected-build --format json"
+    );
+    let planned = run(plan).assert().success();
+    let json: serde_json::Value = serde_json::from_slice(&planned.get_output().stdout).unwrap();
+    assert_eq!(json["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(json["entries"][0]["name"], "top-app");
+    assert_eq!(json["entries"][0]["reason"], "affected-build");
+    assert_eq!(json["registry"], "crates-io");
+    fs::write(
+        td.path().join("yank-plan.json"),
+        &planned.get_output().stdout,
+    )
+    .unwrap();
+    run("shipper fix-forward --format json").assert().success();
+    assert!(!log.exists());
+    assert!(!state.join("events.jsonl").exists());
+    let execute = example("shipper yank ");
+    assert_eq!(
+        execute,
+        "shipper yank --registry crates-io --plan yank-plan.json"
+    );
+    run(execute).assert().success();
+    let calls = fs::read_to_string(log).unwrap();
+    assert_eq!(calls.lines().count(), 1);
+    assert!(
+        calls.contains("top-app")
+            && calls.contains("0.4.0")
+            && calls.contains("--registry crates-io"),
+        "{calls}"
+    );
+    assert_eq!(read_jsonl(&state.join("events.jsonl")).len(), 1);
+    assert_eq!(fs::read(&receipt).unwrap(), before);
+}
+
+#[test]
 fn reasoned_default_plan_roundtrips_to_yank_output_and_events() {
     let td = tempdir().expect("tempdir");
     create_multi_crate_workspace(td.path());
