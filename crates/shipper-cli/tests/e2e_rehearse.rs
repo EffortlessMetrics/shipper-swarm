@@ -1771,3 +1771,156 @@ fn rehearsal_gate_command_line_name_completes_a_partial_config_without_a_live_se
     fixture.assert_no_live_effects();
     assert_eq!(fixture.staging_requests.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+#[serial]
+fn rehearsal_batch_checks_later_staging_names_and_missing_proof_before_first_target() {
+    for later in ["rehearsal", "other"] {
+        let fixture = RehearsalFixture::new();
+        fixture.rehearse().assert().success();
+        let before = fs::read(&fixture.calls).unwrap();
+        let first = fixture.state.join("live");
+        fs::create_dir_all(&first).unwrap();
+        for name in ["events.jsonl", "rehearsal.json"] {
+            fs::rename(fixture.state.join(name), first.join(name)).unwrap();
+        }
+        let journal = fs::read(first.join("events.jsonl")).unwrap();
+        let receipt = fs::read(first.join("rehearsal.json")).unwrap();
+        let config = fixture.workspace.path().join(".shipper.toml");
+        let (second, stop, requests) = spawn_counting_registry(200);
+        let mut data = fs::read_to_string(&config).unwrap();
+        data.push_str(&format!(
+            r#"
+[[registries.registries]]
+name = "live"
+api_base = "{0}"
+index_base = "{0}"
+
+[[registries.registries]]
+name = "other"
+api_base = "{1}"
+index_base = "{1}"
+"#,
+            fixture.live, second
+        ));
+        fs::write(&config, &data).unwrap();
+        let command = |action: &str| {
+            let mut cmd = loopback_shipper_cmd();
+            cmd.current_dir(fixture.workspace.path())
+                .args([
+                    action,
+                    "--allow-dirty",
+                    "--skip-ownership-check",
+                    "--verify-mode",
+                    "none",
+                    "--no-readiness",
+                    "--format",
+                    "json",
+                    "--registries",
+                    &format!("live,{later}"),
+                ])
+                .arg("--state-dir")
+                .arg(&fixture.state)
+                .env("SHIPPER_CARGO_BIN", &fixture.cargo)
+                .env("SHIPPER_FAKE_CARGO_LOG", &fixture.calls);
+            cmd
+        };
+        for action in ["publish", "resume"] {
+            let out = command(action).assert().failure();
+
+            let output = out.get_output();
+            let error: serde_json::Value =
+                serde_json::from_slice(&output.stderr).unwrap_or_else(|_| panic!("{output:?}"));
+            assert_eq!(error["category"], "state_conflict", "{error}");
+            let expected = if later == "rehearsal" {
+                "every live Cargo target"
+            } else {
+                "no rehearsal receipt"
+            };
+            assert!(
+                error["detail"].as_str().unwrap().contains(expected),
+                "{error}"
+            );
+            fixture.assert_no_live_effects();
+            assert!(output.stdout.is_empty());
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+            assert_eq!(fs::read(&fixture.calls).unwrap(), before);
+            assert!(!first.join("state.json").exists());
+            assert_eq!(fs::read(first.join("events.jsonl")).unwrap(), journal);
+            assert_eq!(fs::read(first.join("rehearsal.json")).unwrap(), receipt);
+        }
+        // A later retained process hold outranks an ordinary refusal on the
+        // first target. The staging name conflict also occurs on target one.
+        let held = fixture.state.join(later);
+        fs::create_dir_all(&held).unwrap();
+        let event = serde_json::json!({
+            "timestamp": "2026-10-29T00:00:00Z", "package": "held@0.1.0",
+            "event_type": {"type": "package_cleanup_incomplete", "message": "cleanup not confirmed"}
+        });
+        let history = held.join("events.jsonl");
+        fs::write(&history, format!("{event}\n")).unwrap();
+        let first_proof = first.join("rehearsal.json");
+        fs::rename(&first_proof, first.join("saved")).unwrap();
+        for action in ["publish", "resume"] {
+            let out = command(action).assert().failure();
+            let error: serde_json::Value =
+                serde_json::from_slice(&out.get_output().stderr).unwrap();
+            assert_eq!(error["category"], "cleanup_incomplete", "{error}");
+            assert_eq!(error["next_action"]["kind"], "stop_and_investigate");
+            assert!(
+                error["evidence"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|file| file == &history.display().to_string())
+            );
+            assert!(out.get_output().stdout.is_empty());
+            fixture.assert_no_live_effects();
+            assert_eq!(fs::read_to_string(&history).unwrap(), format!("{event}\n"));
+        }
+        fs::rename(&history, held.join("saved-events")).unwrap();
+        fs::rename(first.join("saved"), first_proof).unwrap();
+        if later == "other" {
+            let state = held.join("state.json");
+            fs::write(&state, "PRIVATE_MARKER").unwrap();
+            for action in ["publish", "resume"] {
+                let out = command(action).assert().failure();
+                let error: serde_json::Value =
+                    serde_json::from_slice(&out.get_output().stderr).unwrap();
+                assert_eq!(error["category"], "state_conflict");
+                assert!(
+                    error["summary"].as_str().unwrap().contains("retained"),
+                    "{error}"
+                );
+                assert!(!error.to_string().contains("PRIVATE_MARKER"));
+                assert!(
+                    error["evidence"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|file| file == &state.display().to_string())
+                );
+                fixture.assert_no_live_effects();
+            }
+            fs::rename(&state, held.join("saved-state")).unwrap();
+            // With matching evidence in both directories the same targets
+            // must still run. Generate the second proof against its own plan.
+            let other = fixture.state.join("other");
+            fs::create_dir_all(&other).unwrap();
+            let catalog = &data[data.find("[[registries.registries]]").unwrap()..];
+            fs::write(&config, format!("[registry]\nname = \"other\"\napi_base = \"{second}\"\nindex_base = \"{second}\"\n\n{catalog}")).unwrap();
+            fixture.rehearse().assert().success();
+            fs::write(&config, &data).unwrap();
+            for name in ["events.jsonl", "rehearsal.json"] {
+                fs::rename(fixture.state.join(name), other.join(name)).unwrap();
+            }
+            let success = command("publish").assert().success();
+            assert!(success.get_output().stderr.is_empty());
+            assert!(first.join("receipt.json").exists());
+            assert!(other.join("receipt.json").exists());
+            assert_eq!(fixture.live_requests.load(Ordering::SeqCst), 3);
+            assert_eq!(requests.load(Ordering::SeqCst), 3);
+        }
+        let _ = stop.send(());
+    }
+}

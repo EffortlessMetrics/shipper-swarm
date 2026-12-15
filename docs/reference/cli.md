@@ -295,7 +295,9 @@ workspace discovery.
   separately. Preserve `rehearsal.json` and `events.jsonl` together. With
   rehearsal events present, the latest run must be complete and agree with
   the receipt. A later interrupted run invalidates an earlier pass. Use
-  regular files for both artifacts.
+  regular files for both artifacts. When selecting multiple live registries,
+  provide matching evidence in each registry's state directory. The CLI
+  checks all required rehearsals before starting the first target.
 - `--smoke-install <crate>` on `rehearse` asks Cargo to install a binary
   package from staging after all uploads. An unknown package stops the run
   before uploads. On `publish` or `resume` the same option requires matching

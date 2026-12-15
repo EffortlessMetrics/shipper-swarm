@@ -52,7 +52,7 @@ use crate::types::{
     AttemptEvidence, PackageReceipt, PublishRegime, ReadinessEvidence, ReconciliationOutcome,
 };
 pub use preflight::PreflightRunOptions;
-pub(crate) use publish::admission::verify_resume_advice_evidence;
+pub(crate) use publish::admission::{precheck_rehearsal_target, verify_resume_advice_evidence};
 pub(crate) use publish::bootstrap::validate_resume_target;
 #[cfg(test)]
 use test_readiness::verify_published;
@@ -9222,6 +9222,7 @@ mod tests {
         let ws = planned_workspace(td.path(), "http://127.0.0.1:1".into());
         let mut opts = default_opts(PathBuf::from(".shipper"));
         opts.rehearsal_registry = Some("rehearsal".into());
+        opts.rehearsal_smoke_install = Some("crate-c".into());
         let mut reporter = CollectingReporter::default();
         let err = rehearsal::enforce_gate(
             &ws,
@@ -9234,7 +9235,16 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("no rehearsal receipt was found"), "err: {msg}");
         assert!(
-            msg.contains("shipper rehearse --registries rehearsal --rehearsal-registry rehearsal"),
+            msg.contains("shipper rehearse")
+                && msg.contains("uploads real packages")
+                && msg.contains("Do not rehearse over that run")
+                && msg.contains("--smoke-install crate-c")
+                && msg.contains(&format!(
+                    "live configuration for '{}'",
+                    ws.plan.registry.name
+                ))
+                && msg.contains(&format!("--state-dir pointing to {}", td.path().display()))
+                && msg.contains("--registries and --rehearsal-registry"),
             "err should hint fix: {msg}"
         );
     }

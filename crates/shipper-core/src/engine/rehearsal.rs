@@ -10,8 +10,8 @@ use crate::state::{
 };
 use crate::types::{EventType, RuntimeOptions};
 
-/// Require the configured rehearsal for this plan. Call while holding
-/// the publish reservation, before any execution evidence is replaced.
+/// Check the configured rehearsal for this plan against one snapshot.
+/// Only the check under the publish reservation can authorize execution.
 pub(crate) fn enforce_gate(
     ws: &PlannedWorkspace,
     opts: &RuntimeOptions,
@@ -53,10 +53,23 @@ pub(crate) fn enforce_gate(
 
     let rehearsal_path = crate::state::rehearsal::rehearsal_path(state_dir);
 
-    let receipt = receipt.with_context(|| format!(
-        "rehearsal is required for '{rehearsal_name}' but no rehearsal receipt was found at {}. Check the journal and staging registry before any further uploads. For an approved fresh rehearsal, use `shipper rehearse --registries {rehearsal_name} --rehearsal-registry {rehearsal_name}`",
-        rehearsal_path.display()
-    ))?;
+    let receipt = receipt.with_context(|| {
+        let install = requested_install
+            .map(|name| format!(" Include --smoke-install {name}."))
+            .unwrap_or_default();
+        format!(
+            "rehearsal is required for '{rehearsal_name}' but no rehearsal receipt was found at {}. \
+             Check the journal and staging registry. For a stopped or unfinished publication, \
+             preserve its directory and locate the original proof. Do not rehearse over that run. \
+             A fresh rehearsal uploads real packages. Only if approved and no publication is open, \
+             use `shipper rehearse` with the live configuration for '{}', the same package selection, \
+             --state-dir pointing to {} and '{rehearsal_name}' as the isolated target for \
+             --registries and --rehearsal-registry.{install}",
+            rehearsal_path.display(),
+            ws.plan.registry.name,
+            state_dir.display(),
+        )
+    })?;
     ensure!(
         receipt.schema_version == CURRENT_REHEARSAL_VERSION,
         "unsupported rehearsal receipt schema. Preserve the receipt and check the generating Shipper version"

@@ -1517,6 +1517,64 @@ fn mark_cleanup_incomplete_error(
     .into()
 }
 
+fn check_batch_rehearsals(
+    targets: &[plan::PlannedWorkspace],
+    opts: &RuntimeOptions,
+    format: &str,
+    command: ExecutionCommand,
+) -> Result<()> {
+    let mut silent = CliReporter::new(true, true);
+    let mut first_error = None;
+    for target in targets {
+        let name = &target.plan.registry.name;
+        let state_dir = shipper_core::runtime::execution::resolve_state_dir(
+            &target.workspace_root,
+            &opts.state_dir.join(name),
+        );
+        let Err(error) = shipper_core::cli_bridge::precheck_rehearsal_target(
+            target,
+            opts,
+            &state_dir,
+            &mut silent,
+        ) else {
+            continue;
+        };
+        let error = error.context(format!("checking evidence for registry '{name}'"));
+        // A cleanup hold in any directory outranks ordinary proof failures
+        // regardless of the order in which the operator listed the targets.
+        if matches!(
+            engine::classify_publish_stop(&error),
+            Some(engine::PublishStopClassification::CleanupIncomplete)
+        ) {
+            return Err(mark_cleanup_incomplete_error(
+                error, format, command, &state_dir,
+            ));
+        }
+        first_error.get_or_insert((error, state_dir));
+    }
+    let Some((error, state_dir)) = first_error else {
+        return Ok(());
+    };
+    if shipper_core::cli_bridge::is_rehearsal_gate_error(&error) {
+        return Err(mark_rehearsal_gate_error(
+            error, format, command, &state_dir,
+        ));
+    }
+    Err(BlockedExecutionError {
+        category: "state_conflict",
+        summary: "cannot inspect retained publication evidence for this target",
+        next_action: OperatorAction::posture(
+            ActionKind::StopAndInvestigate,
+            "preserve the target directory and check its state, journal and reconciliation evidence before continuing",
+        ),
+        format: format.to_owned(),
+        command,
+        rendered_error: shipper_output_sanitizer::redact_sensitive(&format_error(&error))
+            .trim_end().to_string(),
+        evidence: still_unknown_evidence(&state_dir, true),
+    }.into())
+}
+
 fn mark_rehearsal_gate_error(
     error: anyhow::Error,
     format: &str,
@@ -2607,6 +2665,16 @@ pub fn run() -> Result<std::process::ExitCode> {
                     error
                 });
             }
+        }
+        // Avoid partial publication when a later target already lacks
+        // required proof. Each target still checks again under ownership.
+        if multiple_targets && opts.rehearsal_registry.is_some() && !opts.rehearsal_skip {
+            let command = if matches!(cli.cmd.as_ref(), Some(Commands::Publish)) {
+                ExecutionCommand::Publish
+            } else {
+                ExecutionCommand::Resume
+            };
+            check_batch_rehearsals(&planned_workspaces, &opts, &cli.format, command)?;
         }
     }
     let primary_plan = || {

@@ -134,6 +134,13 @@ If the journal contains rehearsal events, the last
 run must agree with the receipt, including completion time and package
 order. Replacing the receipt alone cannot erase a later interrupted run.
 
+For a multi-registry command, prepare evidence for each live plan in
+`<state-dir>/<live-registry-name>/`. The CLI checks every required rehearsal
+before the first target runs. The engine checks each target again under
+ownership. A registry or its files can still change between checks. If a
+later target stops, inspect all target directories before doing anything
+else. Earlier uploads remain in place.
+
 A transferred v1 receipt without rehearsal events can establish the basic
 check. It cannot establish an install check. To require one, pass the same
 `--smoke-install my-cli` on the live command with rehearsal enabled. This
