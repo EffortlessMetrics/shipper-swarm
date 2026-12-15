@@ -473,6 +473,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn detached_completion_dispatch_reaches_fake_success() {
         use std::sync::mpsc;
         use std::time::Duration;
@@ -521,6 +522,13 @@ mod tests {
         acknowledgment
             .recv_timeout(deadline)
             .expect("fake notifier acknowledged success");
+        // Acknowledgment happens inside the callback. The guard drops
+        // later, and the next serial admission test expects no workers.
+        let until = std::time::Instant::now() + deadline;
+        while active_test_deliveries() != 0 && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert_eq!(active_test_deliveries(), 0, "worker did not exit");
     }
 
     #[test]
