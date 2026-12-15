@@ -1,41 +1,38 @@
 # shipper-webhook
 
-# shipper-webhook
+Build Shipper notifications and deliver them as generic JSON, Slack or
+Discord payloads. Use the builders to inspect a message without making
+a network request.
 
-Webhook notifications for publish events and status updates.
+## Preview a success notification
 
-Part of the [shipper](https://github.com/EffortlessMetrics/shipper) workspace — a publishing reliability layer for Rust workspaces.
+```rust
+use shipper_webhook::publish_success_payload;
 
-## License
-
-MIT OR Apache-2.0
-
-
-## Purpose
-
-Webhook notifications for shipper
-
-This crate is part of the [shipper](https://github.com/EffortlessMetrics/shipper) workspace.
-
-## Type ownership
-
-Delivery behavior lives here: HTTP transport, HMAC signing, and payload
-rendering. The configuration *values* — `WebhookConfig` and `WebhookType` — are
-defined in `shipper_types::webhook` and re-exported from this crate, so
-`shipper_webhook::WebhookConfig` remains the supported path. This keeps the
-domain-contract crate free of an HTTP/TLS dependency; see
-[docs/architecture.md](../../docs/architecture.md) and issue #261.
-
-## Development commands
-
-```bash
-cargo check -p shipper-webhook
-cargo test -p shipper-webhook
-cargo test -p shipper-webhook --all-features
-cargo fmt -p shipper-webhook
-cargo clippy -p shipper-webhook --all-targets --all-features -- -D warnings
+let payload = publish_success_payload("demo", "1.2.3", "staging");
+assert!(payload.success);
+assert_eq!(payload.package.as_deref(), Some("demo"));
+assert_eq!(payload.version.as_deref(), Some("1.2.3"));
+assert_eq!(payload.registry.as_deref(), Some("staging"));
 ```
 
-## Contributing
+## Delivery
 
-When changing behavior, prefer extending existing tests in the crate module (	ests/, src/) and keep snapshots or properties in place where they already exist.
+`send_webhook` blocks the caller. `send_webhook_async` returns a future
+that the caller must await. Both take a `WebhookConfig` and a payload.
+The default timeout is 30 seconds. A nonblank signing secret adds an
+`X-Hub-Signature-256` header. Keep endpoint URLs, signing secrets and
+sensitive error text out of shared logs.
+
+In Shipper, an empty URL disables notifications. Treat a notification as
+best effort and use retained release evidence to check publication status.
+The configuration values `WebhookConfig` and `WebhookType` are defined in
+`shipper_types::webhook` and re-exported by this crate.
+
+## Development
+
+From a Shipper checkout with Rust 1.95 or newer, run
+`cargo test --locked -p shipper-webhook` to check the crate and its
+documentation examples.
+
+Licensed under MIT OR Apache-2.0.

@@ -1,3 +1,5 @@
+#![cfg_attr(doctest, doc = include_str!("../README.md"))]
+
 //! Webhook notifications for shipper.
 //!
 //! This crate provides webhook notification support for publish events,
@@ -5,20 +7,17 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use shipper_webhook::{WebhookConfig, send_webhook, WebhookPayload};
+//! ```no_run
+//! use shipper_webhook::{publish_success_payload, send_webhook, WebhookConfig, WebhookType};
 //!
 //! let config = WebhookConfig {
-//!     url: "https://hooks.slack.com/services/...".to_string(),
+//!     url: std::env::var("NOTIFICATION_URL")?,
 //!     webhook_type: WebhookType::Slack,
+//!     ..WebhookConfig::default()
 //! };
-//!
-//! let payload = WebhookPayload {
-//!     message: "Published my-crate@1.0.0".to_string(),
-//!     ..Default::default()
-//! };
-//!
-//! send_webhook(&config, &payload).expect("send");
+//! let payload = publish_success_payload("demo", "1.0.0", "staging");
+//! send_webhook(&config, &payload)?;
+//! # Ok::<(), anyhow::Error>(())
 //! ```
 
 use std::time::Duration;
