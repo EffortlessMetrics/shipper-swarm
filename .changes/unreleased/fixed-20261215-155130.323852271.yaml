@@ -1,5 +1,5 @@
 kind: fixed
-body: Replace the support package boilerplate with tested Rust examples. Preserve registry lookup errors in the client example and show the current webhook configuration.
+body: Replace the support package boilerplate with tested Rust examples. Show how to plan, inspect events and interpret preflight and resume results through the public engine API. Preserve registry lookup errors in the client example.
 time: 2026-12-15T15:51:30.323852271-05:00
 custom:
     Audience: Embedders
