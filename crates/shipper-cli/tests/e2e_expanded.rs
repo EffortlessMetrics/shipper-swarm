@@ -3951,6 +3951,7 @@ fn retained_inspection_rejects_missing_and_corrupt_evidence() {
 
 #[cfg(unix)]
 #[test]
+#[serial_test::serial]
 fn inspect_events_refuses_a_dangling_journal_before_reading_sidecars() {
     let root = tempdir().unwrap();
     let archive = root.path().join("archive");
@@ -3975,6 +3976,7 @@ fn inspect_events_refuses_a_dangling_journal_before_reading_sidecars() {
 
 #[cfg(unix)]
 #[test]
+#[serial_test::serial]
 fn retained_inspection_names_a_dangling_sidecar_with_or_without_a_journal() {
     let root = tempdir().unwrap();
     let archive = root.path().join("archive");
@@ -4011,6 +4013,7 @@ fn retained_inspection_names_a_dangling_sidecar_with_or_without_a_journal() {
 
 #[cfg(unix)]
 #[test]
+#[serial_test::serial]
 fn retained_inspection_reports_journal_damage_before_a_dangling_sidecar() {
     for directory in [false, true] {
         let root = tempdir().unwrap();
@@ -4037,6 +4040,71 @@ fn retained_inspection_reports_journal_damage_before_a_dangling_sidecar() {
                 .stderr(contains(journal.display().to_string()))
                 .stderr(contains(sidecar.display().to_string()).not());
         }
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn retained_inspection_stops_at_the_first_bad_log_and_keeps_complete_logs() {
+    let td = tempdir().unwrap();
+    let archive = td.path().join("detached evidence");
+    let journal = archive.join("events.jsonl");
+    let sidecar = archive.join("preflight-only-01.events.jsonl");
+    let later = archive.join("preflight-only-02.events.jsonl");
+    let event = r#"{"timestamp":"2025-01-01T00:00:00Z","event_type":{"type":"plan_created","plan_id":"original","package_count":1},"package":"all"}"#;
+    let damaged = format!(
+        "{}\n{}\n",
+        event.replace("original", "not-complete"),
+        event.replace("plan_created", "private-marker")
+    );
+    for format in ["json", "text"] {
+        let inspect = || {
+            let mut cmd = shipper_cmd();
+            cmd.current_dir(td.path())
+                .args(["inspect-events", "--format", format, "--state-dir"])
+                .arg(&archive);
+            cmd
+        };
+        write_file(&journal, event);
+        let complete = inspect().assert().success().get_output().stdout.clone();
+        assert!(String::from_utf8_lossy(&complete).contains("original"));
+        write_file(&sidecar, &damaged);
+        write_file(&later, &event.replace("original", "later"));
+        let failed = inspect()
+            .assert()
+            .code(1)
+            .stderr(contains(sidecar.display().to_string()))
+            .stderr(contains("line 2"))
+            .stderr(contains("private-marker").not());
+        assert_eq!(failed.get_output().stdout, complete);
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), damaged);
+        fs::remove_file(&sidecar).unwrap();
+        fs::remove_file(&later).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn retained_inspection_rejects_nonregular_inputs_before_reading() {
+    for (command, file) in [
+        ("inspect-events", "events.jsonl"),
+        ("inspect-receipt", "receipt.json"),
+    ] {
+        let td = tempdir().unwrap();
+        let path = td.path().join(file);
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        for format in ["json", "text"] {
+            shipper_cmd()
+                .args([command, "--format", format, "--state-dir"])
+                .arg(td.path())
+                .assert()
+                .code(1)
+                .stdout("")
+                .stderr(contains(path.display().to_string()))
+                .stderr(contains("regular file"));
+        }
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("/dev/null"));
     }
 }
 
@@ -4793,7 +4861,8 @@ fn inspect_events_malformed_snapshot() {
         .output()
         .expect("failed to run");
 
-    // Should either succeed with warnings or fail — just snapshot whatever happens
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!(

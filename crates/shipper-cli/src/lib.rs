@@ -774,11 +774,12 @@ EXAMPLES:
     Doctor,
     /// View detailed event log.
     #[command(long_about = "\
-View the authoritative event log.
+Inspect publish history and standalone preflight audits.
 
-Reads `<state-dir>/events.jsonl`, which is the truth source for publish and
-resume state transitions. Use `--follow` while another terminal is running
-publish or resume.
+Reads `<state-dir>/events.jsonl` first, then preflight-only logs in filename
+order. Check the exit status even if there is output. A damaged log stops
+inspection after any earlier complete logs. With `--follow`, wait for the
+publish journal and stream only that file.
 
 With an absolute `--state-dir`, read retained evidence without loading Cargo
 or workspace configuration. Workspace correlation and rerun permission remain
@@ -791,6 +792,9 @@ order.
 EXAMPLES:
     # Print the current event log:
     shipper inspect-events
+
+    # Read archived events as JSON Lines without a checkout:
+    shipper inspect-events --state-dir /archive/run --format json
 
     # Follow appended events during a release:
     shipper inspect-events --follow
@@ -815,8 +819,8 @@ EXAMPLES:
     # Print the human-readable release receipt:
     shipper inspect-receipt
 
-    # Emit the receipt in JSON for CI or an internal developer portal:
-    shipper inspect-receipt --format json
+    # Read an archived receipt as one JSON document without a checkout:
+    shipper inspect-receipt --state-dir /archive/run --format json
 ")]
     InspectReceipt,
     /// Print CI configuration snippets for various platforms.
@@ -5506,6 +5510,9 @@ fn run_inspect_events(state_dir: &Path, format: &str, follow: bool, retained: bo
         let event_log = read_inspection_log(events_path)?;
 
         if format != "json" {
+            if idx > 0 {
+                println!();
+            }
             println!("Event log: {}", events_path.display());
             println!();
         }
@@ -5513,10 +5520,6 @@ fn run_inspect_events(state_dir: &Path, format: &str, follow: bool, retained: bo
         for event in event_log.all_events() {
             let json = serde_json::to_string(event).expect("serialize event");
             println!("{}", json);
-        }
-
-        if format != "json" && idx + 1 != event_logs.len() {
-            println!();
         }
     }
 
@@ -5550,14 +5553,10 @@ fn write_event_lines_since<W: Write>(
     format: &str,
     out: &mut W,
 ) -> Result<u64> {
-    if !events_path.exists() {
+    let Some(metadata) = inspection_file(events_path)? else {
         return Ok(offset);
-    }
-
-    let len = std::fs::metadata(events_path)
-        .with_context(|| format!("failed to stat event log {}", events_path.display()))?
-        .len();
-    let mut next_offset = offset.min(len);
+    };
+    let mut next_offset = offset.min(metadata.len());
     let mut file = std::fs::File::open(events_path)
         .with_context(|| format!("failed to open event log {}", events_path.display()))?;
     file.seek(SeekFrom::Start(next_offset))
@@ -5583,8 +5582,14 @@ fn write_event_lines_since<W: Write>(
         if trimmed.is_empty() {
             continue;
         }
-        let event: shipper_core::types::PublishEvent = serde_json::from_str(trimmed)
-            .with_context(|| format!("failed to parse event JSON from line: {}", trimmed))?;
+        let event: shipper_core::types::PublishEvent =
+            serde_json::from_str(trimmed).map_err(|err| {
+                anyhow::anyhow!(
+                    "failed to parse event JSON in {} at byte offset {line_start}, column {}",
+                    events_path.display(),
+                    err.column()
+                )
+            })?;
         write_follow_event_line(&event, format, out)?;
     }
 
@@ -5613,7 +5618,26 @@ fn write_follow_event_line<W: Write>(
     Ok(())
 }
 
+// Distinguish a missing file (allowed while following a live journal) from
+// a broken link. Never wait on pipes or read devices in an evidence archive.
+fn inspection_file(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result.with_context(|| format!("failed to stat {}", path.display()))?,
+    };
+    let target = if metadata.is_symlink() {
+        std::fs::metadata(path).with_context(|| format!("failed to resolve {}", path.display()))?
+    } else {
+        metadata
+    };
+    if !target.is_file() {
+        bail!("expected a regular file at {}", path.display());
+    }
+    Ok(Some(target))
+}
+
 fn read_inspection_log(path: &Path) -> Result<shipper_core::state::events::EventLog> {
+    inspection_file(path)?.with_context(|| format!("missing event log {}", path.display()))?;
     shipper_core::state::events::EventLog::read_existing_from_file(path)
         .with_context(|| format!("failed to read event log from {}", path.display()))
 }
@@ -5621,19 +5645,10 @@ fn read_inspection_log(path: &Path) -> Result<shipper_core::state::events::Event
 fn discover_event_logs(state_dir: &Path, retained: bool) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     let authoritative = shipper_core::state::events::events_path(state_dir);
-    // Resolve the authoritative link first so a broken sidecar cannot mask it.
+    // Include even a broken journal link so inspection can name it. Cleanup
+    // has separate ownership checks and must never follow a link to delete it.
     match std::fs::symlink_metadata(&authoritative) {
-        Ok(entry) => {
-            if retained && entry.is_symlink() {
-                std::fs::metadata(&authoritative).with_context(|| {
-                    format!(
-                        "failed to resolve authoritative journal {}",
-                        authoritative.display()
-                    )
-                })?;
-            }
-            paths.push(authoritative);
-        }
+        Ok(_) => paths.push(authoritative),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(err)
@@ -5648,12 +5663,7 @@ fn discover_event_logs(state_dir: &Path, retained: bool) -> Result<Vec<PathBuf>>
                 // Discovery precedes output. Preserve the journal's own read error
                 // when both sources are damaged, without opening a pipe or device.
                 if let Some(journal) = paths.first() {
-                    let kind = std::fs::metadata(journal)
-                        .with_context(|| format!("failed to stat event log {}", journal.display()))?
-                        .file_type();
-                    if kind.is_file() || kind.is_dir() {
-                        read_inspection_log(journal)?;
-                    }
+                    read_inspection_log(journal)?;
                 }
                 return Err(sidecar_error);
             }
@@ -5668,31 +5678,33 @@ fn discover_event_logs(state_dir: &Path, retained: bool) -> Result<Vec<PathBuf>>
 
 fn run_inspect_receipt(state_dir: &Path, format: &str) -> Result<()> {
     let receipt_path = shipper_core::state::execution_state::receipt_path(state_dir);
-    let content = match std::fs::read_to_string(&receipt_path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+    if inspection_file(&receipt_path)?.is_none() {
+        bail!(
             "no receipt at {} — receipts are written at the end of a `shipper publish` or `shipper resume` run. \
              Preserve the run and use `shipper inspect-events` with the same `--state-dir <path>`. \
              Check `shipper status --durable` from the matching checkout before any retry.",
             receipt_path.display()
-        ),
-        result => result
-            .with_context(|| format!("failed to read receipt from {}", receipt_path.display()))?,
-    };
-
-    let receipt: shipper_core::types::Receipt = serde_json::from_str(&content)
-        .with_context(|| format!("failed to parse receipt from {}", receipt_path.display()))?;
+        );
+    }
+    let content = std::fs::read_to_string(&receipt_path)
+        .with_context(|| format!("failed to read receipt from {}", receipt_path.display()))?;
+    let receipt: shipper_core::types::Receipt = serde_json::from_str(&content).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to parse receipt from {} at line {}, column {}",
+            receipt_path.display(),
+            err.line(),
+            err.column()
+        )
+    })?;
 
     // The shared version check enforces the numeric floor. Inspection also
     // needs the document family before it can present these bytes as a receipt.
-    if !receipt.receipt_version.starts_with("shipper.receipt.") {
-        bail!(
-            "invalid receipt version {} in {}",
-            receipt.receipt_version,
-            receipt_path.display()
-        );
+    if !receipt.receipt_version.starts_with("shipper.receipt.")
+        || shipper_core::state::execution_state::validate_receipt_version(&receipt.receipt_version)
+            .is_err()
+    {
+        bail!("invalid receipt version in {}", receipt_path.display());
     }
-    shipper_core::state::execution_state::validate_receipt_version(&receipt.receipt_version)
-        .with_context(|| format!("invalid receipt version in {}", receipt_path.display()))?;
 
     if format == "json" {
         let json = serde_json::to_string_pretty(&receipt).expect("serialize receipt");
@@ -6142,8 +6154,12 @@ fn read_status_watch_events(events_path: &Path) -> Result<Vec<PublishEvent>> {
                 if idx + 1 == lines.len() && !has_complete_tail {
                     break;
                 }
-                return Err(err)
-                    .with_context(|| format!("failed to parse event JSON from line: {}", trimmed));
+                bail!(
+                    "failed to parse event JSON in {} at line {}, column {}",
+                    events_path.display(),
+                    idx + 1,
+                    err.column()
+                );
             }
         }
     }

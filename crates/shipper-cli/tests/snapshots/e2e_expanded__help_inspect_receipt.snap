@@ -15,8 +15,8 @@ EXAMPLES:
     # Print the human-readable release receipt:
     shipper inspect-receipt
 
-    # Emit the receipt in JSON for CI or an internal developer portal:
-    shipper inspect-receipt --format json
+    # Read an archived receipt as one JSON document without a checkout:
+    shipper inspect-receipt --state-dir /archive/run --format json
 
 
 Usage: shipper-cli inspect-receipt [OPTIONS]

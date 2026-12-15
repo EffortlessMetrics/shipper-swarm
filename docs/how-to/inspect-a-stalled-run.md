@@ -42,10 +42,11 @@ malformed, stdout retains events from the earlier complete logs and stderr
 names the failed sidecar. Check the exit status before treating the output
 as a complete archive. A broken sidecar link fails during discovery, before
 output. If the journal is also malformed or is a directory, stderr names
-the journal first.
+the journal first. Use regular files. Inspection refuses a directory, device
+or pipe in place of the journal or receipt. A malformed event points to its
+file and line without copying the record into the diagnostic.
 
-The live
-`inspect-events --follow` mode waits for the authoritative log and its next
+The live `inspect-events --follow` mode waits for the authoritative log and its next
 complete event. Relative paths and the default directory continue to resolve
 against the Cargo workspace root.
 

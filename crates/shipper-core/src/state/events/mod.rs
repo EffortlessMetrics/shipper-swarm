@@ -316,12 +316,23 @@ impl EventLog {
         let reader = BufReader::new(file);
         let mut events = Vec::new();
 
-        for line in reader.lines() {
+        for (idx, line) in reader.lines().enumerate() {
+            let line_number = idx + 1;
             let line = line.with_context(|| {
-                format!("failed to read line from events file {}", path.display())
+                format!(
+                    "failed to read line {line_number} from events file {}",
+                    path.display()
+                )
             })?;
-            let event: PublishEvent = serde_json::from_str(&line)
-                .with_context(|| format!("failed to parse event JSON from line: {}", line))?;
+            // Both the original record and a serde data error can contain
+            // values from the artifact. Locate the problem without echoing it.
+            let event: PublishEvent = serde_json::from_str(&line).map_err(|err| {
+                anyhow::anyhow!(
+                    "failed to parse event JSON in {} at line {line_number}, column {}",
+                    path.display(),
+                    err.column()
+                )
+            })?;
             events.push(event);
         }
 
