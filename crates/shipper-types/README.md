@@ -8,6 +8,7 @@ to build a plan or load retained evidence, start with
 
 ## Read a preflight result
 
+The Rust examples use only `shipper-types` and the standard library.
 Match the typed verdict before deciding what to show the operator. A
 successful dry run can still leave publish authority unknown.
 

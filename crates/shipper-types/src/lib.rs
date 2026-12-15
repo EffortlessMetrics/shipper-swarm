@@ -20,8 +20,8 @@
 //!
 //! ## Stability
 //!
-//! These types are considered stable unless otherwise noted. Breaking
-//! changes will be documented in the changelog.
+//! The Rust API can change before 1.0. Check the changelog for migration
+//! guidance and the schema version when reading retained evidence.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -1131,7 +1131,7 @@ pub enum ReconciliationOperatorAction {
 /// # Example
 ///
 /// ```
-/// use chrono::Utc;
+/// use std::time::SystemTime;
 /// use shipper_types::{PackageProgress, PackageState};
 ///
 /// let progress = PackageProgress {
@@ -1139,7 +1139,7 @@ pub enum ReconciliationOperatorAction {
 ///     version: "1.2.3".to_string(),
 ///     attempts: 2,
 ///     state: PackageState::Pending,
-///     last_updated_at: Utc::now(),
+///     last_updated_at: SystemTime::now().into(),
 /// };
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1192,15 +1192,15 @@ pub struct AttemptDetail {
 /// # Example
 ///
 /// ```
-/// use chrono::Utc;
+/// use std::time::SystemTime;
 /// use shipper_types::{ExecutionState, Registry};
 ///
 /// let state = ExecutionState {
 ///     state_version: "shipper.state.v1".to_string(),
 ///     plan_id: "abc123".to_string(),
 ///     registry: Registry::crates_io(),
-///     created_at: Utc::now(),
-///     updated_at: Utc::now(),
+///     created_at: SystemTime::now().into(),
+///     updated_at: SystemTime::now().into(),
 ///     attempt_history: Vec::new(),
 ///     packages: std::collections::BTreeMap::new(),
 /// };
@@ -1243,10 +1243,10 @@ pub struct ExecutionState {
 /// # Example
 ///
 /// ```
-/// use chrono::Utc;
+/// use std::time::SystemTime;
 /// use shipper_types::{PackageReceipt, PackageState, PackageEvidence};
 ///
-/// let observed = Utc::now();
+/// let observed = SystemTime::now().into();
 /// let receipt = PackageReceipt {
 ///     name: "my-crate".to_string(),
 ///     version: "1.2.3".to_string(),
@@ -1321,8 +1321,7 @@ type EvidenceMillis = serde_with::As<serde_with::DurationMilliSeconds<u64>>;
 /// # Example
 ///
 /// ```
-/// use chrono::Utc;
-/// use std::time::Duration;
+/// use std::time::{Duration, SystemTime};
 /// use shipper_types::AttemptEvidence;
 ///
 /// let evidence = AttemptEvidence {
@@ -1331,7 +1330,7 @@ type EvidenceMillis = serde_with::As<serde_with::DurationMilliSeconds<u64>>;
 ///     exit_code: 0,
 ///     stdout_tail: "Uploading my-crate v1.2.3".to_string(),
 ///     stderr_tail: "".to_string(),
-///     timestamp: Utc::now(),
+///     timestamp: SystemTime::now().into(),
 ///     duration: Duration::from_secs(5),
 /// };
 /// ```
@@ -1354,14 +1353,13 @@ pub struct AttemptEvidence {
 /// # Example
 ///
 /// ```
-/// use chrono::Utc;
-/// use std::time::Duration;
+/// use std::time::{Duration, SystemTime};
 /// use shipper_types::ReadinessEvidence;
 ///
 /// let evidence = ReadinessEvidence {
 ///     attempt: 1,
 ///     visible: true,
-///     timestamp: Utc::now(),
+///     timestamp: SystemTime::now().into(),
 ///     delay_before: Duration::from_secs(2),
 /// };
 /// ```
@@ -1382,15 +1380,13 @@ pub struct ReadinessEvidence {
 /// # Example
 ///
 /// ```
-/// use shipper_types::EnvironmentFingerprint;
+/// use shipper_types::Receipt;
 ///
-/// let fp = EnvironmentFingerprint {
-///     shipper_version: env!("CARGO_PKG_VERSION").to_string(),
-///     cargo_version: None,
-///     rust_version: None,
-///     os: std::env::consts::OS.to_string(),
-///     arch: std::env::consts::ARCH.to_string(),
-/// };
+/// // Read the recorded environment even when inspecting a different machine.
+/// fn describe_run(receipt: &Receipt) -> String {
+///     let env = &receipt.environment;
+///     format!("Shipper {} on {}-{}", env.shipper_version, env.os, env.arch)
+/// }
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvironmentFingerprint {
@@ -1514,11 +1510,11 @@ pub struct Receipt {
 /// # Example
 ///
 /// ```
-/// use chrono::Utc;
+/// use std::time::SystemTime;
 /// use shipper_types::{PublishEvent, EventType};
 ///
 /// let event = PublishEvent {
-///     timestamp: Utc::now(),
+///     timestamp: SystemTime::now().into(),
 ///     event_type: EventType::ExecutionStarted,
 ///     package: "".to_string(),
 /// };
@@ -2034,7 +2030,7 @@ impl PreflightCheckStatus {
 /// # Example
 ///
 /// ```
-/// use chrono::Utc;
+/// use std::time::SystemTime;
 /// use shipper_types::{PreflightReport, Finishability, PreflightPackage, PreflightCheckStatus};
 ///
 /// let report = PreflightReport {
@@ -2055,7 +2051,7 @@ impl PreflightCheckStatus {
 ///             dry_run_output: None,
 ///         },
 ///     ],
-///     timestamp: Utc::now(),
+///     timestamp: SystemTime::now().into(),
 ///     estimated_publish_duration: None,
 ///     dry_run_output: None,
 /// };
