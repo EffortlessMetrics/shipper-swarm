@@ -766,6 +766,28 @@ fn rehearsal_failed_smoke_install_does_not_count_an_extra_publish() {
 
 #[test]
 #[serial]
+fn rehearsal_gate_accepts_a_new_pass_after_a_failed_smoke_install() {
+    let fixture = RehearsalFixture::new();
+    let smoke = ["--smoke-install", "crate-c"];
+    fixture
+        .rehearse()
+        .args(smoke)
+        .env("SHIPPER_FAKE_INSTALL_EXIT", "9")
+        .assert()
+        .failure();
+    let journal = fixture.state.join("events.jsonl");
+    let failed = fs::read(&journal).unwrap();
+    assert!(!failed.is_empty());
+    fixture.publish().args(smoke).assert().failure();
+    fixture.assert_no_live_effects();
+
+    fixture.rehearse().args(smoke).assert().success();
+    assert!(fs::read(&journal).unwrap().starts_with(&failed));
+    fixture.publish().args(smoke).assert().success();
+}
+
+#[test]
+#[serial]
 fn rehearsal_gate_checks_the_requested_install_and_preserves_legacy_start_times() {
     let fixture = RehearsalFixture::new();
     fixture
@@ -1705,6 +1727,25 @@ fn rehearsal_gate_file_store_clear_cannot_revive_an_older_pass() {
         e.file_name().to_string_lossy().ends_with(".previous.json")
             && fs::read(e.path()).unwrap() == passed
     }));
+}
+
+#[test]
+#[serial]
+fn clean_reports_preserved_rehearsal_history_without_a_keep_flag() {
+    let (fixture, _, _, _) = interrupted_rehearsal_with_prior_pass();
+    let cleaned = loopback_shipper_cmd()
+        .current_dir(fixture.workspace.path())
+        .arg("clean")
+        .arg("--state-dir")
+        .arg(&fixture.state)
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&cleaned.get_output().stdout);
+    assert!(
+        text.contains(".previous.json (rehearsal history)"),
+        "{text}"
+    );
+    assert!(!text.contains("--keep-receipt"), "{text}");
 }
 
 #[test]

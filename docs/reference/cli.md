@@ -206,6 +206,22 @@ an unsuccessful release. Check the recorded outcome before acting. Workspace
 discovery can ask Cargo to resolve dependencies or update a lockfile even
 when Shipper leaves its own evidence unchanged.
 
+If a pipeline closes or its destination fills up, discard the partial
+output. Check Shipper's own exit code, even if the last pipeline stage
+succeeded. In Bash, `set -o pipefail` helps surface these failures.
+A report write failure exits 1 for `ci`, `completion`, `plan-yank`,
+`fix-forward`, `remediate --dry-run`, `clean` and the config commands.
+Look for the diagnostic on stderr. It can follow a successful local change.
+
+- After `config init`, validate the file at the reported path.
+- After `remediate --dry-run`, inspect the saved `remediation-plan.json`.
+- After `clean`, inspect the state directory. Files already removed stay
+  removed. An inaccessible state directory is an error. Both `clean` and
+  `doctor` treat an unresolved directory link as a blocker, even when the
+  path ends in a slash.
+
+The `e2e_expanded operator_output` cases exercise these failure paths.
+
 Successful `yank`, `yank --plan` and `remediate --execute-plan` use stderr
 for progress and completion. With `--quiet`, both streams can be empty on
 success. Check the exit status and the `PackageYanked` events in
@@ -237,6 +253,11 @@ correlation on stderr. Relative and default paths still require a workspace.
 Use [the archive guide](../how-to/inspect-state-and-receipts.md#inspect-a-downloaded-archive)
 for file selection and handling partial output. Only the matching checkout
 can supply the plan for `status --durable`.
+
+Both commands return exit code `1` on a failed stdout write, including a
+closed pipe or a full destination. The error goes to stderr even with
+`--quiet`. Treat any partial output as incomplete. `inspect-receipt` adds
+status colors only on a terminal and honors a nonempty `NO_COLOR`.
 
 ## Most-used flags
 
@@ -406,7 +427,9 @@ ceiling, stderr contains one `shipper.resume.error.v1` document without
 progress or registry banners. A refused rehearsal reports `state_conflict`
 and `safe_to_resume.value = false`. Preserve the receipt and journal.
 JSON publish and resume still send configured webhooks. They suppress
-background delivery warnings on stderr, so check delivery at the receiver.
+background delivery warnings on stderr. Check the receiver and the
+[webhook delivery summary](webhook-delivery.md) in the target's state
+directory. A missing acknowledgment never warrants another package upload.
 Check the process exit code as well. Other failures can use text diagnostics.
 
 A controlled NotPublished stop can remain safe to resume while a particular

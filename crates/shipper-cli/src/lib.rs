@@ -1077,6 +1077,9 @@ By default, include every published version. The numbered text is for human
 review. Never execute it as a shell script. Use JSON to save a plan for
 `yank --plan`.
 
+Choose a new path. Shell redirection can overwrite a reviewed plan.
+Check the exit status and stop on failure, even if a file exists.
+
 Graph mode needs the complete release checkout and matching `--registry`.
 Package filters are refused. Check every expected dependent against release
 records.
@@ -1152,6 +1155,10 @@ Prepare or execute containment for a compromised version.
 suggested successors. It makes no registry changes. Use the complete release
 checkout and the receipt's `--registry`. Check the version and every affected
 dependent against the incident record. The reason is redacted in the plan.
+
+Copy any plan you need before another dry run. Shipper saves the new file
+before printing it. If the command fails, stop and check which receipt,
+crate and version the file describes.
 
 `--execute-plan` runs the recorded yanks only, with no confirmation prompt.
 Verify Cargo's registry mapping. Use the same workspace, state directory,
@@ -1325,19 +1332,19 @@ impl Reporter for CliReporter {
 
     fn info(&mut self, msg: &str) {
         if !self.quiet {
-            eprintln!("[info] {msg}");
+            let _ = writeln!(std::io::stderr().lock(), "[info] {msg}");
         }
     }
 
     fn warn(&mut self, msg: &str) {
         if !self.quiet {
-            eprintln!("[warn] {msg}");
+            let _ = writeln!(std::io::stderr().lock(), "[warn] {msg}");
         }
     }
 
     fn error(&mut self, msg: &str) {
         if !self.suppress_errors {
-            eprintln!("[error] {msg}");
+            let _ = writeln!(std::io::stderr().lock(), "[error] {msg}");
         }
     }
 
@@ -1374,7 +1381,8 @@ impl Reporter for CliReporter {
                 message,
             );
         } else if !self.quiet {
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "[warn] {pkg_name}@{pkg_version}: {message} ({reason:?}); next attempt in {} (attempt {}/{})",
                 humantime::format_duration(delay),
                 attempt.saturating_add(1),
@@ -2230,7 +2238,9 @@ pub fn report_error(error: &anyhow::Error) {
         }
         return;
     }
-    eprintln!("{}", format_error(error));
+    // stdout and stderr may point at the same closed pipe. A failed
+    // diagnostic must preserve the command's original error status.
+    let _ = writeln!(std::io::stderr().lock(), "{}", format_error(error));
 }
 
 /// Doctor may defer only a registry-destination policy error to its
@@ -2993,7 +3003,7 @@ pub fn run() -> Result<std::process::ExitCode> {
         }
         Commands::Ci(ci_cmd) => {
             let yaml = ci::render(ci_cmd, &opts.state_dir)?;
-            std::io::stdout().lock().write_all(yaml.as_bytes())?;
+            write_stdout(&yaml).context("failed to write CI configuration to stdout")?;
         }
         Commands::Yank {
             crate_name,
@@ -3225,21 +3235,20 @@ pub fn run() -> Result<std::process::ExitCode> {
                 plan_yank::build_plan_with_reason(&receipt, filter, reason.as_deref())
             };
 
-            match cli.format.as_str() {
+            let output = match cli.format.as_str() {
                 "json" => {
                     let report = PlanYankJsonReport {
                         schema_version: plan_yank::PLAN_YANK_SCHEMA_VERSION,
                         command: "plan-yank",
                         plan: &plan,
                     };
-                    let out = serde_json::to_string_pretty(&report)
-                        .context("failed to serialize yank plan as JSON")?;
-                    println!("{out}");
+                    serde_json::to_string_pretty(&report)
+                        .context("failed to serialize yank plan as JSON")?
                 }
-                _ => {
-                    println!("{}", plan_yank::render_text(&plan));
-                }
-            }
+                _ => plan_yank::render_text(&plan),
+            };
+            write_stdout(format_args!("{output}\n"))
+                .context("failed to write plan-yank report to stdout")?;
         }
         Commands::FixForward { from_receipt } => {
             use shipper_core::engine::fix_forward::{self, SuccessorStrategy};
@@ -3269,21 +3278,20 @@ pub fn run() -> Result<std::process::ExitCode> {
                 )?;
                 context.validate_plan_registry("receipt", &plan.registry)?;
             }
-            match cli.format.as_str() {
+            let output = match cli.format.as_str() {
                 "json" => {
                     let report = FixForwardJsonReport {
                         schema_version: "shipper.fix_forward.v1",
                         command: "fix-forward",
                         plan: &plan,
                     };
-                    let out = serde_json::to_string_pretty(&report)
-                        .context("failed to serialize fix-forward plan as JSON")?;
-                    println!("{out}");
+                    serde_json::to_string_pretty(&report)
+                        .context("failed to serialize fix-forward plan as JSON")?
                 }
-                _ => {
-                    println!("{}", fix_forward::render_text(&plan));
-                }
-            }
+                _ => fix_forward::render_text(&plan),
+            };
+            write_stdout(format_args!("{output}\n"))
+                .context("failed to write fix-forward report to stdout")?;
         }
         Commands::Remediate {
             from_receipt,
@@ -3426,16 +3434,15 @@ pub fn run() -> Result<std::process::ExitCode> {
             )?;
             let artifact_path = remediation::write_dry_run_artifact(state_dir, &plan)?;
 
-            match cli.format.as_str() {
-                "json" => {
-                    let out = serde_json::to_string_pretty(&plan)
-                        .context("failed to serialize remediation dry-run plan as JSON")?;
-                    println!("{out}");
-                }
-                _ => {
-                    println!("{}", remediation::render_text(&plan, &artifact_path));
-                }
-            }
+            let output = match cli.format.as_str() {
+                "json" => serde_json::to_string_pretty(&plan)
+                    .context("failed to serialize remediation dry-run plan as JSON")?,
+                _ => remediation::render_text(&plan, &artifact_path),
+            };
+            write_stdout(format_args!("{output}\n")).with_context(|| format!(
+                    "failed to write report to stdout. Remediation plan saved to {}. Review the saved plan before taking action",
+                    artifact_path.display()
+                ))?;
         }
         Commands::Clean { keep_receipt } => {
             run_clean(
@@ -5785,6 +5792,7 @@ fn run_inspect_events(state_dir: &Path, format: &str, follow: bool, retained: bo
     }
 
     let event_logs = discover_event_logs(state_dir, retained)?;
+    let mut out = std::io::stdout().lock();
     if event_logs.is_empty() {
         if retained {
             bail!("No event logs found under {}", state_dir.display());
@@ -5796,9 +5804,10 @@ fn run_inspect_events(state_dir: &Path, format: &str, follow: bool, retained: bo
         if format == "json" {
             eprintln!("No event logs found under {}", state_dir.display());
         } else {
-            println!("No event logs found under {}", state_dir.display());
+            writeln!(out, "No event logs found under {}", state_dir.display())
+                .context("failed to write event output")?;
         }
-        return Ok(());
+        return out.flush().context("failed to flush event output");
     }
 
     for (idx, events_path) in event_logs.iter().enumerate() {
@@ -5806,35 +5815,38 @@ fn run_inspect_events(state_dir: &Path, format: &str, follow: bool, retained: bo
 
         if format != "json" {
             if idx > 0 {
-                println!();
+                writeln!(out).context("failed to write event output")?;
             }
-            println!("Event log: {}", events_path.display());
-            println!();
+            writeln!(out, "Event log: {}\n", events_path.display())
+                .context("failed to write event output")?;
         }
 
         for event in event_log.all_events() {
-            let json = serde_json::to_string(event).expect("serialize event");
-            println!("{}", json);
+            write_event_json_line(&mut out, event)?;
         }
     }
 
-    Ok(())
+    out.flush().context("failed to flush event output")
+}
+
+fn write_event_json_line(out: &mut impl Write, event: &PublishEvent) -> Result<()> {
+    serde_json::to_writer(&mut *out, event).context("failed to write event output")?;
+    out.write_all(b"\n").context("failed to write event output")
 }
 
 fn follow_authoritative_event_log(state_dir: &Path, format: &str) -> Result<()> {
     let events_path = shipper_core::state::events::events_path(state_dir);
+    let mut out = std::io::stdout().lock();
     if format != "json" {
-        println!("Event log: {}", events_path.display());
+        writeln!(out, "Event log: {}", events_path.display())
+            .context("failed to write event output")?;
         if !events_path.exists() {
-            println!("Waiting for events...");
+            writeln!(out, "Waiting for events...").context("failed to write event output")?;
         }
-        println!("Press Ctrl+C to stop.");
-        println!();
+        writeln!(out, "Press Ctrl+C to stop.\n").context("failed to write event output")?;
     }
 
     let mut offset = 0;
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
     loop {
         offset = write_event_lines_since(&events_path, offset, format, &mut out)?;
         out.flush().context("failed to flush event output")?;
@@ -5897,10 +5909,7 @@ fn write_follow_event_line<W: Write>(
     out: &mut W,
 ) -> Result<()> {
     if format == "json" {
-        serde_json::to_writer(&mut *out, event).context("failed to serialize event")?;
-        out.write_all(b"\n")
-            .context("failed to write event output")?;
-        return Ok(());
+        return write_event_json_line(out, event);
     }
 
     let report = status_watch_event_report(event);
@@ -6001,98 +6010,119 @@ fn run_inspect_receipt(state_dir: &Path, format: &str) -> Result<()> {
         bail!("invalid receipt version in {}", receipt_path.display());
     }
 
+    let mut out = std::io::stdout().lock();
     if format == "json" {
-        let json = serde_json::to_string_pretty(&receipt).expect("serialize receipt");
-        println!("{}", json);
-        return Ok(());
+        serde_json::to_writer_pretty(&mut out, &receipt)
+            .context("failed to write receipt output")?;
+        writeln!(out).context("failed to write receipt output")?;
+    } else {
+        let color = output::progress::is_tty()
+            && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+        write_inspected_receipt(&mut out, &receipt, color)
+            .context("failed to write receipt output")?;
     }
+    out.flush().context("failed to flush receipt output")
+}
 
-    // Display receipt in human-readable format
-    println!("Receipt");
-    println!("=======");
-    println!();
-    println!("Plan ID: {}", receipt.plan_id);
-    println!(
+fn write_inspected_receipt(
+    out: &mut impl Write,
+    receipt: &shipper_core::types::Receipt,
+    color: bool,
+) -> std::io::Result<()> {
+    writeln!(out, "Receipt")?;
+    writeln!(out, "=======")?;
+    writeln!(out)?;
+    writeln!(out, "Plan ID: {}", receipt.plan_id)?;
+    writeln!(
+        out,
         "Execution result: {}",
         execution_result_name(&receipt.execution_result)
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "Registry: {} ({})",
         receipt.registry.name, receipt.registry.api_base
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "Started: {}",
         receipt.started_at.format("%Y-%m-%dT%H:%M:%SZ")
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "Finished: {}",
         receipt.finished_at.format("%Y-%m-%dT%H:%M:%SZ")
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "Duration: {}ms",
         (receipt.finished_at - receipt.started_at).num_milliseconds()
-    );
-    println!();
+    )?;
+    writeln!(out)?;
 
     // Display Git context if available
     if let Some(git) = &receipt.git_context {
-        println!("Git Context:");
-        println!("------------");
+        writeln!(out, "Git Context:")?;
+        writeln!(out, "------------")?;
         if let Some(commit) = &git.commit {
-            println!("  Commit: {}", commit);
+            writeln!(out, "  Commit: {}", commit)?;
         }
         if let Some(branch) = &git.branch {
-            println!("  Branch: {}", branch);
+            writeln!(out, "  Branch: {}", branch)?;
         }
         if let Some(tag) = &git.tag {
-            println!("  Tag: {}", tag);
+            writeln!(out, "  Tag: {}", tag)?;
         }
         if let Some(dirty) = git.dirty {
-            println!("  Dirty: {}", if dirty { "Yes" } else { "No" });
+            writeln!(out, "  Dirty: {}", if dirty { "Yes" } else { "No" })?;
         }
-        println!();
+        writeln!(out)?;
     }
 
     // Display environment fingerprint
-    println!("Environment:");
-    println!("------------");
-    println!("  Shipper: {}", receipt.environment.shipper_version);
+    writeln!(out, "Environment:")?;
+    writeln!(out, "------------")?;
+    writeln!(out, "  Shipper: {}", receipt.environment.shipper_version)?;
     if let Some(cargo) = &receipt.environment.cargo_version {
-        println!("  Cargo: {}", cargo);
+        writeln!(out, "  Cargo: {}", cargo)?;
     }
     if let Some(rust) = &receipt.environment.rust_version {
-        println!("  Rust: {}", rust);
+        writeln!(out, "  Rust: {}", rust)?;
     }
-    println!("  OS: {}", receipt.environment.os);
-    println!("  Arch: {}", receipt.environment.arch);
-    println!();
+    writeln!(out, "  OS: {}", receipt.environment.os)?;
+    writeln!(out, "  Arch: {}", receipt.environment.arch)?;
+    writeln!(out)?;
 
     // Display packages
-    println!("Packages:");
-    println!("---------");
+    writeln!(out, "Packages:")?;
+    writeln!(out, "---------")?;
+    let (green, yellow, red, reset) = if color {
+        ("\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[0m")
+    } else {
+        ("", "", "", "")
+    };
     for p in &receipt.packages {
-        let state_str = match &p.state {
-            shipper_core::types::PackageState::Published => "\x1b[32mPublished\x1b[0m",
-            shipper_core::types::PackageState::Pending => "Pending",
-            shipper_core::types::PackageState::Uploaded => "\x1b[33mUploaded\x1b[0m",
-            shipper_core::types::PackageState::Skipped { reason } => {
-                &format!("Skipped: {}", reason)
+        let state = match &p.state {
+            PackageState::Published => format!("{green}Published{reset}"),
+            PackageState::Pending => "Pending".to_owned(),
+            PackageState::Uploaded => format!("{yellow}Uploaded{reset}"),
+            PackageState::Skipped { reason } => format!("Skipped: {reason}"),
+            PackageState::Failed { class, message } => {
+                format!("{red}Failed ({class:?}): {message}{reset}")
             }
-            shipper_core::types::PackageState::Failed { class, message } => {
-                &format!("\x1b[31mFailed ({:?}): {}\x1b[0m", class, message)
+            PackageState::Ambiguous { message } => {
+                format!("{yellow}Ambiguous: {message}{reset}")
             }
-            shipper_core::types::PackageState::Ambiguous { message } => {
-                &format!("\x1b[33mAmbiguous: {}\x1b[0m", message)
-            }
-            shipper_core::types::PackageState::CleanupIncomplete { message } => &format!(
-                "\x1b[31mCleanup incomplete: {}\x1b[0m",
+            PackageState::CleanupIncomplete { message } => format!(
+                "{red}Cleanup incomplete: {}{reset}",
                 shipper_output_sanitizer::redact_sensitive(message)
             ),
         };
-        println!(
+        writeln!(
+            out,
             "  {}@{}: {} (attempts={}, {}ms)",
-            p.name, p.version, state_str, p.attempts, p.duration_ms
-        );
+            p.name, p.version, state, p.attempts, p.duration_ms
+        )?;
     }
 
     Ok(())
@@ -6991,6 +7021,40 @@ struct CleanReport {
     actions: Vec<CleanAction>,
 }
 
+// Check the final flush too. A successful buffered write can still leave
+// the reader without the last part of a report.
+fn write_stdout(value: impl std::fmt::Display) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    write!(out, "{value}")?;
+    out.flush()
+}
+
+fn clean_entries(path: &Path) -> std::io::Result<Option<std::fs::ReadDir>> {
+    use std::io::ErrorKind::NotFound;
+
+    let missing = match std::fs::read_dir(path) {
+        Ok(entries) => return Ok(Some(entries)),
+        Err(error) if error.kind() == NotFound => error,
+        Err(error) => return Err(error),
+    };
+
+    // NotFound can also indicate a dangling symlink anywhere in the path.
+    // Remove trailing separators so the last link is visible to lstat.
+    // Only report absence below a directory we can actually resolve.
+    let normalized = path.components().as_path();
+    for candidate in normalized.ancestors() {
+        match std::fs::symlink_metadata(candidate) {
+            Err(error) if error.kind() == NotFound => continue,
+            Err(error) => return Err(error),
+            Ok(_) if candidate != normalized && std::fs::metadata(candidate)?.is_dir() => {
+                return Ok(None);
+            }
+            Ok(_) => return Err(missing),
+        }
+    }
+    Err(missing)
+}
+
 fn run_clean(
     state_dir: &PathBuf,
     workspace_root: &Path,
@@ -7006,19 +7070,16 @@ fn run_clean(
 
     let json = format == "json";
 
-    if !abs_state.exists() {
-        if json {
-            print_clean_report(&abs_state, false, Vec::new())?;
-        } else {
-            println!("State directory does not exist: {}", abs_state.display());
-        }
-        return Ok(());
-    }
+    let Some(entries) = clean_entries(&abs_state)
+        .with_context(|| format!("cannot access state directory {}", abs_state.display()))?
+    else {
+        return print_clean_report(&abs_state, false, Vec::new(), json);
+    };
 
     // Every immediate subdirectory can be a registry, including "cache".
     // Never descend through symlinks or recursively erase an evidence tree.
     let mut dirs_to_clean = vec![abs_state.clone()];
-    for entry in std::fs::read_dir(&abs_state)? {
+    for entry in entries {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             dirs_to_clean.push(entry.path());
@@ -7041,24 +7102,15 @@ fn run_clean(
         directory.owner.finish()?;
     }
 
-    if json {
-        return print_clean_report(&abs_state, true, actions);
-    }
-
-    for action in &actions {
-        match action {
-            CleanAction::Removed(path) => println!("Removed: {path}"),
-            CleanAction::Kept(path) if path.ends_with(".previous.json") => {
-                println!("Kept: {path} (rehearsal history)")
-            }
-            CleanAction::Kept(path) => println!("Kept: {path} (--keep-receipt specified)"),
-        }
-    }
-    println!("Clean complete");
-    Ok(())
+    print_clean_report(&abs_state, true, actions, json)
 }
 
-fn print_clean_report(state_dir: &Path, existed: bool, actions: Vec<CleanAction>) -> Result<()> {
+fn print_clean_report(
+    state_dir: &Path,
+    existed: bool,
+    actions: Vec<CleanAction>,
+    json: bool,
+) -> Result<()> {
     let report = CleanReport {
         schema_version: "shipper.clean.v1",
         command: "clean",
@@ -7066,10 +7118,41 @@ fn print_clean_report(state_dir: &Path, existed: bool, actions: Vec<CleanAction>
         state_dir_existed: existed,
         actions,
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).context("serialize clean report")?
-    );
+    let mut out = std::io::stdout().lock();
+    write_clean_report(&mut out, &report, json).with_context(|| {
+        let result = if existed {
+            "cleanup completed"
+        } else {
+            "state directory absent, nothing removed"
+        };
+        format!(
+            "failed to write clean report to stdout. {result} at {}. Inspect the directory before another cleanup",
+            state_dir.display()
+        )
+    })
+}
+
+fn write_clean_report(out: &mut impl Write, report: &CleanReport, json: bool) -> Result<()> {
+    if json {
+        serde_json::to_writer_pretty(&mut *out, report)?;
+        writeln!(out)?;
+    } else if !report.state_dir_existed {
+        writeln!(out, "State directory does not exist: {}", report.state_dir)?;
+    } else {
+        for action in &report.actions {
+            match action {
+                CleanAction::Removed(path) => writeln!(out, "Removed: {path}")?,
+                CleanAction::Kept(path) if path.ends_with(".previous.json") => {
+                    writeln!(out, "Kept: {path} (rehearsal history)")?
+                }
+                CleanAction::Kept(path) => {
+                    writeln!(out, "Kept: {path} (--keep-receipt specified)")?
+                }
+            }
+        }
+        writeln!(out, "Clean complete")?;
+    }
+    out.flush()?;
     Ok(())
 }
 
@@ -7091,10 +7174,12 @@ impl PreparedCleanDirectory {
             })?;
 
         if force && owner.has_predecessor() {
-            eprintln!(
+            writeln!(
+                std::io::stderr().lock(),
                 "[warn] --force assumes any legacy or foreign publisher is quiescent before cleaning {}",
                 dir.display()
-            );
+            )
+            .context("cannot write the --force warning to stderr before cleanup")?;
         }
 
         // A link may hide the sole process-cleanup record. Check every
@@ -7254,16 +7339,18 @@ fn run_config_with_loopback(cmd: ConfigCommands, allow_loopback: bool, quiet: bo
                     )
                 })?;
             if !quiet {
-                println!("Created configuration file: {}", output.display());
-                println!();
-                println!("Edit the file to customize shipper settings for your workspace.");
-                if output == Path::new(".shipper.toml") {
-                    println!("Run `shipper config validate` to check the configuration.");
+                let next = if output == Path::new(".shipper.toml") {
+                    "Run `shipper config validate` to check the configuration."
                 } else {
-                    println!(
-                        "Run `shipper config validate --path <file>` with the path shown above."
-                    );
-                }
+                    "Run `shipper config validate --path <file>` with the path shown above."
+                };
+                write_stdout(format_args!(
+                    "Created configuration file: {}\n\nEdit the file to customize shipper settings for your workspace.\n{next}\n",
+                    output.display()
+                )).with_context(|| format!(
+                    "failed to write confirmation to stdout. Configuration file created at {}. {next}",
+                    output.display()
+                ))?;
             }
         }
         ConfigCommands::Validate { path } => {
@@ -7288,7 +7375,16 @@ fn run_config_with_loopback(cmd: ConfigCommands, allow_loopback: bool, quiet: bo
                     format!("Configuration validation failed for {}", path.display())
                 })?;
             if !quiet {
-                println!("Configuration file is valid: {}", path.display());
+                write_stdout(format_args!(
+                    "Configuration file is valid: {}\n",
+                    path.display()
+                ))
+                .with_context(|| {
+                    format!(
+                        "failed to write confirmation to stdout. Configuration file {} is valid",
+                        path.display()
+                    )
+                })?;
             }
         }
     }
