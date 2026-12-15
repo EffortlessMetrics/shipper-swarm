@@ -82,6 +82,44 @@ cargo test -p shipper-core      # engine/library tests
 cargo test -p shipper-cargo-failure  # failure classifier
 ```
 
+### Test the packaged CLI
+
+Cargo verifies the build of each package. To compile the integration tests
+as a downstream maintainer would, use the unpacked archives in a fresh
+directory. In a checkout, the tests also read the CI templates, configuration
+and GitHub Actions guides, and release workflow. A missing file fails its test.
+In a Git-backed Cargo archive those files live outside the crate, so the
+test runner marks the corresponding cases as ignored and prints the reason.
+
+Before publication, the matching sibling versions may be unavailable on
+crates.io. Run this Bash example from a clean checkout after the workspace
+tests have cached the development dependencies. It uses the verified
+sibling packages for this invocation and keeps the source lockfile intact.
+
+```bash
+(
+  set -eu
+  stage=$(mktemp -d)
+  echo "Package and test builds are in $stage"
+  cargo package --workspace --locked --exclude xtask --target-dir "$stage"
+  cd "$stage/package"
+  patches=()
+  for manifest in shipper-*/Cargo.toml; do
+    dir=${manifest%/Cargo.toml}
+    name=${dir%%-[0-9]*}
+    [[ $name == shipper || $name == shipper-cli ]] && continue
+    patches+=(--config "patch.crates-io.$name.path='$dir'")
+  done
+  cargo "${patches[@]}" test --offline --manifest-path shipper-cli-*/Cargo.toml \
+    --target-dir ../tests --no-run
+)
+```
+
+Drop `--no-run` to run the packaged suite. Start with a new directory for
+each candidate, even at the same version. Cargo normalizes archive timestamps
+and a reused build directory can supply stale build scripts. Remove the
+printed temporary directory once you finish inspecting the results.
+
 ### Specific test binary or name
 
 ```bash
@@ -147,6 +185,11 @@ The broader [CI workflow](../.github/workflows/ci.yml) also has a dedicated `bdd
 job for `bdd_publish`, `bdd_resume`, and `e2e_rehearse`. Its explicit manual
 hosted route reuses those steps. Earlier RCs ran a feature-flag matrix toggling
 `micro-*` backends; both the flags and that matrix were removed during decrating.
+
+On Linux, `e2e_rehearse` includes a [process interruption and recovery
+test](how-to/run-recover-rehearsal.md#stop-a-real-publisher-after-one-upload-on-linux).
+Run it when changing the CLI, admission, event replay, status or recovery.
+It uses a local Git checkout and loopback HTTP. All uploads are intercepted.
 
 ### Property tests
 
