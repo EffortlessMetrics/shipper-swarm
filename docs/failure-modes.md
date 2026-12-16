@@ -689,19 +689,26 @@ These selected entries correspond to the [state example](#state-file-format-stat
 above. Each line is a JSON object. Read the lines in append order even if
 timestamps move backward.
 
-```json
+```jsonl
 {"timestamp":"2025-06-01T12:00:00Z","event_type":{"type":"execution_started"},"package":"all"}
 {"timestamp":"2025-06-01T12:00:00Z","event_type":{"type":"plan_created","plan_id":"6738e3c67b160ffcaaf3c9b10a734eb1f5a754c61638b5b874813042b39462c2","package_count":2},"package":"all"}
 {"timestamp":"2025-06-01T12:01:00Z","event_type":{"type":"package_started","name":"my-core","version":"0.3.0"},"package":"my-core@0.3.0"}
 {"timestamp":"2025-06-01T12:01:05Z","event_type":{"type":"package_attempted","attempt":1,"command":"cargo publish -p my-core --registry crates-io","max_attempts":3},"package":"my-core@0.3.0"}
 {"timestamp":"2025-06-01T12:01:18Z","event_type":{"type":"package_uploaded"},"package":"my-core@0.3.0"}
+{"timestamp":"2025-06-01T12:01:18Z","event_type":{"type":"readiness_started","method":"api"},"package":"my-core@0.3.0"}
+{"timestamp":"2025-06-01T12:01:18Z","event_type":{"type":"readiness_poll_scheduled","attempt":1,"delay_ms":1000,"next_poll_at":"2025-06-01T12:01:19Z"},"package":"my-core@0.3.0"}
+{"timestamp":"2025-06-01T12:01:20Z","event_type":{"type":"readiness_poll","attempt":1,"visible":true},"package":"my-core@0.3.0"}
+{"timestamp":"2025-06-01T12:01:20Z","event_type":{"type":"readiness_complete","duration_ms":2000,"attempts":1},"package":"my-core@0.3.0"}
 {"timestamp":"2025-06-01T12:01:20Z","event_type":{"type":"package_published","duration_ms":20000},"package":"my-core@0.3.0"}
 ```
 
-Cargo accepted `my-core@0.3.0` at 12:01:18 UTC. The attempt ends there.
-Shipper recorded visibility two seconds later. If a run stops between those
-events, preserve the upload checkpoint and check visibility before taking
-any further action. A partial journal alone cannot establish whether a
+Cargo reported success for `my-core@0.3.0` at 12:01:18 UTC. The upload
+attempt ends there. After a one-second [scheduled wait](readiness.md#polling-behavior)
+and the API request, Shipper recorded visibility at 12:01:20 UTC.
+If a run stops between those events, preserve the upload checkpoint and
+check visibility before taking any further action.
+
+A partial journal alone cannot establish whether a
 publisher is still active. If `shipper status --durable` reports `unknown`,
 inspect the events and resolve that uncertainty before resuming.
 
