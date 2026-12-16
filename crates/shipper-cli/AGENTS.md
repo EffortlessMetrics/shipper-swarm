@@ -38,11 +38,14 @@ the same fixture directory with the same temporary Cargo home.
 When a fake Cargo directory leads `PATH`, use
 `tests/support/cargo_proxy.rs` for the real executable. A bare `cargo`
 can start the proxy again. Test the selected path before forwarding.
-Exercise both controls with the commands below.
+Give bounded metadata and interruption tests their own offline
+`CARGO_HOME`. A concurrent build can otherwise hold the shared package
+cache lock past a recovery deadline. Check the fixture controls below.
 
 ```bash
 cargo test --locked -p shipper-cli --test e2e_doctor_summary
 cargo test --locked -p shipper-cli --test e2e_publish fake_cargo_forwarding
+cargo test --locked -p shipper-cli --test e2e_resume interruption:: # Linux
 ```
 
 ## Verify help and usage errors together
