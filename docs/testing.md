@@ -100,9 +100,13 @@ cargo test -p shipper-cargo-failure  # failure classifier
 
 ### Test the packaged CLI
 
-Cargo verifies the build of each package. To compile the integration tests
-as a downstream maintainer would, use the unpacked archives in a fresh
-directory. In a checkout, the tests also read the CI templates, configuration
+Cargo verifies the build of each package. Use the unpacked archives in a
+fresh directory to run the core metadata tests and compile the CLI tests.
+The packaged `shipper-core` is its own workspace. Check that
+`workspace_metadata_loads_current_workspace` passes without the `shipper`
+facade alongside it.
+
+In a checkout, the CLI tests also read the CI templates, configuration
 and GitHub Actions guides, and release workflow. A missing file fails its test.
 In a Git-backed Cargo archive those files live outside the crate, so the
 test runner marks the corresponding cases as ignored and prints the reason.
@@ -126,6 +130,8 @@ sibling packages for this invocation and keeps the source lockfile intact.
     [[ $name == shipper || $name == shipper-cli ]] && continue
     patches+=(--config "patch.crates-io.$name.path='$dir'")
   done
+  cargo "${patches[@]}" test --offline --manifest-path shipper-core-*/Cargo.toml \
+    --target-dir ../tests --lib workspace_metadata_
   cargo "${patches[@]}" test --offline --manifest-path shipper-cli-*/Cargo.toml \
     --target-dir ../tests --no-run
 )
