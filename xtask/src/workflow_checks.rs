@@ -4620,6 +4620,7 @@ network_policy = "ci"
                     .status()
                     .expect("initialize fixture repository");
                 assert!(init.success());
+                assert!(root.join(".git").is_dir());
                 let add = workflow_git()
                     .arg("-C")
                     .arg(&root)

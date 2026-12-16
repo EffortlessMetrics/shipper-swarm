@@ -65,7 +65,9 @@ Use `fixture::init_git_repo` and `fixture::run_git` for test setup. They
 isolate the fixture from inherited Git settings and check each exit status.
 Stop on failed initialization. Without a local `.git`, subsequent commands
 may discover and change an enclosing checkout. Use `fixture::fixture_git`
-directly only for a command whose failure is part of the test.
+directly only for a command whose failure is part of the test. Use
+`fixture::non_repo_dir` for negative cases. Even `git status` can refresh
+the outer index when a temporary directory is inside a checkout.
 
 ## Architectural notes
 

@@ -136,21 +136,44 @@ mod fixture {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        if args.first() == Some(&"init") {
+            assert!(
+                cwd.join(".git").is_dir(),
+                "git init did not create a local repository"
+            );
+        }
     }
 
     pub(super) fn init_git_repo(dir: &Path) {
-        // Stop here on failure. Git could otherwise walk up from a nested
-        // temporary directory and write into the surrounding checkout.
         run_git(&["init"], dir);
-        assert!(
-            dir.join(".git").is_dir(),
-            "git init did not create a local repository"
-        );
         run_git(&["config", "user.email", "test@example.com"], dir);
         run_git(&["config", "user.name", "Test User"], dir);
     }
 
     pub(super) fn make_commit(dir: &Path, msg: &str) {
         run_git(&["commit", "--allow-empty", "-m", msg], dir);
+    }
+
+    // A temporary directory can be inside a checkout. Stop discovery there
+    // before even a read like git status can refresh the outer index.
+    fn stop_discovery(dir: &Path) {
+        std::fs::write(dir.join(".git"), "gitdir: missing.git\n").expect("Git discovery boundary");
+    }
+
+    pub(super) fn non_repo_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        stop_discovery(dir.path());
+        dir
+    }
+
+    #[test]
+    fn non_repo_fixture_hides_an_enclosing_checkout() {
+        let outer = tempfile::tempdir().expect("parent");
+        init_git_repo(outer.path());
+        let nested = tempfile::tempdir_in(outer.path()).expect("nested");
+        assert!(super::context::is_git_repo(nested.path()));
+        stop_discovery(nested.path());
+        assert!(!super::context::is_git_repo(nested.path()));
+        assert!(super::context::is_git_clean(nested.path()).is_err());
     }
 }

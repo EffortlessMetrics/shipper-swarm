@@ -56,6 +56,9 @@ pub fn git(root: &Path, args: &[&str]) -> String {
         "git {args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    if args.first() == Some(&"init") {
+        assert!(root.join(".git").is_dir(), "missing fixture repository");
+    }
     String::from_utf8(output.stdout)
         .expect("Git output is UTF-8")
         .trim()

@@ -206,7 +206,7 @@ pub(super) fn is_on_tag(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixture::{fixture_git, init_git_repo, make_commit, run_git};
+    use super::super::fixture::{fixture_git, init_git_repo, make_commit, non_repo_dir, run_git};
     use super::*;
     use std::fs;
     use tempfile::tempdir;
@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn is_git_repo_returns_false_for_non_repo() {
-        let td = tempdir().expect("tempdir");
+        let td = non_repo_dir();
         assert!(!is_git_repo(td.path()));
     }
 
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn is_git_clean_errors_on_non_git_dir() {
-        let td = tempdir().expect("tempdir");
+        let td = non_repo_dir();
         assert!(is_git_clean(td.path()).is_err());
     }
 
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn get_commit_hash_errors_on_non_git_dir() {
-        let td = tempdir().expect("tempdir");
+        let td = non_repo_dir();
         assert!(get_commit_hash(td.path()).is_err());
     }
 
@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn is_on_branch_false_for_non_git_dir() {
-        let td = tempdir().expect("tempdir");
+        let td = non_repo_dir();
         assert!(!is_on_branch(td.path(), "main"));
     }
 
@@ -490,7 +490,7 @@ mod tests {
 
     #[test]
     fn is_on_tag_false_for_non_git_dir() {
-        let td = tempdir().expect("tempdir");
+        let td = non_repo_dir();
         assert!(!is_on_tag(td.path()));
     }
 
@@ -535,7 +535,7 @@ mod tests {
 
     #[test]
     fn get_changed_files_errors_on_non_git_dir() {
-        let td = tempdir().expect("tempdir");
+        let td = non_repo_dir();
         assert!(get_changed_files(td.path()).is_err());
     }
 
@@ -684,7 +684,7 @@ mod tests {
 
     #[test]
     fn get_git_context_non_git_dir_returns_empty() {
-        let td = tempdir().expect("tempdir");
+        let td = non_repo_dir();
         let context = get_git_context(td.path());
         assert!(!context.has_commit());
         assert!(context.branch.is_none());
@@ -929,7 +929,7 @@ mod tests {
 
     #[test]
     fn uninitialized_dir_is_not_git_repo() {
-        let td = tempdir().expect("tempdir");
+        let td = non_repo_dir();
         assert!(!is_git_repo(td.path()));
         assert!(get_commit_hash(td.path()).is_err());
         assert!(get_changed_files(td.path()).is_err());
@@ -1482,7 +1482,7 @@ mod tests {
 
     #[test]
     fn get_remote_url_non_git_dir() {
-        let td = tempdir().expect("tempdir");
+        let td = non_repo_dir();
         let result = get_remote_url(td.path(), "origin");
         assert!(result.is_err() || result.unwrap().is_none());
     }
