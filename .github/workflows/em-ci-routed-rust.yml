@@ -273,11 +273,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for tool in rustc cargo; do
+          compiler=$(rustup which --toolchain "$RUSTUP_TOOLCHAIN" rustc)
+          [[ "$compiler" == /* && "$compiler" != *$'\n'* && "$compiler" != *$'\r'* ]]
+          for tool in "$compiler" cargo; do
             details=$("$tool" -vV)
             printf '%s\n' "$details"
             grep -Fxq "release: $RUSTUP_TOOLCHAIN" <<<"$details"
           done
+          # Use that exact compiler in later steps, even on a reused runner.
+          {
+            printf 'RUSTC=%s\nCARGO_BUILD_RUSTC=%s\n' "$compiler" "$compiler"
+            printf '%s\n' RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= \
+              CARGO_BUILD_RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=
+          } >> "$GITHUB_ENV"
 
       - name: Format check
         run: cargo fmt --all -- --check

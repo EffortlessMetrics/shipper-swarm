@@ -212,6 +212,43 @@ fn verification_script(source: &str) -> &str {
     script
 }
 
+// An if on the CPX42 combined step can remove every check from a PR
+// without changing a single command. Permit unrelated cleanup conditions.
+fn checked_commands(job: &str) -> Option<Vec<&str>> {
+    let mut commands = Vec::new();
+    for step in job.split("\n      - ").skip(1) {
+        let before = commands.len();
+        commands.extend(
+            step.lines()
+                .map(str::trim)
+                .map(|line| line.strip_prefix("run: ").unwrap_or(line))
+                .filter(|line| line.starts_with("cargo ") && *line != "cargo --version"),
+        );
+        if before != commands.len()
+            && step.lines().any(|line| {
+                let key = line.trim_start();
+                key.starts_with("if:")
+                    || key.starts_with("RUSTC")
+                    || key.starts_with("CARGO_BUILD_RUSTC")
+            })
+        {
+            return None;
+        }
+    }
+    Some(commands)
+}
+
+#[test]
+fn conditional_routed_builds_do_not_count_as_pr_checks() {
+    let job = job_section(WORKFLOW, "rust_small_cpx42").unwrap();
+    let changed = job.replace(
+        "name: Run Rust small gate\n",
+        "name: Run Rust small gate\n        if: github.event_name == 'push'\n",
+    );
+    assert!(checked_commands(job).is_some());
+    assert!(checked_commands(&changed).is_none());
+}
+
 #[test]
 fn all_producers_install_and_check_the_repository_toolchain() {
     let settings: toml::Value = toml::from_str(include_str!("../../rust-toolchain.toml")).unwrap();
@@ -241,12 +278,7 @@ fn all_producers_install_and_check_the_repository_toolchain() {
         assert!(!job.contains("RUSTUP_TOOLCHAIN="), "{producer}");
         // All nine invocations must use the checked tools. For example,
         // cargo +stable would silently select another compiler at this point.
-        let commands = job
-            .lines()
-            .map(str::trim)
-            .map(|line| line.strip_prefix("run: ").unwrap_or(line))
-            .filter(|line| line.starts_with("cargo ") && *line != "cargo --version")
-            .collect::<Vec<_>>();
+        let commands = checked_commands(job).expect("all build steps must run after selection");
         assert_eq!(
             commands,
             [
@@ -311,8 +343,16 @@ fn active_toolchain_check_rejects_either_version_drifting() {
     let script = verification_script(WORKFLOW);
     // Run the actual gate, including its shell error handling, without
     // installing a second compiler or relying on the host default.
+    let dir = tempfile::tempdir().unwrap();
+    let compiler_path = dir.path().join("test rustc");
+    let env_file = dir.path().join("GITHUB_ENV");
     let fixture = r#"
-        rustc() { test "$*" = -vV || return 2; echo "release: $TEST_RUSTC"; }
+        rustup() {
+            test "$*" = "which --toolchain 1.2.3 rustc" || return 2
+            echo "$TEST_BIN"
+        }
+        printf '%s\n' '#!/bin/sh' 'test "$*" = -vV || exit 2' 'echo "release: $TEST_RUSTC"' > "$TEST_BIN"
+        chmod +x "$TEST_BIN"
         cargo() { test "$*" = -vV || return 2; echo "release: $TEST_CARGO"; }
     "#;
     for (compiler, cargo, pass) in [
@@ -320,6 +360,7 @@ fn active_toolchain_check_rejects_either_version_drifting() {
         ("1.2.4", "1.2.3", false),
         ("1.2.3", "1.2.30", false),
     ] {
+        std::fs::write(&env_file, "").unwrap();
         let result = std::process::Command::new("bash")
             .args([
                 "--noprofile",
@@ -328,6 +369,10 @@ fn active_toolchain_check_rejects_either_version_drifting() {
                 &format!("{fixture}\n{script}"),
             ])
             .env("RUSTUP_TOOLCHAIN", "1.2.3")
+            .env("TEST_BIN", &compiler_path)
+            .env("GITHUB_ENV", &env_file)
+            .env("RUSTC", "ambient-rustc")
+            .env("RUSTC_WRAPPER", "ambient-wrapper")
             .env("TEST_RUSTC", compiler)
             .env("TEST_CARGO", cargo)
             .output()
@@ -337,5 +382,17 @@ fn active_toolchain_check_rejects_either_version_drifting() {
             pass,
             "{compiler} / {cargo}: {result:?}"
         );
+        let bindings = std::fs::read_to_string(&env_file).unwrap();
+        if pass {
+            let path = compiler_path.display();
+            assert_eq!(
+                bindings,
+                format!(
+                    "RUSTC={path}\nCARGO_BUILD_RUSTC={path}\nRUSTC_WRAPPER=\nRUSTC_WORKSPACE_WRAPPER=\nCARGO_BUILD_RUSTC_WRAPPER=\nCARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=\n"
+                )
+            );
+        } else {
+            assert!(bindings.is_empty());
+        }
     }
 }
