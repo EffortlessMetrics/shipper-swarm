@@ -284,9 +284,9 @@ owner metadata still leaves publishing authority unproved. A `proven` assessment
 is evidence about selected inputs, not release authorization or a guarantee that
 a later registry operation will succeed.
 
-**Action:** Deliberately publish or rehearse with the same manifest, package,
-configuration, and registry selection. Shipper does not reconstruct a command
-that could silently drop that context.
+Get explicit approval before publishing or rehearsing with the same manifest,
+package, configuration and registry selection. Shipper leaves the command
+empty so copying a suggestion cannot silently drop that context.
 
 ### NotProven
 
@@ -301,10 +301,11 @@ package and registry selection. Check the workspace members and their Cargo
 `publish` settings. A failed workspace dry run still yields `failed`, even
 when the selection is empty.
 
-**Action:** If every selected package is new, no selected version is already
-published, and every selected dry run actually passed, review the advisory and
-deliberately publish or rehearse with the same selection. Otherwise investigate
-the named gaps before rerunning preflight. Skipped or missing verification,
+If every selected package is new, no selected version is already published
+and every selected dry run passed, review the gaps with the release owner.
+The first-publish suggestion requires explicit approval before any publish or
+rehearsal with that selection. The verdict remains `not_proven`. Otherwise,
+investigate the named gaps before rerunning preflight. Skipped or missing verification,
 contradictory registry observations, and uncertainty about an existing crate
 do not justify a first-publication recommendation.
 

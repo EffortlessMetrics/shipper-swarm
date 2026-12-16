@@ -4654,7 +4654,7 @@ fn build_preflight_outcome(rep: &PreflightReport) -> PreflightOutcomeReport {
     let next_action = match rep.finishability {
         Finishability::Proven => OperatorAction::posture(
             ActionKind::Publish,
-            "publish or rehearse with the same manifest, package, configuration, and registry selection",
+            "Get explicit approval before publishing or rehearsing with the same manifest, package, configuration and registry selection.",
         )
         .with_confirmation(),
         Finishability::NotProven if rep.packages.is_empty() => OperatorAction::posture(
@@ -4664,7 +4664,7 @@ fn build_preflight_outcome(rep: &PreflightReport) -> PreflightOutcomeReport {
         Finishability::NotProven if all_packages_are_first_publish_candidates(rep) => {
             OperatorAction::posture(
                 ActionKind::Publish,
-                "ownership cannot be verified before a first publish; review the advisory gaps, then deliberately publish or rehearse with the same selection",
+                "Shipper cannot verify ownership before a first publish. Review the gaps with the release owner. Get explicit approval before publishing or rehearsing with the same selection.",
             )
             .with_confirmation()
         }
@@ -4767,6 +4767,7 @@ mod preflight_outcome_tests {
         ensure!(outcome.next_action.kind == ActionKind::Publish);
         ensure!(outcome.next_action.command_line().is_none());
         ensure!(outcome.next_action.requires_confirmation);
+        ensure!(outcome.next_action.reason.contains("explicit approval"));
         Ok(())
     }
 
@@ -4781,7 +4782,10 @@ mod preflight_outcome_tests {
         ensure!(outcome.next_action.kind == ActionKind::Publish);
         ensure!(outcome.next_action.command_line().is_none());
         ensure!(outcome.next_action.requires_confirmation);
+        ensure!(outcome.next_action.reason.contains("explicit approval"));
         ensure!(outcome.next_action.reason.contains("first publish"));
+        ensure!(outcome.status == Finishability::NotProven);
+        ensure!(!outcome.publication_performed);
         Ok(())
     }
 

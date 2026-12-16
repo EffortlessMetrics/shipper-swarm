@@ -721,7 +721,7 @@ Proof explanation:
     - registry acceptance and post-publish visibility are recorded during publish/resume.
 
 Result: preflight completed with advisory proof gaps; no packages were published
-Next: ownership cannot be verified before a first publish; review the advisory gaps, then deliberately publish or rehearse with the same selection
+Next: Shipper cannot verify ownership before a first publish. Review the gaps with the release owner. Get explicit approval before publishing or rehearsing with the same selection.
 "#
     );
     registry.join();
@@ -826,7 +826,7 @@ fn preflight_command_with_json_flag() {
     assert!(json["outcome"]["next_action"].get("command").is_none());
     assert_eq!(
         json["outcome"]["next_action"]["reason"],
-        "ownership cannot be verified before a first publish; review the advisory gaps, then deliberately publish or rehearse with the same selection"
+        "Shipper cannot verify ownership before a first publish. Review the gaps with the release owner. Get explicit approval before publishing or rehearsing with the same selection."
     );
     registry.join();
 }
