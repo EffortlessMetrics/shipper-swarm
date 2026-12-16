@@ -999,17 +999,6 @@ fn resume_scope_partial_then_controlled_stop_is_recoverable() -> Result<()> {
         );
         ensure!(stopped["outcome"]["next_action"]["kind"] == "resume");
 
-        let refused = command("2")
-            .args(["--resume-from", "beta", "resume"])
-            .output()?;
-        ensure!(refused.status.code() == Some(1), "{refused:?}");
-        ensure!(String::from_utf8_lossy(&refused.stderr).contains("remove --resume-from"));
-        ensure!(fs::read(fixture.state_dir.join("events.jsonl"))? == events);
-        ensure!(
-            !fixture.state_dir.join("receipt.json").exists(),
-            "refused {refused:?}"
-        );
-
         let state = fs::read(fixture.state_dir.join("state.json"))?;
         let reconciliation = fs::read(fixture.state_dir.join("reconciliation.json"))?;
         let ledger = fs::read(&fixture.cargo_log)?;
@@ -1021,6 +1010,26 @@ fn resume_scope_partial_then_controlled_stop_is_recoverable() -> Result<()> {
             ensure!(fs::read(&archived)? == prior && fs::read(&fixture.cargo_log)? == ledger);
             Ok(())
         };
+        // A scope refusal must not claim the previous stop's regular
+        // reconciliation file as evidence produced by this invocation.
+        let refused = command("2")
+            .args(["--resume-from", "beta", "resume"])
+            .output()?;
+        ensure!(
+            refused.status.code() == Some(1) && refused.stdout.is_empty(),
+            "{refused:?}"
+        );
+        let refusal: serde_json::Value = serde_json::from_slice(&refused.stderr)?;
+        ensure!(
+            refusal["schema_version"] == "shipper.resume.error.v1"
+                && refusal["category"] == "state_conflict"
+                && refusal["safe_to_resume"]["value"] == false
+                && refusal["next_action"].get("command").is_none()
+                && refusal["evidence"] == serde_json::json!(&paths[..2])
+                && String::from_utf8_lossy(&refused.stderr).contains("remove --resume-from"),
+            "{refusal}"
+        );
+        unchanged()?;
         for isolated in [false, true] {
             let mut audit = command("2");
             audit.arg("preflight");
