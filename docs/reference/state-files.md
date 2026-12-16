@@ -135,7 +135,12 @@ doctor check does not authorize publication.
 ## Compatibility note
 
 0.5 artifacts are rebuildable for every field promised by the event vocabulary.
-Shipper 0.5 can read 0.4 events, state, and receipts and safely resume those runs.
+Shipper 0.5 can read 0.4 events, state and receipts. Resuming a plaintext
+run also requires [ownership and sufficient evidence](../failure-modes.md#lock-file-safety)
+for each prior upload. Preserve the original directory before upgrading.
+Use [durable status](../release/0.5.0-migration.md#encryption-migration) for
+encrypted state and receipt inspection. Encrypted execution is unsupported.
+
 Fields introduced after 0.4 are unknown when the old artifact cannot provide
 evidence unless their schema defines an explicit compatibility default. The
 current exception is `Receipt.execution_result`: a missing value in a legacy

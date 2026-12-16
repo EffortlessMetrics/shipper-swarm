@@ -1,8 +1,9 @@
 # Failure modes and how shipper handles them
 
-Publishing a Rust workspace is an **irreversible, non-atomic workflow**: once a
-version is uploaded to a registry it cannot be re-published. Shipper is designed
-around this constraint — every step is persisted, classified, and recoverable.
+Publishing a workspace can stop after a registry has accepted some versions.
+**Preserve the whole state directory before investigating.** Check the
+[journal](#event-log-shippereventsjsonl), [saved state](#state-file-format-statejson)
+and registry before deciding whether another upload is safe.
 
 ---
 
@@ -186,7 +187,9 @@ recover a cleanup hold.
 
 ### Retryable patterns
 
-Matched case-insensitively in cargo output:
+Shipper checks both Cargo streams without regard to case. A retryable match
+takes precedence over a permanent match. The status codes, `dns` and `tls`
+must be separate tokens. For example, `1429` does not match `429`.
 
 `too many requests`, `429`, `timeout`, `timed out`, `connection reset`,
 `connection refused`, `connection closed`, `dns`, `tls`,
@@ -202,7 +205,9 @@ Matched case-insensitively in cargo output:
 `publish is disabled`, `yanked`,
 `forbidden`, `permission denied`, `not authorized`, `unauthorized`,
 `version already exists`, `is already uploaded`, `token is invalid`,
-`invalid credentials`, `checksum mismatch`
+`invalid credentials`, `checksum mismatch`, `failed to select a version for the requirement`,
+`no matching package named`, `candidate versions found which didn't match`,
+`required dependency is missing from the registry`
 
 ### Ambiguous fallback
 
@@ -305,9 +310,11 @@ policy. Use the validated global policy for execution.
 
 ### CLI overrides
 
-```bash
-shipper publish --max-attempts 10 --base-delay 5s --max-delay 5m
-```
+For example, `--max-attempts 10 --base-delay 5s --max-delay 5m` sets a
+ten-attempt budget with a five-second base delay and a five-minute cap
+before jitter and registry guidance. Check `shipper publish --help` and
+`shipper resume --help` before changing a release command. Earlier attempts
+still count toward the new limit.
 
 ---
 
@@ -389,20 +396,16 @@ Each package in the state file has one of these states:
 
 ## Failure mode: Partial publish
 
-**Scenario:** A workspace has crates `core`, `macros`, and `cli`. Publishing
-`core` succeeds, then the network drops during `macros`.
+Suppose a sequential run confirms `core@0.3.0`. Cargo then reports a
+retryable network failure for `macros@0.3.0`. If the attempts run out and
+the final check confirms absence, `macros` is marked `failed`. Its dependent
+`cli@0.3.0` remains `pending`. The run can stop without a final receipt.
 
-**What happens:**
-1. `core@0.3.0` is marked `published` in `state.json`.
-2. `macros@0.3.0` fails — Shipper classifies as `Retryable`, retries up to
-   `max_attempts`. If all retries fail, the state is saved as `failed`.
-3. `cli@0.3.0` remains `pending`.
+Use the original checkout and registry settings to inspect the interruption.
 
-**Recovery:** inspect the typed local posture before choosing a command:
 ```bash
 shipper status --durable
 shipper inspect-events
-shipper inspect-receipt --format json
 ```
 
 Resume only when the durable outcome reports a coherent interrupted run and its
@@ -550,28 +553,29 @@ shipper inspect-receipt    # structured receipt with attempt details
 
 ## Failure mode: Rate limiting (HTTP 429)
 
-**Scenario:** crates.io returns `429 Too Many Requests` during a batch publish.
+If Cargo reports `429 Too Many Requests` on an ordinary failed attempt,
+Shipper treats it as retryable. Six default attempts allow at most
+[five retry waits](#delay-calculation-example-default-policy-no-jitter).
+The run can [stop with unfinished packages](#failure-mode-partial-publish)
+when that budget runs out.
 
-**What happens:**
-1. Shipper matches `429` / `too many requests` in stderr → **Retryable**.
-2. Applies exponential backoff: 2 s → 4 s → 8 s → 16 s → 32 s → 64 s (defaults).
-3. Each retry is logged to `.shipper/events.jsonl`.
-4. After 6 attempts (default), the package is marked `failed` with class
-   `retryable` and the run continues with remaining crates.
+Before a rate-limited retry, check the following events in
+`shipper inspect-events --format json`.
 
-**Recovery:** after the rate limit clears, classify the retained run first:
-```bash
-shipper status --durable
-```
+| Event | What to check |
+|---|---|
+| `rate_limit_observed` | `is_new_crate` records whether Shipper identified a first publication. `retry_after_ms` records a wait parsed from Cargo's output when available. |
+| `retry_scheduled` | `attempt` is the attempt that just failed. `delay_ms` and `next_attempt_at` describe the wait before the next one. |
 
-Run `shipper resume` only when the returned next action recommends it; a
-retryable label or elapsed delay alone is not authorization.
+Shipper takes the longest of the jittered delay, any parsed `Retry-After`
+and the applicable rate-limit floor. For example, at the first retry with
+default settings and `Retry-After: 75`, an update waits 75 seconds. A
+crate identified as new waits at least ten minutes. A longer server delay
+still applies, even above `max_delay`.
 
-**Tuning for large workspaces:**
-```bash
-# More retries with longer backoff
-shipper publish --max-attempts 10 --base-delay 5s --max-delay 5m
-```
+Let the active process wait. If it stopped, use `shipper status --durable`
+and inspect the journal before acting. Elapsed time alone cannot establish
+that another attempt is safe.
 
 ---
 
@@ -624,13 +628,9 @@ PID, hostname, timestamp, plan, and optional process-identity evidence. Never
 remove the guard sidecar to break a lock: a replacement inode would allow two
 independent owners.
 
-```bash
-# Inspect correlated local evidence before choosing a recovery action
-shipper status --durable
-
-# Set the minimum age for positively abandoned legacy-record recovery
-shipper publish --lock-timeout 30m
-```
+Inspect the matching checkout with `shipper status --durable`. For legacy
+records, `--lock-timeout 30m` sets an age threshold. Even a zero timeout
+cannot establish that a previous writer stopped.
 
 An actually held OS guard always refuses another invocation, including
 `--force` and `shipper clean --force`. Once the guard is available, a same-host
@@ -640,13 +640,21 @@ process-absence observation in the recorded scope and age strictly greater than
 the timeout. Future timestamps, corrupt metadata, missing identity, unavailable
 probes, and foreign or mismatched process scopes remain inconclusive.
 
-Explicit `--force` can replace otherwise unknown metadata after acquiring the
-guard, under the operator's assumption that any noncooperating legacy or foreign
-publisher is quiescent. It cannot override a positively observed live legacy
+Use `--force` only after independently confirming that all prior writers
+have stopped, including on other hosts. It can replace otherwise unknown
+metadata after acquiring the guard. It cannot override a positively observed live legacy
 holder, reset retry counts, or authorize another upload. Retained-state and
 registry-reconciliation decisions remain separate admission requirements.
 Cleanup retains ownership across all deletions and preserves artifacts when
 ownership is refused.
+
+**When upgrading an interrupted 0.4 run**, distinguish two refusals.
+An unknown lock owner requires independent evidence that the old writer
+has stopped. An unresolved upload requires the original journal, state and
+registry evidence. For example, a 0.4 journal ending during retry backoff
+can lack a conclusive outcome for the last attempt. Changing lock settings
+cannot supply that evidence. See [0.4 compatibility](reference/state-files.md#compatibility-note)
+and the [attempt history rules](INVARIANTS.md#event-order-and-wall-clock-time).
 
 Predecessor lookup covers canonical owner metadata for every workspace key in
 the directory. Moving a checkpoint to another checkout cannot hide an old
