@@ -100,39 +100,46 @@ cargo test -p shipper-cargo-failure  # failure classifier
 
 ### Test the packaged CLI
 
-Cargo verifies the build of each package. Use the unpacked archives in a
-fresh directory to run the core metadata tests and compile the CLI tests.
-The packaged `shipper-core` is its own workspace. Check that
-`workspace_metadata_loads_current_workspace` passes without the `shipper`
-facade alongside it.
-
-In a checkout, the CLI tests also read the CI templates, configuration
+Cargo verifies the build of each package. To compile the integration tests
+as a downstream maintainer would, use the unpacked archives in a fresh
+directory. In a checkout, the tests also read the CI templates, configuration
 and GitHub Actions guides, and release workflow. A missing file fails its test.
 In a Git-backed Cargo archive those files live outside the crate, so the
 test runner marks the corresponding cases as ignored and prints the reason.
 
+The example also runs the core metadata tests. Check that
+`workspace_metadata_loads_current_workspace` passes in the unpacked
+`shipper-core` directory. Its workspace contains only that package.
+
 Before publication, the matching sibling versions may be unavailable on
 crates.io. Run this Bash example from a clean checkout after the workspace
-tests have cached the development dependencies. It uses the verified
-sibling packages for this invocation and keeps the source lockfile intact.
+tests have cached the development dependencies. Keep the checkout's Rust
+toolchain when changing directories. The temporary Cargo configuration
+lets both the test build and the `cargo metadata` process it starts find
+the verified sibling packages offline. The checkout lockfile stays intact.
 
 ```bash
 (
   set -eu
+  export RUSTUP_TOOLCHAIN=1.95.0
   stage=$(mktemp -d)
   echo "Package and test builds are in $stage"
   cargo package --workspace --locked --exclude xtask --target-dir "$stage"
   cd "$stage/package"
-  patches=()
-  for manifest in shipper-*/Cargo.toml; do
-    dir=${manifest%/Cargo.toml}
-    name=${dir%%-[0-9]*}
-    [[ $name == shipper || $name == shipper-cli ]] && continue
-    patches+=(--config "patch.crates-io.$name.path='$dir'")
-  done
-  cargo "${patches[@]}" test --offline --manifest-path shipper-core-*/Cargo.toml \
+  mkdir .cargo
+  {
+    echo '[patch.crates-io]'
+    for manifest in shipper-*/Cargo.toml; do
+      dir=${manifest%/Cargo.toml}
+      name=${dir%%-[0-9]*}
+      [[ $name == shipper || $name == shipper-cli ]] && continue
+      printf '%s = { path = "%s" }\n' "$name" "$dir"
+    done
+  } > .cargo/config.toml
+  export CARGO_NET_OFFLINE=true
+  cargo test --manifest-path shipper-core-*/Cargo.toml \
     --target-dir ../tests --lib workspace_metadata_
-  cargo "${patches[@]}" test --offline --manifest-path shipper-cli-*/Cargo.toml \
+  cargo test --manifest-path shipper-cli-*/Cargo.toml \
     --target-dir ../tests --no-run
 )
 ```
