@@ -57,6 +57,7 @@ pub mod runtime;
 
 mod retry_support;
 mod runtime_options;
+mod toml_error;
 
 pub use retry_support::{validate_jitter, validate_per_error_config};
 
@@ -334,8 +335,9 @@ pub struct ShipperConfig {
     #[serde(default)]
     pub registries: MultiRegistryConfig,
 
-    /// Webhook configuration for publish notifications
-    #[serde(default)]
+    /// Webhook configuration for publish notifications. An older template's
+    /// `enabled = false` clears the file URL before CLI overrides are applied.
+    #[serde(default, deserialize_with = "deserialize_webhook")]
     pub webhook: WebhookConfig,
 
     /// Encryption configuration for state files
@@ -349,6 +351,47 @@ pub struct ShipperConfig {
     /// Optional alternate registry and pre-publish rehearsal gate.
     #[serde(default)]
     pub rehearsal: RehearsalConfig,
+}
+
+// Older templates advertised a switch that the shared webhook contract
+// doesn't have. Normalize it at the configuration boundary only. Serializing
+// the result must keep delivery off, even for readers that ignore the switch.
+fn deserialize_webhook<'de, D>(deserializer: D) -> Result<WebhookConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if !deserializer.is_human_readable() {
+        return WebhookConfig::deserialize(deserializer);
+    }
+
+    // A flattened WebhookConfig would lose the field location in TOML
+    // errors. Decode the fields in place and reuse the contract defaults.
+    fn default_timeout_secs() -> u64 {
+        WebhookConfig::default().timeout_secs
+    }
+
+    #[derive(Deserialize)]
+    struct Section {
+        url: String,
+        #[serde(default)]
+        webhook_type: shipper_webhook::WebhookType,
+        secret: Option<String>,
+        #[serde(default = "default_timeout_secs")]
+        timeout_secs: u64,
+        enabled: Option<bool>,
+    }
+
+    let section = Section::deserialize(deserializer)?;
+    Ok(WebhookConfig {
+        url: if section.enabled == Some(false) {
+            String::new()
+        } else {
+            section.url
+        },
+        webhook_type: section.webhook_type,
+        secret: section.secret,
+        timeout_secs: section.timeout_secs,
+    })
 }
 
 /// Rehearsal registry configuration.
@@ -624,7 +667,10 @@ impl ShipperConfig {
         }
     }
 
-    /// Load configuration from a specific file path
+    /// Load configuration from a specific file path.
+    ///
+    /// TOML errors include the location when available. The diagnostic omits
+    /// the source line and rejected value, which can contain credentials.
     pub fn load_from_file(path: &Path) -> Result<Self> {
         Self::load_from_file_with_validation(path, true)
     }
@@ -654,6 +700,7 @@ impl ShipperConfig {
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
 
         let config: ShipperConfig = toml::from_str(&content)
+            .map_err(|error| toml_error::diagnostic(&content, error))
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
 
         // Config decoding is not forward-compatible by default: a future
