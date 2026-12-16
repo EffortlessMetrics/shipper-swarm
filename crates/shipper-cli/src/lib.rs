@@ -1514,7 +1514,7 @@ fn mark_cleanup_incomplete_error(
     .into()
 }
 
-fn check_batch_rehearsals(
+fn check_batch_evidence(
     targets: &[plan::PlannedWorkspace],
     opts: &RuntimeOptions,
     format: &str,
@@ -1838,6 +1838,30 @@ fn inconclusive_precheck_hint(error: &anyhow::Error) -> Option<String> {
 
 const INTERRUPTED_RECOVERY: &str = "Preserve and inspect retained evidence. If resumable, use a fresh invocation with the same plan, registry, workspace, state directory and readiness settings. Each ambiguous package is reconciled before retrying its upload.";
 
+fn invalid_evidence_error(
+    error: anyhow::Error,
+    format: &str,
+    command: ExecutionCommand,
+    evidence_state_dir: &Path,
+) -> anyhow::Error {
+    StoppedExecutionError {
+        verified_resume: false,
+        category: "state_conflict",
+        summary: "the publication directory or a retained file cannot be used",
+        next_action: OperatorAction::posture(
+            ActionKind::StopAndInvestigate,
+            "preserve the directory and restore the original path and regular files from the matching run before continuing",
+        ),
+        format: format.to_owned(),
+        command,
+        rendered_error: shipper_output_sanitizer::redact_sensitive(&format_error(&error))
+            .trim_end()
+            .to_string(),
+        evidence: still_unknown_evidence(evidence_state_dir, false),
+    }
+    .into()
+}
+
 fn mark_publish_engine_error(
     error: anyhow::Error,
     format: &str,
@@ -1850,6 +1874,14 @@ fn mark_publish_engine_error(
         Some(engine::PublishStopClassification::CleanupIncomplete)
     ) {
         return mark_cleanup_incomplete_error(
+            error,
+            format,
+            ExecutionCommand::Publish,
+            evidence_state_dir,
+        );
+    }
+    if shipper_core::cli_bridge::is_invalid_evidence_entry(&error) {
+        return invalid_evidence_error(
             error,
             format,
             ExecutionCommand::Publish,
@@ -1991,6 +2023,9 @@ fn mark_resume_engine_error(
     evidence_state_dir: &Path,
     multi_target: Option<&str>,
 ) -> anyhow::Error {
+    if shipper_core::cli_bridge::is_invalid_evidence_entry(&error) {
+        return invalid_evidence_error(error, format, ExecutionCommand::Resume, evidence_state_dir);
+    }
     if shipper_core::cli_bridge::is_rehearsal_gate_error(&error) {
         return mark_rehearsal_gate_error(
             error,
@@ -2802,15 +2837,15 @@ pub fn run() -> Result<std::process::ExitCode> {
                 });
             }
         }
-        // Avoid partial publication when a later target already lacks
-        // required proof. Each target still checks again under ownership.
-        if multiple_targets && opts.rehearsal_registry.is_some() && !opts.rehearsal_skip {
+        // Check every target's retained files and cleanup holds, even when
+        // rehearsal is disabled. Each target rechecks under ownership.
+        if multiple_targets {
             let command = if matches!(cli.cmd.as_ref(), Some(Commands::Publish)) {
                 ExecutionCommand::Publish
             } else {
                 ExecutionCommand::Resume
             };
-            check_batch_rehearsals(&planned_workspaces, &opts, &cli.format, command)?;
+            check_batch_evidence(&planned_workspaces, &opts, &cli.format, command)?;
         }
     }
     let primary_plan = || {
@@ -6677,8 +6712,11 @@ fn build_status_watch_report(
     ws: &plan::PlannedWorkspace,
     state_dir: &Path,
 ) -> Result<StatusWatchReport> {
+    shipper_core::cli_bridge::state_directory_exists(state_dir)?;
+    inspection_file(&shipper_core::state::execution_state::state_path(state_dir))?;
     let state = shipper_core::state::execution_state::load_state(state_dir)?;
     let events_path = shipper_core::state::events::events_path(state_dir);
+    inspection_file(&events_path)?;
     let receipt_path = shipper_core::state::execution_state::receipt_path(state_dir);
     let events = read_status_watch_events(&events_path)
         .with_context(|| format!("failed to read event log from {}", events_path.display()))?;
@@ -7323,30 +7361,11 @@ fn write_stdout(value: impl std::fmt::Display) -> std::io::Result<()> {
     out.flush()
 }
 
-fn clean_entries(path: &Path) -> std::io::Result<Option<std::fs::ReadDir>> {
-    use std::io::ErrorKind::NotFound;
-
-    let missing = match std::fs::read_dir(path) {
-        Ok(entries) => return Ok(Some(entries)),
-        Err(error) if error.kind() == NotFound => error,
-        Err(error) => return Err(error),
-    };
-
-    // NotFound can also indicate a dangling symlink anywhere in the path.
-    // Remove trailing separators so the last link is visible to lstat.
-    // Only report absence below a directory we can actually resolve.
-    let normalized = path.components().as_path();
-    for candidate in normalized.ancestors() {
-        match std::fs::symlink_metadata(candidate) {
-            Err(error) if error.kind() == NotFound => continue,
-            Err(error) => return Err(error),
-            Ok(_) if candidate != normalized && std::fs::metadata(candidate)?.is_dir() => {
-                return Ok(None);
-            }
-            Ok(_) => return Err(missing),
-        }
+fn clean_entries(path: &Path) -> Result<Option<std::fs::ReadDir>> {
+    if !shipper_core::cli_bridge::state_directory_exists(path)? {
+        return Ok(None);
     }
-    Err(missing)
+    Ok(Some(std::fs::read_dir(path)?))
 }
 
 fn run_clean(
