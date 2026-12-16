@@ -217,22 +217,39 @@ fn verification_script(source: &str) -> &str {
 fn checked_commands(job: &str) -> Option<Vec<&str>> {
     let mut commands = Vec::new();
     for step in job.split("\n      - ").skip(1) {
-        let before = commands.len();
-        commands.extend(
-            step.lines()
-                .map(str::trim)
-                .map(|line| line.strip_prefix("run: ").unwrap_or(line))
-                .filter(|line| line.starts_with("cargo ") && *line != "cargo --version"),
-        );
-        if before != commands.len()
-            && step.lines().any(|line| {
-                let key = line.trim_start();
-                key.starts_with("if:")
-                    || key.starts_with("RUSTC")
-                    || key.starts_with("CARGO_BUILD_RUSTC")
-            })
-        {
+        let Some((properties, run)) = step.split_once("\n        run: ") else {
+            continue;
+        };
+        let body = run.strip_prefix("|\n").unwrap_or(run);
+        let body = body
+            .trim()
+            .strip_prefix("set -euo pipefail\n")
+            .unwrap_or(body);
+        if !body.lines().any(|line| {
+            let command = line.trim();
+            command.starts_with("cargo ") && command != "cargo --version"
+        }) {
+            continue;
+        }
+        if properties.lines().any(|line| {
+            let key = line.trim_start();
+            key.starts_with("if:")
+                || key.starts_with("shell:")
+                || key.starts_with("RUSTC")
+                || key.starts_with("CARGO_BUILD_RUSTC")
+        }) {
             return None;
+        }
+        // Check the whole run body, including branches and early exits.
+        // Comments after a step may explain the next check.
+        for line in body.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if !line.starts_with("cargo ") {
+                return None;
+            }
+            commands.push(line);
         }
     }
     Some(commands)
@@ -247,6 +264,8 @@ fn conditional_routed_builds_do_not_count_as_pr_checks() {
     );
     assert!(checked_commands(job).is_some());
     assert!(checked_commands(&changed).is_none());
+    let early_exit = job.replace("cargo fmt", "exit 0\n          cargo fmt");
+    assert!(checked_commands(&early_exit).is_none());
 }
 
 #[test]
