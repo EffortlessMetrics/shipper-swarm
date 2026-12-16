@@ -134,11 +134,13 @@ doctor check does not authorize publication.
 
 ## Compatibility note
 
-Shipper 0.5 can rebuild the fields recorded by its event vocabulary. Treat
-missing historical evidence as unknown. Preserve the complete 0.4 state
-directory before recovery. Check `shipper status --durable` on the matching
-checkout before resuming a plaintext run. Encrypted v1 state and receipts
-support inspection only. See the [migration guide](../release/0.5.0-migration.md#reading-04-evidence-and-upgrading-an-active-run).
+0.5 artifacts are rebuildable for every field promised by the event vocabulary.
+Shipper 0.5 can read 0.4 events, state, and receipts and safely resume those runs.
+Fields introduced after 0.4 are unknown when the old artifact cannot provide
+evidence unless their schema defines an explicit compatibility default. See
+the [migration guide](../release/0.5.0-migration.md#reading-04-evidence-and-upgrading-an-active-run)
+for the limits of plaintext recovery and encrypted inspection. Check
+`shipper status --durable` in the matching checkout before resuming.
 
 **Reading a 0.4.0 receipt in Rust.** Use
 `shipper::state::execution_state::load_receipt` with the state directory.
