@@ -53,8 +53,10 @@ file alone cannot establish registry access, credentials or release readiness.
 ## Using a Configuration File
 
 Workspace commands discover `.shipper.toml` next to the workspace's root
-`Cargo.toml`. Use `--config` to select another file. Check the target registry
-and package order without uploading anything.
+`Cargo.toml`. Shipper uses defaults when the entry is absent. It follows a
+link to a readable file and stops if the link is broken or the file cannot
+be read. Repair the link or select the intended file with `--config`.
+Check the target registry and package order without uploading anything.
 
 ```bash
 shipper plan --config my-config.toml --format json
@@ -398,7 +400,9 @@ case-sensitive and support `Generic`, `Slack` and `Discord`.
 
 A nonblank `secret` signs the payload. Keep signing secrets and private
 webhook URLs out of source control and logs. Treat notifications as best
-effort. Use retained evidence to determine publication status.
+effort. See [webhook delivery](reference/webhook-delivery.md) for the bounded
+queue, one-second shutdown budget per target and delivery reports. Check
+the registry and publication evidence before acting on a missing notification.
 
 ### Encryption and storage
 

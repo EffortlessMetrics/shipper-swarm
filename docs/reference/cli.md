@@ -206,6 +206,22 @@ an unsuccessful release. Check the recorded outcome before acting. Workspace
 discovery can ask Cargo to resolve dependencies or update a lockfile even
 when Shipper leaves its own evidence unchanged.
 
+If a pipeline closes or its destination fills up, discard the partial
+output. Check Shipper's own exit code, even if the last pipeline stage
+succeeded. In Bash, `set -o pipefail` helps surface these failures.
+A report write failure exits 1 for `ci`, `completion`, `plan-yank`,
+`fix-forward`, `remediate --dry-run`, `clean` and the config commands.
+Look for the diagnostic on stderr. It can follow a successful local change.
+
+- After `config init`, validate the file at the reported path.
+- After `remediate --dry-run`, inspect the saved `remediation-plan.json`.
+- After `clean`, inspect the state directory. Files already removed stay
+  removed. An inaccessible state directory is an error. Both `clean` and
+  `doctor` treat an unresolved directory link as a blocker, even when the
+  path ends in a slash.
+
+The `e2e_expanded operator_output` cases exercise these failure paths.
+
 Successful `yank`, `yank --plan` and `remediate --execute-plan` use stderr
 for progress and completion. With `--quiet`, both streams can be empty on
 success. Check the exit status and the `PackageYanked` events in
@@ -237,6 +253,11 @@ correlation on stderr. Relative and default paths still require a workspace.
 Use [the archive guide](../how-to/inspect-state-and-receipts.md#inspect-a-downloaded-archive)
 for file selection and handling partial output. Only the matching checkout
 can supply the plan for `status --durable`.
+
+Both commands return exit code `1` on a failed stdout write, including a
+closed pipe or a full destination. The error goes to stderr even with
+`--quiet`. Treat any partial output as incomplete. `inspect-receipt` adds
+status colors only on a terminal and honors a nonempty `NO_COLOR`.
 
 ## Most-used flags
 
@@ -320,8 +341,16 @@ workspace discovery.
   check before a fresh run. The generated GitHub Actions publish step
   stops if it finds an existing `events.jsonl`.
 - `--allow-dirty` — permit a dirty git working tree
-- `--skip-ownership-check` — skip the owners preflight
-- `--strict-ownership` — fail preflight on any ownership ambiguity
+- `--skip-ownership-check` — skip the public owners query. If you also
+  select `--strict-ownership` under `safe`, you still need a registry token.
+- `--strict-ownership` — under `safe`, require a registry token and fail
+  preflight if an applicable owners query fails. The `balanced` and `fast`
+  policies disable both checks.
+
+A successful owners query can leave `ownership_verified` false and
+`finishability` at `not_proven`, even when the command exits 0. Check the
+[preflight report](../preflight.md#7-ownership-verification) and confirm
+publish permission separately.
 
 ### Resume
 
@@ -410,7 +439,9 @@ ceiling, stderr contains one `shipper.resume.error.v1` document without
 progress or registry banners. A refused rehearsal reports `state_conflict`
 and `safe_to_resume.value = false`. Preserve the receipt and journal.
 JSON publish and resume still send configured webhooks. They suppress
-background delivery warnings on stderr, so check delivery at the receiver.
+background delivery warnings on stderr. Check the receiver and the
+[webhook delivery summary](webhook-delivery.md) in the target's state
+directory. A missing acknowledgment never warrants another package upload.
 Check the process exit code as well. Other failures can use text diagnostics.
 
 A controlled NotPublished stop can remain safe to resume while a particular
@@ -556,10 +587,16 @@ workspace publishing and recovery.
 | `shipper publish` | Ambiguous cargo result remains `StillUnknown` before receipt finalization | `1` |
 | `shipper resume` | All packages already terminal | `0` |
 | `shipper resume` | Plan/state mismatch | `1` unless the mismatch permits an explicit override |
+| `shipper publish`, `resume`, `rehearse` | Failed to deliver a final report, including after a successful upload | `1` |
 | `shipper status` | Mixed registry state read succeeds | `0` |
 | `shipper status` | Registry/query failure | `1` |
 | `shipper status --durable` | Valid local evidence posture, including fail-closed classified outcomes | `0` |
 | `shipper status --durable` | Cannot load run evidence, such as an invalid events file | `1` |
+
+With no command, `shipper` writes a short getting-started guide to stderr
+and exits 2. A disconnected diagnostic stream preserves that status.
+It also leaves `inspect-events` and `inspect-receipt` free to return
+their reports on stdout. Check the exit code for incomplete output.
 
 Non-watch `status` is a read-only registry observation. Its additive
 `shipper.status.v1.outcome` reports `all_published`, `partially_published`,
@@ -586,8 +623,8 @@ Read the exit code together with the current invocation's output.
 | Code | Meaning | What CI should do |
 |---:|---|---|
 | `0` | All targeted packages were published or skipped | Check that the intended plan and targets ran |
-| `1` | Operational error, including a controlled stop | Inspect the error, state and events before choosing any recovery action |
-| `2` | Finalized `partial_failure` or a usage error | Distinguish the two from current output and follow the evidence for each target |
+| `1` | Operational error, including a controlled stop or a lost report after finalization | Inspect the error, state and events before choosing any recovery action |
+| `2` | Reported `partial_failure` or a usage error | Distinguish the two from current output and follow the evidence for each target |
 
 A finalized plan with any unfinished package reports `partial_failure`,
 even if every package failed. The current finalizer never emits
@@ -649,6 +686,27 @@ different location. With multiple registries, inspect each
 code reflects the worst result. Shipper emits each registry's output as it
 finishes. A later error can exit `1` after an earlier registry has already
 produced stdout and a receipt. Check each registry before resuming.
+
+### If the final report cannot be written
+
+A closed pipe or full destination can cause exit 1 **after uploads**. Keep
+the state directory, discard incomplete output and check the registry.
+A reporting failure changes neither a saved receipt nor the upload history.
+If stderr was redirected to the same broken pipe, there may be no diagnostic.
+
+- When execution returns a receipt but writing the report fails,
+  `publish --format json` and `resume --format json` send an error envelope
+  to stderr with category `report_failed`. The safety flag is false. The
+  diagnostic identifies the registry, recorded result and evidence paths.
+  Treat `status: failed` as the command status. Compare the receipt with
+  the registry to determine which packages are visible.
+- With multiple targets, earlier documents can be complete and the last
+  one truncated. Shipper stops before starting the next target. In text
+  mode a failed registry heading stops *before* that target runs.
+- For `rehearse`, check `rehearsal.json`, `events.jsonl` and staging.
+  A skipped rehearsal produces no new receipt.
+
+See [recover from a lost report](../failure-modes.md#recover-from-a-lost-report).
 
 ## See also
 
