@@ -1075,6 +1075,85 @@ fn assert_later_hold(quiet: bool, during_first_target: bool) {
 
 #[test]
 #[serial_test::serial]
+fn batch_publish_remembers_the_later_targets_retained_state() {
+    for parallel in [false, true] {
+        let fixture = Fixture::new();
+        let public = LocalRegistry::new(&fixture, "crates-io");
+        let private = LocalRegistry::new(&fixture, "private-reg");
+        fixture.catalog(&public.api, &private.api);
+        execution_command(&fixture, "publish", "1")
+            .assert()
+            .success();
+        let later = fixture.root().join(".shipper/private-reg");
+        let retained = fixture.root().join("retained");
+        let receipt = fs::read(later.join("receipt.json")).unwrap();
+        let ledger = fs::read(fixture.root().join("cargo.log")).unwrap();
+        public.requests.lock().unwrap().clear();
+        private.requests.lock().unwrap().clear();
+
+        // Keep a valid alias in place during the initial batch check. Rotate
+        // the later target only when the first has begun sending notifications.
+        #[cfg(unix)]
+        {
+            fs::rename(&later, &retained).unwrap();
+            std::os::unix::fs::symlink(&retained, &later).unwrap();
+        }
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut command = execution_command(&fixture, "publish", "2");
+        if parallel {
+            command.arg("--parallel");
+        }
+        command.args(["--webhook-url", &format!("http://{}", server.server_addr())]);
+        let writer = thread::spawn(move || {
+            let request = server
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .expect("first target notification");
+            assert_eq!(request.method().as_str(), "POST");
+            #[cfg(unix)]
+            fs::remove_file(&later).unwrap();
+            #[cfg(not(unix))]
+            fs::rename(&later, &retained).unwrap();
+            fs::create_dir(&later).unwrap();
+            request.respond(Response::empty(400)).unwrap();
+            (later, retained)
+        });
+        let result = command.output().unwrap();
+        let (later, retained) = writer.join().unwrap();
+        assert!(
+            !result.status.success(),
+            "a retained target became a fresh run"
+        );
+        let failure: Value = serde_json::from_slice(&result.stderr).expect("one publish error");
+        assert_eq!(failure["schema_version"], "shipper.publish.error.v1");
+        assert_eq!(failure["category"], "state_conflict");
+        assert_eq!(failure["safe_to_rerun"]["value"], false);
+        let first: Value = serde_json::from_slice(&result.stdout).expect("first receipt only");
+        assert_eq!(package_names(&first["receipt"]), ["common"]);
+        assert_eq!(fs::read_dir(&later).unwrap().count(), 0);
+        assert_eq!(fs::read(retained.join("receipt.json")).unwrap(), receipt);
+        public.assert_no_requests();
+        private.assert_no_requests();
+        assert_eq!(fs::read(fixture.root().join("cargo.log")).unwrap(), ledger);
+
+        fs::remove_dir(&later).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&retained, &later).unwrap();
+        #[cfg(not(unix))]
+        fs::rename(&retained, &later).unwrap();
+        let mut restored = execution_command(&fixture, "publish", "2");
+        if parallel {
+            restored.arg("--parallel");
+        }
+        restored.assert().success();
+        public.assert_no_requests();
+        private.assert_no_requests();
+        assert_eq!(fs::read(fixture.root().join("cargo.log")).unwrap(), ledger);
+    }
+}
+
+#[test]
+#[serial_test::serial]
 fn publish_and_resume_use_each_targets_graph_and_id() {
     let fixture = Fixture::new();
     let public = LocalRegistry::new(&fixture, "crates-io");

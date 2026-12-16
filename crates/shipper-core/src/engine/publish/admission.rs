@@ -37,16 +37,18 @@ pub(in crate::engine) fn precheck(
 }
 
 /// Early refusal only. A batch must not start with a known gap at a later
-/// target. Each actual execution re-reads the evidence under its own lock.
+/// target. If state exists, require it again when this target runs. Each
+/// actual execution re-reads the evidence under its own lock.
 pub(crate) fn precheck_rehearsal_target(
     ws: &PlannedWorkspace,
     opts: &RuntimeOptions,
     state_dir: &Path,
     reporter: &mut dyn crate::engine::Reporter,
-) -> Result<()> {
-    let (_, log) = load_cleanup_checked_evidence(state_dir).context(PublishAdmissionError)?;
+) -> Result<bool> {
+    let (state, log) = load_cleanup_checked_evidence(state_dir).context(PublishAdmissionError)?;
     crate::engine::rehearsal::enforce_gate(ws, opts, state_dir, &log, reporter)
-        .context(crate::engine::RehearsalGateError)
+        .context(crate::engine::RehearsalGateError)?;
+    Ok(state.is_some())
 }
 
 struct Retained {

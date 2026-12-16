@@ -17,6 +17,17 @@ pub fn precheck_rehearsal_target(
     state_dir: &Path,
     reporter: &mut dyn crate::engine::Reporter,
 ) -> Result<()> {
+    precheck_batch_target(ws, opts, state_dir, reporter).map(drop)
+}
+
+/// Return whether the batch already observed publication state here. In
+/// that case a later target must require existing state during admission.
+pub fn precheck_batch_target(
+    ws: &PlannedWorkspace,
+    opts: &RuntimeOptions,
+    state_dir: &Path,
+    reporter: &mut dyn crate::engine::Reporter,
+) -> Result<bool> {
     crate::engine::precheck_rehearsal_target(ws, opts, state_dir, reporter)
 }
 

@@ -1519,7 +1519,8 @@ fn check_batch_evidence(
     opts: &RuntimeOptions,
     format: &str,
     command: ExecutionCommand,
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
+    let mut retained = BTreeSet::new();
     let mut silent = CliReporter::new(true, true);
     let mut first_error = None;
     for target in targets {
@@ -1528,13 +1529,19 @@ fn check_batch_evidence(
             &target.workspace_root,
             &opts.state_dir.join(name),
         );
-        let Err(error) = shipper_core::cli_bridge::precheck_rehearsal_target(
+        let error = match shipper_core::cli_bridge::precheck_batch_target(
             target,
             opts,
             &state_dir,
             &mut silent,
-        ) else {
-            continue;
+        ) {
+            Ok(has_state) => {
+                if has_state {
+                    retained.insert(name.clone());
+                }
+                continue;
+            }
+            Err(error) => error,
         };
         let error = error.context(format!("checking evidence for registry '{name}'"));
         // A cleanup hold in any directory outranks ordinary proof failures
@@ -1550,7 +1557,7 @@ fn check_batch_evidence(
         first_error.get_or_insert((error, state_dir));
     }
     let Some((error, state_dir)) = first_error else {
-        return Ok(());
+        return Ok(retained);
     };
     if shipper_core::cli_bridge::is_rehearsal_gate_error(&error) {
         return Err(mark_rehearsal_gate_error(
@@ -2817,6 +2824,7 @@ pub fn run() -> Result<std::process::ExitCode> {
         doctor_plan_statuses.push(target_status.filter(|_| multiple_targets));
     }
 
+    let mut batch_retained = BTreeSet::new();
     if matches!(cli.cmd.as_ref(), Some(Commands::Publish | Commands::Resume)) {
         // Building a graph does not validate --resume-from. Check the engine's
         // selection contract for every target before the first can mutate state
@@ -2845,7 +2853,8 @@ pub fn run() -> Result<std::process::ExitCode> {
             } else {
                 ExecutionCommand::Resume
             };
-            check_batch_evidence(&planned_workspaces, &opts, &cli.format, command)?;
+            batch_retained =
+                check_batch_evidence(&planned_workspaces, &opts, &cli.format, command)?;
         }
     }
     let primary_plan = || {
@@ -2931,8 +2940,8 @@ pub fn run() -> Result<std::process::ExitCode> {
                     .map(|(idx, pkg)| (format!("{}@{}", pkg.name, pkg.version), idx + 1))
                     .collect();
 
-                // Show initial progress if we have packages
-                if total_packages > 0 && current_opts.resume_from.is_none() {
+                let requires_state = batch_retained.contains(&reg.name);
+                if !requires_state && total_packages > 0 && current_opts.resume_from.is_none() {
                     let first_pkg = &current_planned.plan.packages[0];
                     progress.set_package(1, &first_pkg.name, &first_pkg.version);
                 }
@@ -2947,21 +2956,18 @@ pub fn run() -> Result<std::process::ExitCode> {
                     &current_opts.state_dir,
                 );
 
+                // The batch may have inspected this target before a lengthy
+                // earlier publish. Carry that observation through locked
+                // admission even if its directory now looks empty.
+                let run = if requires_state {
+                    engine::run_resume_with_state
+                } else {
+                    engine::run_publish_with_state
+                };
                 let engine::PublishRunOutcome { receipt, state } =
-                    match engine::run_publish_with_state(
-                        &current_planned,
-                        &current_opts,
-                        &mut reporter,
-                    ) {
-                        Ok(outcome) => outcome,
-                        Err(error) => {
-                            return Err(mark_publish_engine_error(
-                                error,
-                                &cli.format,
-                                &evidence_state_dir,
-                            ));
-                        }
-                    };
+                    run(&current_planned, &current_opts, &mut reporter).map_err(|error| {
+                        mark_publish_engine_error(error, &cli.format, &evidence_state_dir)
+                    })?;
 
                 let command = ExecutionCommand::Publish;
                 let report_error = |error| {

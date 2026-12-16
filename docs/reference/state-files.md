@@ -31,7 +31,11 @@ a link or directory at any of those four paths. The state directory itself
 may use a working directory link. If a directory link no longer resolves,
 restore access to the original target before retrying. A batch checks the paths
 for every selected registry before starting the first target. Each target
-checks again under its own lock. If you need a separate assessment, use
+checks again under its own lock. If that first check found publication state
+and a later target loses it, the batch stops. Earlier targets may already
+have published. Restore the original directory and inspect each target before
+continuing. Keep directory links stable throughout a run. If you need a
+separate assessment, use
 `preflight --preflight-only`. Its new audit cannot resolve an earlier upload.
 
 ## Authority order
