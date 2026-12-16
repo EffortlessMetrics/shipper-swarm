@@ -14,11 +14,8 @@ Token Detected: ✗
 Finishability: NOT PROVEN
 
 Packages:
-┌─────────────────────┬─────────┬──────────┬──────────┬───────────────┬─────────────┬─────────────┐
-│ Package             │ Version │ Published│ New Crate │ Auth Type     │ Ownership   │ Dry-run     │
-├─────────────────────┼─────────┼──────────┼──────────┼───────────────┼─────────────┼─────────────┤
-│ demo                │ 0.1.0   │ No       │ Yes      │ -             │ unverified  │ passed      │
-└─────────────────────┴─────────┴──────────┴──────────┴───────────────┴─────────────┴─────────────┘
+Package     Published New Auth    Owners  Authority  Dry-run
+demo@0.1.0  No        Yes -       skipped unverified passed
 
 Summary:
   Total packages: 1

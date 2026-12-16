@@ -1,0 +1,6 @@
+kind: fixed
+body: Preflight now names failed owner lookups, labels partial coverage, and explains empty selections. The package table separates each lookup from publishing authority and keeps full names and versions aligned.
+time: 2026-12-15T22:21:46.611316533-05:00
+custom:
+    Audience: Operators
+    Importance: Detailed
