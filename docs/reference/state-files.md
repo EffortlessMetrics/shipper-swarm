@@ -135,15 +135,33 @@ doctor check does not authorize publication.
 ## Compatibility note
 
 0.5 artifacts are rebuildable for every field promised by the event vocabulary.
-Shipper 0.5 can read 0.4 events, state, and receipts and safely resume those runs.
+Shipper 0.5 can read 0.4 events, state and receipts. Resuming a plaintext
+run also requires [ownership and sufficient evidence](../failure-modes.md#lock-file-safety)
+for each prior upload. Preserve the original directory before upgrading.
+Use [durable status](../release/0.5.0-migration.md#encryption-migration) for
+encrypted state and receipt inspection. Encrypted execution is unsupported.
+
 Fields introduced after 0.4 are unknown when the old artifact cannot provide
-evidence unless their schema defines an explicit compatibility default. The
-current exception is `Receipt.execution_result`: a missing value in a legacy
-all-published receipt deserializes as `success`, as preserved by
-`receipt_without_execution_result_defaults_to_success`. Consumers must not
-invent defaults for other absent evidence. See
-[INVARIANTS.md](../INVARIANTS.md) for the full compatibility and event-first
-contract.
+evidence unless their schema defines an explicit compatibility default. See
+the [migration guide](../release/0.5.0-migration.md#reading-04-evidence-and-upgrading-an-active-run)
+for the limits of plaintext recovery and encrypted inspection. Check
+`shipper status --durable` in the matching checkout before resuming.
+
+**Reading a 0.4.0 receipt in Rust.** Use
+`shipper::state::execution_state::load_receipt` with the state directory.
+Deserializing directly into `Receipt` defaults a missing `execution_result`
+to `success`, even if work remains. For `shipper.receipt.v2` from 0.4.0,
+the loader recovers `partial_failure` in memory when the field is absent
+and any package is neither published nor skipped. It preserves an explicit
+result and leaves the file unchanged. Check the result against the journal.
+
+**Rebuilding 0.4.0 attempts.** The old `package_attempted` event omitted
+`max_attempts`. Without a recorded retry limit, replay uses the attempt
+number as a fallback. For example, a rebuilt first attempt can show `1`
+even when the saved state recorded a limit of `12`. Keep the original
+state for historical limits and Cargo completion times. A rebuilt value
+alone cannot authorize a retry. See the
+[replay rules](../INVARIANTS.md#event-order-and-wall-clock-time).
 
 Use Shipper 0.5 to resume a run once `package_upload_unconfirmed`
 or `package_not_launched` appears in its journal. The 0.4 reader predates both
@@ -182,13 +200,10 @@ workers and clock rollback can make timestamp order differ from the package's
 causal sequence. `shipper inspect-events` and `--follow` preserve append order
 within each log. See the [ordering contract](../INVARIANTS.md#event-order-and-wall-clock-time).
 
-```json
-{
-  "timestamp": "2026-04-17T...",
-  "event_type": {"type": "package_published", "duration_ms": 3400},
-  "package": "shipper-types@0.3.0-rc.1"
-}
-```
+See the [sample event log](../failure-modes.md#event-log-shippereventsjsonl)
+for an upload followed by confirmed visibility. Use
+`shipper inspect-events --format json` to read one event per line.
+The package label for a run-wide event such as `execution_started` is `all`.
 
 Common event types:
 - `plan_created` — beginning
@@ -272,37 +287,16 @@ platform scope are described in [failure modes](../failure-modes.md#retained-pro
 
 ### `state.json`
 
-```json
-{
-  "state_version": "...",
-  "plan_id": "23ff8f85...",
-  "registry": {"name": "crates-io", "api_base": "https://crates.io"},
-  "attempt_history": [
-    {
-      "package": "shipper-types",
-      "version": "0.3.0-rc.1",
-      "attempt": 1,
-      "max_attempts": 3,
-      "started_at": "...",
-      "ended_at": "...",
-      "error_class": "retryable",
-      "next_attempt_at": "...",
-      "redacted_message": "rate limited"
-    }
-  ],
-  "packages": {
-    "shipper-types@0.3.0-rc.1": {
-      "name": "shipper-types",
-      "version": "0.3.0-rc.1",
-      "attempts": 1,
-      "state": {"state": "published"},
-      "last_updated_at": "..."
-    }
-  }
-}
-```
+Use the [worked state example](../failure-modes.md#state-file-format-statejson)
+to compare the package and attempt records with the event log.
 
-**Field path caveat**: package state lives at `.packages[].state.state` (nested), **not** `.packages[].status`. Common misread.
+| JSON path | What to check |
+|---|---|
+| `.state_version` | The current format is `shipper.state.v1`. |
+| `.registry` | Match the Cargo registry, API base and effective index to the original run. |
+| `.packages["my-core@0.3.0"].state.state` | Read the nested state for this exact version. An acknowledged upload can still be awaiting visibility. |
+| `.packages["my-core@0.3.0"].attempts` | Count attempts across invocations, including before a resume. |
+| `.attempt_history[]` | Match the package name, version and attempt number to trace a particular Cargo attempt. |
 
 For a nonempty rebuild, top-level `created_at` and `updated_at` use the first
 and last appended event timestamps respectively, not the minimum and maximum.
@@ -363,31 +357,55 @@ to `receipt.json` to manufacture completion.
 
 ### `receipt.json`
 
+A successful run can have **zero new uploads**. In this separate
+single-package example, Shipper found the version on the registry and
+skipped `cargo publish`. Check `execution_result` for the aggregate outcome
+and `packages[].state.state` for what happened to each listed package.
+
 ```json
 {
   "receipt_version": "shipper.receipt.v2",
-  "plan_id": "...",
-  "registry": {...},
-  "started_at": "...",
-  "finished_at": "...",
+  "plan_id": "4a369a8964520bbe6885be8d008ac022c49ee9227fed54af091e536c0fa2e8b8",
+  "registry": {"name": "crates-io", "api_base": "https://crates.io"},
+  "started_at": "2025-06-01T13:00:00Z",
+  "finished_at": "2025-06-01T13:00:02Z",
   "packages": [
     {
-      "name": "shipper-types",
-      "version": "0.3.0-rc.1",
-      "attempts": 1,
-      "state": {"state": "published"},
-      "started_at": "...",
-      "finished_at": "...",
-      "duration_ms": 3400,
-      "evidence": {...}
+      "name": "my-core",
+      "version": "0.3.0",
+      "attempts": 0,
+      "state": {"state": "skipped", "reason": "already published"},
+      "started_at": "2025-06-01T13:00:01Z",
+      "finished_at": "2025-06-01T13:00:02Z",
+      "duration_ms": 1000,
+      "evidence": {"attempts": [], "readiness_checks": []}
     }
   ],
   "event_log_path": ".shipper/events.jsonl",
-  "git_context": {...},
-  "environment": {...},
+  "git_context": null,
+  "environment": {
+    "shipper_version": "0.5.0",
+    "cargo_version": null,
+    "rust_version": null,
+    "os": "linux",
+    "arch": "x86_64"
+  },
+  "auth_evidence": {
+    "schema_version": "shipper.auth_evidence.v1",
+    "registry": "crates-io",
+    "auth_mode": "cargo_token",
+    "token_detected": true,
+    "oidc_request_url_present": false,
+    "oidc_request_token_present": false
+  },
   "execution_result": "success"
 }
 ```
+
+Use `shipper inspect-receipt --format json` to read a finalized receipt.
+A scoped resume can omit packages from the list even though they contribute
+to the aggregate outcome. A detected authentication method cannot establish
+permission to publish.
 
 `git_context` describes the selected workspace's repository at the start of
 the publish or resume invocation. Its commit, branch, tag, and dirty flag do
@@ -401,12 +419,16 @@ configuration, authentication settings, and `SHIPPER_GIT_BIN` remain available.
 
 `execution_result` is the aggregate receipt outcome: `"success"`,
 `"partial_failure"`, or the compatibility-retained `"complete_failure"` value.
-Current finalized publish/resume runs emit `success` (exit `0`) or
-`partial_failure` (exit `2`); `complete_failure` is not currently reachable
-from receipt finalization. Exit `1` means the command errored before a receipt
-was finalized, so do not infer it from `receipt.json`. The field is
-`#[serde(default)]` — receipts written before it existed deserialize as
-`"success"`.
+Current `publish` and `resume` runs finalize receipts with `success` or
+`partial_failure`. For a single target, these return `0` and `2` respectively
+when reporting succeeds.
+
+**Exit `1` can occur before or after finalization.** A full destination or a
+closed pipe can leave a valid receipt and incomplete output. A later
+registry can fail after an earlier one finished. Keep the entire state
+directory. Match each receipt to its plan and registry, then check the
+journal and registry before deciding whether to resume. See
+[reporting failures](cli.md#if-the-final-report-cannot-be-written).
 
 ## jq one-liners
 
