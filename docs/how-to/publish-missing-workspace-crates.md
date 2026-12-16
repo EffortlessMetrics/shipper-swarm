@@ -32,9 +32,11 @@ shipper preflight --policy safe --preflight-only
 
 Check the plan against the approved versions and destination. Read the
 preflight verdict for that plan. In 0.5, a completed assessment can exit
-`0` even for `failed` or `not_proven`. Stop on either result and follow the
-reported next action. The standalone flag keeps this assessment's events
-separate from the publication journal.
+`0` even for `failed` or `not_proven`. Stop on either result and review the
+failures or missing evidence with the release owner. A suggested publish
+or rehearsal still requires separate approval, even for a `proven` result.
+The standalone flag keeps this assessment's events separate from the
+publication journal.
 
 ## Publish the approved release
 
