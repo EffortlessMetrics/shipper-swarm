@@ -115,9 +115,13 @@ The example also runs the core metadata tests. Check that
 Before publication, the matching sibling versions may be unavailable on
 crates.io. Run this Bash example from a clean checkout after the workspace
 tests have cached the development dependencies. Keep the checkout's Rust
-toolchain when changing directories. The temporary Cargo configuration
-lets both the test build and the `cargo metadata` process it starts find
-the verified sibling packages offline. The checkout lockfile stays intact.
+toolchain when changing directories. The core tests start `cargo metadata`,
+which needs the same offline sibling packages as the test build.
+
+After the core tests, rename the temporary configuration and pass it to
+the CLI build with `--config`. This keeps the CLI's fixture workspaces
+from inheriting the patches. Otherwise Cargo can add unused patches to
+their lockfiles and make a clean Git fixture look dirty.
 
 ```bash
 (
@@ -140,8 +144,9 @@ the verified sibling packages offline. The checkout lockfile stays intact.
   export CARGO_NET_OFFLINE=true
   cargo test --manifest-path shipper-core-*/Cargo.toml \
     --target-dir ../tests --lib workspace_metadata_
-  cargo test --manifest-path shipper-cli-*/Cargo.toml \
-    --target-dir ../tests --no-run
+  mv .cargo/config.toml .cargo/siblings.toml
+  cargo --config .cargo/siblings.toml test \
+    --manifest-path shipper-cli-*/Cargo.toml --target-dir ../tests --no-run
 )
 ```
 
