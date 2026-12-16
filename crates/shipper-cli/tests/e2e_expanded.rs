@@ -664,31 +664,45 @@ fn spawn_registry(expected_requests: usize) -> TestRegistry {
 // 1. Version flag
 // ===========================================================================
 
+fn assert_closed_stdout_error(args: &[&str], diagnostic: &str) {
+    // Close the reader before spawning so even a short write fails
+    // deterministically. This also works without a Unix /dev/full.
+    let (reader, writer) = std::io::pipe().expect("output pipe");
+    drop(reader);
+    let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("shipper-cli"))
+        .args(args)
+        .stdout(writer)
+        .output()
+        .expect("run with a closed consumer");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+    assert!(stderr.contains(diagnostic), "{args:?}: {stderr}");
+    assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+}
+
+#[test]
+fn version_output_closed_pipe_reports_a_write_error_without_panicking() {
+    for args in [&["--version"][..], &["--version", "--verbose"]] {
+        assert_closed_stdout_error(args, "failed to write version output");
+    }
+}
+
 #[test]
 fn version_output_format() {
-    let output = loopback_shipper_cmd()
-        .arg("--version")
-        .output()
-        .expect("failed to run");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let trimmed = stdout.trim();
-    // Plain `--version` stays terse; build metadata moves behind
-    // `--version --verbose`.
-    assert!(
-        trimmed.starts_with("shipper "),
-        "expected version to start with 'shipper ', got: {trimmed}"
-    );
-    assert!(
-        !trimmed.contains('\n'),
-        "plain --version should stay single-line, got: {trimmed}"
-    );
-    let version_part = trimmed.strip_prefix("shipper ").unwrap();
-    assert!(
-        version_part.contains('.'),
-        "version should contain a dot: {version_part}"
-    );
+    let td = tempdir().expect("tempdir");
+    let expected = concat!("shipper ", env!("CARGO_PKG_VERSION"), "\n");
+    for flags in [&[][..], &["--quiet"], &["--format", "json"]] {
+        let output = shipper_cmd()
+            .current_dir(td.path())
+            .arg("--version")
+            .args(flags)
+            .output()
+            .expect("run outside a workspace");
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+    assert_eq!(fs::read_dir(td.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -704,6 +718,22 @@ fn version_output_verbose_includes_build_metadata() {
     assert!(stdout.contains("\ncommit: "));
     assert!(stdout.contains("\nbuild:  "));
     assert!(stdout.contains("\nrustc:  "));
+
+    #[cfg(shipper_packaged)]
+    {
+        let metadata: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../.cargo_vcs_info.json")).unwrap();
+        let git = &metadata["git"];
+        let expected = if git["dirty"] == true {
+            "unknown"
+        } else {
+            &git["sha1"].as_str().unwrap()[..7]
+        };
+        assert_eq!(
+            stdout.lines().nth(1).unwrap(),
+            format!("commit: {expected}")
+        );
+    }
 }
 
 // ===========================================================================
@@ -1135,22 +1165,10 @@ const COMPLETION_SHELLS: [(&str, &str); 5] = [
 #[test]
 fn completion_closed_output_reports_a_write_error_without_panicking() {
     for (shell, _) in COMPLETION_SHELLS {
-        // Close the reader before spawning so even a small script fails
-        // deterministically. This also works without a Unix /dev/full.
-        let (reader, writer) = std::io::pipe().expect("output pipe");
-        drop(reader);
-        let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("shipper-cli"))
-            .args(["completion", shell, "--quiet"])
-            .stdout(writer)
-            .output()
-            .expect("run completion with a closed consumer");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{shell}: {stderr}");
-        assert!(
-            stderr.contains("failed to write shell completion"),
-            "{shell}: {stderr}"
+        assert_closed_stdout_error(
+            &["completion", shell, "--quiet"],
+            "failed to write shell completion",
         );
-        assert!(!stderr.contains("panicked"), "{shell}: {stderr}");
     }
 }
 
@@ -1508,6 +1526,60 @@ fn config_validate_invalid_toml_snapshot() {
             "<CONFIG_PATH>",
         );
     assert_snapshot!("config_validate_invalid_toml", normalized);
+}
+
+fn disconnected_diagnostics(cwd: &Path, args: &[&str]) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    std::process::Command::new(assert_cmd::cargo::cargo_bin!("shipper-cli"))
+        .args(args)
+        .current_dir(cwd)
+        .env("CARGO_NET_OFFLINE", "true")
+        .stderr(writer)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn closed_stderr_preserves_first_run_usage() {
+    let td = tempdir().unwrap();
+    let output = disconnected_diagnostics(td.path(), &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read_dir(td.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn closed_stderr_keeps_inspection_results_on_stdout() {
+    let td = tempdir().unwrap();
+    let archive = td.path().join("archive");
+    fs::create_dir(&archive).unwrap();
+    let args = [
+        "inspect-receipt",
+        "--format",
+        "json",
+        "--state-dir",
+        archive.to_str().unwrap(),
+    ];
+    let missing = disconnected_diagnostics(td.path(), &args);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+
+    let receipt = archive.join("receipt.json");
+    write_remediation_receipt(&receipt);
+    let original = fs::read(&receipt).unwrap();
+    let report = disconnected_diagnostics(td.path(), &args);
+    assert_eq!(report.status.code(), Some(0));
+    let expected: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let actual: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(actual["plan_id"], expected["plan_id"]);
+    assert_eq!(actual["packages"], expected["packages"]);
+    assert_eq!(fs::read(&receipt).unwrap(), original);
+
+    create_workspace(td.path());
+    let empty = disconnected_diagnostics(td.path(), &["inspect-events", "--format", "json"]);
+    assert_eq!(empty.status.code(), Some(0));
+    assert!(empty.stdout.is_empty());
 }
 
 /// Config validate on a nonexistent file fails with an error.
@@ -5200,8 +5272,36 @@ fn plan_max_attempts_zero_accepted() {
     assert!(output.status.success());
 }
 
+#[test]
+#[serial_test::serial]
+fn plan_retry_jitter_accepts_the_inclusive_endpoints() {
+    let td = tempdir().expect("tempdir");
+    create_workspace(td.path());
+    for value in ["0.0", "1.0"] {
+        shipper_cmd()
+            .current_dir(td.path())
+            .args(["plan", "--retry-jitter", value])
+            .assert()
+            .success();
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn plan_retry_jitter_is_checked_before_workspace_discovery() {
+    let td = tempdir().expect("tempdir");
+    shipper_cmd()
+        .current_dir(td.path())
+        .args(["plan", "--retry-jitter", "NaN"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("--retry-jitter must be between 0.0 and 1.0"));
+}
+
 /// Snapshot: error when --retry-jitter is out of range (> 1.0).
 #[test]
+#[serial_test::serial]
 fn plan_retry_jitter_out_of_range_snapshot() {
     let td = tempdir().expect("tempdir");
     create_workspace(td.path());
@@ -5213,9 +5313,13 @@ fn plan_retry_jitter_out_of_range_snapshot() {
         .output()
         .expect("failed to run");
 
-    // Capture whatever happens — plan may still succeed since jitter is only used at publish
+    assert!(!td.path().join("Cargo.lock").exists());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--retry-jitter"), "{stderr}");
+    assert!(stderr.contains("between 0.0 and 1.0"), "{stderr}");
     let combined = format!(
         "exit_code: {:?}\n--- stdout ---\n{}--- stderr ---\n{}",
         output.status.code(),

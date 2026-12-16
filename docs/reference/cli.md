@@ -229,13 +229,14 @@ success. Check the exit status and the `PackageYanked` events in
 
 | Command | Inputs and output | What to check next | Executable coverage in `shipper-cli` |
 |---|---|---|---|
+| `--version` | No workspace or state. Plain text on stdout even with `--quiet` or `--format json`. | [Include build details](#check-the-installed-version) when reporting a problem. | `e2e_expanded version_output` |
 | `doctor` | Tools, configuration and registry probes. Text or JSON. | Resolve missing prerequisites. An owners lookup alone cannot prove publish authority. | `e2e_doctor` |
 | `rehearse` | A distinct configured target. Real uploads, a text result and `rehearsal.json`. | Check the selected endpoint, event and rehearsal result before any live run. | `e2e_rehearse` |
 | `inspect-events` | Plaintext journal and audit files. Text labels or JSON Lines. | Check the exit status for completeness and consult the journal for publish history. | `e2e_expanded retained_inspection` |
 | `inspect-receipt` | A plaintext receipt. Text or one JSON object. | Compare the result and package rows with the journal. A missing receipt cannot rule out an upload. | `e2e_expanded retained_inspection` |
 | `clean` | Inactive state directory and its immediate subdirectories. Prints the file actions in text or JSON. | Archive evidence first. `--keep-receipt` also keeps reconciliation. Any current rehearsal receipt becomes history. An active guard, incomplete cleanup or linked evidence file blocks removal. | `e2e_resume clean_cleanup_incomplete` |
 | `config init`, `config validate` | A local path. Text confirmation, silent success with `-q`. | Use a new output path, then validate the same file. No checkout required. | `e2e_expanded config` |
-| `completion`, `ci` | A shell or CI provider. The script or YAML goes to stdout even in quiet mode. | Review the generated output before installing it. Redirect to a new file to avoid replacing an existing one. | `e2e_expanded completion`, `bdd_publish template` |
+| `completion`, `ci` | A shell or CI provider. The script or YAML goes to stdout even in quiet mode. | Review the generated output before installing it. Redirect to a new file to avoid replacing an existing one. | `e2e_expanded completion`, `e2e_publish ci_providers`, `e2e_publish ci_github_actions` |
 | `plan-yank`, `fix-forward` | A receipt and workspace. Print review text or JSON without registry changes. | Compare the target, order and versions. A suggested `-next` version is a placeholder. | `e2e_expanded containment_help_examples` |
 | `remediate --dry-run` | A receipt, package, version and reason. Writes `remediation-plan.json` and prints text or JSON. | Review that exact file in the selected state directory. | `e2e_expanded remediate_dry_run` |
 | `yank`, `remediate --execute-plan` | One registry, exclusive state ownership and approval from the operator. Text only. | A nonzero exit can follow a registry change. Reconcile `events.jsonl` and remote facts before acting. | `e2e_expanded containment_context` |
@@ -258,6 +259,18 @@ Both commands return exit code `1` on a failed stdout write, including a
 closed pipe or a full destination. The error goes to stderr even with
 `--quiet`. Treat any partial output as incomplete. `inspect-receipt` adds
 status colors only on a terminal and honors a nonempty `NO_COLOR`.
+
+## Check the installed version
+
+Use `shipper --version` for the package version on one line.
+`shipper --version --verbose` also prints the CLI source commit, build
+profile and Rust compiler version. A checkout build uses the local Git
+revision. A packaged build uses the short commit recorded by Cargo when
+available. Incomplete, dirty or unreadable package metadata yields
+`unknown`, even if the crate lives inside another Git repository.
+These details help reproduce a problem. They do not verify a release.
+If stdout cannot accept the version output, the command reports the write
+error on stderr and exits with code 1.
 
 ## Most-used flags
 
@@ -307,7 +320,11 @@ workspace discovery.
   events, a Cargo publish attempt, or registry traffic changes; the diagnostic
   reports the minimum larger ceiling that can permit another attempt, or stops
   for investigation if the supported ceiling range is exhausted.
-- `--base-delay <duration>`, `--max-delay <duration>` — backoff envelope
+- `--base-delay <duration>` sets the starting delay. `--max-delay <duration>`
+  caps the calculated delay before jitter and registry guidance.
+- `--retry-jitter <fraction>` controls how much to randomize the retry delay.
+  Use a finite number from `0.0` (no variation) through `1.0` (up to 100% either way).
+  The [retry settings](../configuration.md#retry) in the file must also be valid.
 - `--readiness-timeout <duration>` and `--readiness-poll <duration>` control
   registry visibility waits. Legacy `--verify-timeout` and `--verify-poll`
   still parse but have no effect on this wait.
@@ -583,10 +600,16 @@ workspace publishing and recovery.
 | `shipper publish` | Ambiguous cargo result remains `StillUnknown` before receipt finalization | `1` |
 | `shipper resume` | All packages already terminal | `0` |
 | `shipper resume` | Plan/state mismatch | `1` unless the mismatch permits an explicit override |
+| `shipper publish`, `resume`, `rehearse` | Failed to deliver a final report, including after a successful upload | `1` |
 | `shipper status` | Mixed registry state read succeeds | `0` |
 | `shipper status` | Registry/query failure | `1` |
 | `shipper status --durable` | Valid local evidence posture, including fail-closed classified outcomes | `0` |
 | `shipper status --durable` | Cannot load run evidence, such as an invalid events file | `1` |
+
+With no command, `shipper` writes a short getting-started guide to stderr
+and exits 2. A disconnected diagnostic stream preserves that status.
+It also leaves `inspect-events` and `inspect-receipt` free to return
+their reports on stdout. Check the exit code for incomplete output.
 
 Non-watch `status` is a read-only registry observation. Its additive
 `shipper.status.v1.outcome` reports `all_published`, `partially_published`,
@@ -613,8 +636,8 @@ Read the exit code together with the current invocation's output.
 | Code | Meaning | What CI should do |
 |---:|---|---|
 | `0` | All targeted packages were published or skipped | Check that the intended plan and targets ran |
-| `1` | Operational error, including a controlled stop | Inspect the error, state and events before choosing any recovery action |
-| `2` | Finalized `partial_failure` or a usage error | Distinguish the two from current output and follow the evidence for each target |
+| `1` | Operational error, including a controlled stop or a lost report after finalization | Inspect the error, state and events before choosing any recovery action |
+| `2` | Reported `partial_failure` or a usage error | Distinguish the two from current output and follow the evidence for each target |
 
 A finalized plan with any unfinished package reports `partial_failure`,
 even if every package failed. The current finalizer never emits
@@ -676,6 +699,27 @@ different location. With multiple registries, inspect each
 code reflects the worst result. Shipper emits each registry's output as it
 finishes. A later error can exit `1` after an earlier registry has already
 produced stdout and a receipt. Check each registry before resuming.
+
+### If the final report cannot be written
+
+A closed pipe or full destination can cause exit 1 **after uploads**. Keep
+the state directory, discard incomplete output and check the registry.
+A reporting failure changes neither a saved receipt nor the upload history.
+If stderr was redirected to the same broken pipe, there may be no diagnostic.
+
+- When execution returns a receipt but writing the report fails,
+  `publish --format json` and `resume --format json` send an error envelope
+  to stderr with category `report_failed`. The safety flag is false. The
+  diagnostic identifies the registry, recorded result and evidence paths.
+  Treat `status: failed` as the command status. Compare the receipt with
+  the registry to determine which packages are visible.
+- With multiple targets, earlier documents can be complete and the last
+  one truncated. Shipper stops before starting the next target. In text
+  mode a failed registry heading stops *before* that target runs.
+- For `rehearse`, check `rehearsal.json`, `events.jsonl` and staging.
+  A skipped rehearsal produces no new receipt.
+
+See [recover from a lost report](../failure-modes.md#recover-from-a-lost-report).
 
 ## See also
 
