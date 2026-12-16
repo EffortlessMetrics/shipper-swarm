@@ -132,7 +132,7 @@ pub(super) fn get_git_dirty_status(repo_root: &Path, git_program: &str) -> Optio
 mod tests {
     use super::*;
 
-    use std::process::Command as StdCommand;
+    use super::super::fixture::run_git;
 
     use tempfile::TempDir;
 
@@ -154,20 +154,6 @@ mod tests {
             dir.path(),
         );
         dir
-    }
-
-    fn run_git(args: &[&str], cwd: &Path) {
-        let out = StdCommand::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .expect("git binary available in test environment");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
     }
 
     // NOTE: `git_program()` reads `SHIPPER_GIT_BIN` directly. Mutating the

@@ -196,7 +196,7 @@ fn command_with_budget(
         .arg("--state-dir")
         .arg(root.join(".shipper"))
         .env("SHIPPER_CARGO_BIN", root.join("fake-bin/cargo"))
-        .env("REAL_CARGO", std::env::var("CARGO").unwrap())
+        .env("REAL_CARGO", cargo_proxy::upstream())
         .env("SHIPPER_SIGNAL_FIXTURE", std::env::current_exe().unwrap())
         .env("CARGO_REGISTRY_TOKEN", "signal-fixture-token")
         .stdout(Stdio::piped())
