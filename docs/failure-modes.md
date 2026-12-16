@@ -225,7 +225,7 @@ exponential backoff with jitter (the `Default` policy).
 | `strategy` | `exponential` | `base_delay × 2^(attempt-1)` |
 | `max_attempts` | **6** | Total tries (first attempt + 5 retries) |
 | `base_delay` | **2 s** | Initial delay |
-| `max_delay` | **120 s** (2 min) | Delay cap |
+| `max_delay` | **120 s** (2 min) | Cap before jitter and registry guidance |
 | `jitter` | **0.5** | ±50 % random variation on each delay |
 
 ### Predefined policies
@@ -238,16 +238,20 @@ exponential backoff with jitter (the `Default` policy).
 
 ### Delay calculation example (default policy, no jitter)
 
-| Attempt | Delay |
+The first attempt starts without a retry delay. Six attempts allow
+at most five waits. The table assumes each failure allows another try.
+
+| After failed attempt | Delay before the next attempt |
 |---|---|
 | 1 | 2 s |
 | 2 | 4 s |
 | 3 | 8 s |
 | 4 | 16 s |
 | 5 | 32 s |
-| 6 | 64 s |
 
-With jitter of 0.5, each delay is multiplied by a random factor in `[0.5, 1.5]`.
+Shipper applies jitter after capping the delay. At the default factor
+of `0.5`, a two-second delay varies from one to three seconds. A registry
+rate limit or `Retry-After` response can require a longer wait.
 
 ### Live retry progress
 
@@ -570,6 +574,25 @@ shipper publish --max-attempts 10 --base-delay 5s --max-delay 5m
 ```
 
 ---
+
+## Recover from a lost report
+
+If stdout breaks during `publish` or `resume`, exit 1 can mean that
+delivery of the report failed after the registry accepted packages.
+A JSON diagnostic on stderr with category `report_failed` identifies
+this case. A closed stderr can also hide that diagnostic.
+
+1. Preserve the state directory and any complete output documents. Use
+   the matching checkout, registry configuration and package selection.
+2. Inspect `receipt.json`, `events.jsonl`, `state.json` and any
+   reconciliation evidence. For a batch, check every target directory.
+3. Compare the retained results with the registry. Resolve any unknown
+   upload before considering another execution. A successful receipt
+   can be [inspected again](how-to/inspect-state-and-receipts.md) without
+   publishing anything.
+
+For a rehearsal, verify the alternate registry and `rehearsal.json`
+before deciding whether a fresh isolated staging environment is needed.
 
 ## Failure mode: CI cancellation
 

@@ -39,6 +39,7 @@ pub use crate::ops::process::interruption::PublishInterruption;
 
 mod cleanup;
 pub(crate) mod execute_package;
+mod notifications;
 mod preflight;
 mod publish;
 mod reconcile;
@@ -119,6 +120,13 @@ pub fn require_supported_execution_encryption(enabled: bool) -> Result<()> {
         "encrypted execution evidence is not supported; preserve existing evidence and use a release workflow that meets your encryption requirements"
     );
     Ok(())
+}
+
+// Embedders can construct RuntimeOptions directly, bypassing file and CLI checks.
+fn validate_retry_options(opts: &RuntimeOptions) -> Result<()> {
+    crate::config::validate_per_error_config(&opts.retry_per_error)?;
+    crate::config::validate_jitter("retry.jitter", opts.retry_jitter)?;
+    crate::config::validate_jitter("readiness.jitter_factor", opts.readiness.jitter_factor)
 }
 
 /// Preserve admission identity across the separate CLI adapter without parsing prose.
@@ -265,9 +273,8 @@ pub trait Reporter {
     fn warn(&mut self, msg: &str);
     fn error(&mut self, msg: &str);
 
-    /// Reserve stderr for structured output. Detached webhook deliveries
-    /// cannot borrow this reporter, so they capture the choice at dispatch.
-    /// Delivery itself is unaffected.
+    /// Suppress webhook warnings for structured output. The run still
+    /// dispatches events and tries to save its delivery summary.
     fn suppress_webhook_warnings(&self) -> bool {
         false
     }
@@ -397,7 +404,8 @@ fn test_registry_client(mut registry: Registry) -> Result<RegistryClient> {
 
 /// Run preflight verification checks before publishing.
 ///
-/// This is the backward-compatible read-only entry point for embedders.
+/// This entry point leaves the caller's plan unchanged. It can run Cargo,
+/// query the registry and write preflight evidence.
 /// Call [`run_preflight_in_place`] if you want preflight to stamp the detected
 /// [`crate::types::PublishRegime`] onto each `PlannedPackage` for a subsequent
 /// publish in the same process.
@@ -407,7 +415,7 @@ fn test_registry_client(mut registry: Registry) -> Result<RegistryClient> {
 /// - Registry reachability
 /// - Dry-run compilation verification
 /// - Version existence check (skip already-published versions)
-/// - Ownership verification (optional, based on policy)
+/// - Public owners query (optional, based on policy)
 ///
 /// # Arguments
 ///
@@ -424,13 +432,28 @@ fn test_registry_client(mut registry: Registry) -> Result<RegistryClient> {
 ///
 /// # Example
 ///
-/// ```ignore
-/// let ws = plan::build_plan(&spec)?;
-/// let opts = types::RuntimeOptions { /* ... */ };
-/// let mut reporter = MyReporter::default();
-/// let report = engine::run_preflight(&ws, &opts, &mut reporter)?;
-/// println!("Finishability: {:?}", report.finishability);
+/// ```no_run
+/// use shipper_core::engine::{Reporter, run_preflight};
+/// use shipper_core::types::{Finishability, PlannedWorkspace, PreflightReport, RuntimeOptions};
+///
+/// fn assess(
+///     workspace: &PlannedWorkspace,
+///     options: &RuntimeOptions,
+///     reporter: &mut dyn Reporter,
+/// ) -> Result<PreflightReport, Box<dyn std::error::Error>> {
+///     let report = run_preflight(workspace, options, reporter)?;
+///     match report.finishability {
+///         Finishability::Proven => println!("Preflight passed under the selected policy"),
+///         Finishability::NotProven => println!("Inspect skipped checks and missing evidence"),
+///         Finishability::Failed => println!("Resolve the reported blockers"),
+///     }
+///     Ok(report)
+/// }
 /// ```
+///
+/// Inspect the report even when the call returns `Ok`. A successful public
+/// owners query does not establish the caller's authority to publish.
+///
 /// With no retained execution, append to `events.jsonl`. Otherwise,
 /// keep this assessment in a session sidecar. Equivalent to
 /// `run_preflight_with_options(ws, opts, reporter, Default::default())`.
@@ -483,7 +506,7 @@ pub fn run_preflight_in_place_with_options(
     run_opts: PreflightRunOptions,
 ) -> Result<PreflightReport> {
     require_supported_execution_encryption(opts.encryption.enabled)?;
-    crate::config::validate_per_error_config(&opts.retry_per_error)?;
+    validate_retry_options(opts)?;
     preflight::run(ws, opts, reporter, run_opts)
 }
 
@@ -560,7 +583,7 @@ fn run_publish_with_state_requirement(
     require_existing_state: bool,
 ) -> Result<PublishRunOutcome> {
     crate::ops::process::interruption::check()?;
-    crate::config::validate_per_error_config(&opts.retry_per_error)?;
+    validate_retry_options(opts)?;
     let state_dir = resolve_state_dir(&ws.workspace_root, &opts.state_dir);
     let require_existing_state =
         publish::admission::precheck(ws, opts, &state_dir, require_existing_state)?;
@@ -577,13 +600,62 @@ fn run_publish_with_state_requirement(
         run_started,
     } = publish::bootstrap::prepare_publish_run(ws, opts, reporter, require_existing_state)?;
 
-    let suppress_webhook_warnings = reporter.suppress_webhook_warnings();
-    publish::notify_publish_started(ws, opts, suppress_webhook_warnings);
+    let notifications = notifications::Run::start(&opts.webhook, &ws.plan.plan_id, &state_dir);
+    notifications.execute(_lock, reporter, |reporter, sender| {
+        publish::notify_publish_started(ws, sender);
+        // Check for parallel mode
+        if opts.parallel.enabled {
+            let parallel_receipts =
+                match crate::engine::parallel::run_publish_parallel_without_start(
+                    ws, opts, &mut st, &state_dir, &reg, reporter, sender,
+                ) {
+                    Ok(receipts) => receipts,
+                    Err(error) => {
+                        return Err(publish::finalize::record_recoverable_stop(
+                            error,
+                            &state_dir,
+                            &events_path,
+                            &mut event_log,
+                            &st,
+                            reporter,
+                        )?);
+                    }
+                };
 
-    // Check for parallel mode
-    if opts.parallel.enabled {
-        let parallel_receipts = match crate::engine::parallel::run_publish_parallel_without_start(
-            ws, opts, &mut st, &state_dir, &reg, reporter,
+            publish::finalize::record_consistency_drift(
+                &events_path,
+                &st,
+                &mut event_log,
+                reporter,
+            );
+            crate::ops::process::interruption::check()?;
+            let receipt = publish::finalize::finish_parallel_run(
+                ws,
+                opts,
+                &state_dir,
+                &events_path,
+                &mut event_log,
+                &st,
+                parallel_receipts,
+                run_started,
+                git_context,
+                environment,
+                auth_evidence,
+                sender,
+            )?;
+            return Ok(PublishRunOutcome { receipt, state: st });
+        }
+
+        let receipts = match execute_package::run_sequential_scheduler(
+            ws,
+            opts,
+            &mut st,
+            &state_dir,
+            &reg,
+            &mut event_log,
+            &events_path,
+            reporter,
+            sender,
         ) {
             Ok(receipts) => receipts,
             Err(error) => {
@@ -597,65 +669,24 @@ fn run_publish_with_state_requirement(
                 )?);
             }
         };
-
         publish::finalize::record_consistency_drift(&events_path, &st, &mut event_log, reporter);
         crate::ops::process::interruption::check()?;
-        let receipt = publish::finalize::finish_parallel_run(
+        let receipt = publish::finalize::finish_sequential_run(
             ws,
             opts,
             &state_dir,
             &events_path,
             &mut event_log,
             &st,
-            parallel_receipts,
+            receipts,
             run_started,
             git_context,
             environment,
             auth_evidence,
-            suppress_webhook_warnings,
+            sender,
         )?;
-        return Ok(PublishRunOutcome { receipt, state: st });
-    }
-
-    let receipts = match execute_package::run_sequential_scheduler(
-        ws,
-        opts,
-        &mut st,
-        &state_dir,
-        &reg,
-        &mut event_log,
-        &events_path,
-        reporter,
-    ) {
-        Ok(receipts) => receipts,
-        Err(error) => {
-            return Err(publish::finalize::record_recoverable_stop(
-                error,
-                &state_dir,
-                &events_path,
-                &mut event_log,
-                &st,
-                reporter,
-            )?);
-        }
-    };
-    publish::finalize::record_consistency_drift(&events_path, &st, &mut event_log, reporter);
-    crate::ops::process::interruption::check()?;
-    let receipt = publish::finalize::finish_sequential_run(
-        ws,
-        opts,
-        &state_dir,
-        &events_path,
-        &mut event_log,
-        &st,
-        receipts,
-        run_started,
-        git_context,
-        environment,
-        auth_evidence,
-        suppress_webhook_warnings,
-    )?;
-    Ok(PublishRunOutcome { receipt, state: st })
+        Ok(PublishRunOutcome { receipt, state: st })
+    })
 }
 
 /// Resume a previously interrupted publish operation.
@@ -663,8 +694,8 @@ fn run_publish_with_state_requirement(
 /// This function loads existing state from the state directory and continues
 /// publishing from where it left off. It handles:
 /// - Packages that were never attempted (Pending)
-/// - Packages that failed and should be retried
-/// - Packages that were uploaded but not verified (Uploaded)
+/// - Failed packages eligible for retry within the remaining budget
+/// - Uploaded packages that still need verification (Uploaded)
 /// - Already-successful packages (Published/Skipped) - skipped automatically
 ///
 /// # Arguments
@@ -675,7 +706,9 @@ fn run_publish_with_state_requirement(
 ///
 /// # Returns
 ///
-/// Returns a [`Receipt`] similar to [`run_publish`].
+/// Returns a [`Receipt`] similar to [`run_publish`]. Its package list can
+/// cover only part of the plan. Use [`run_resume_with_state`] for the
+/// full-plan state verified with this receipt.
 ///
 /// # Error Handling
 ///
@@ -687,12 +720,23 @@ fn run_publish_with_state_requirement(
 ///
 /// # Example
 ///
-/// ```ignore
-/// let mut ws = plan::build_plan(&spec)?;
-/// let opts = types::RuntimeOptions { /* ... */ };
-/// let mut reporter = MyReporter::default();
-/// let receipt = engine::run_resume(&ws, &opts, &mut reporter)?;
-/// println!("Published {} packages", receipt.packages.len());
+/// Resume can upload packages. Supply the original target, package selection
+/// and state directory after checking the retained evidence.
+///
+/// ```no_run
+/// use shipper_core::engine::{Reporter, run_resume};
+/// use shipper_core::types::{PlannedWorkspace, Receipt, RuntimeOptions};
+///
+/// fn resume(
+///     workspace: &PlannedWorkspace,
+///     options: &RuntimeOptions,
+///     reporter: &mut dyn Reporter,
+/// ) -> Result<Receipt, Box<dyn std::error::Error>> {
+///     let receipt = run_resume(workspace, options, reporter)?;
+///     println!("Execution result: {:?}", receipt.execution_result);
+///     println!("Packages in this receipt: {}", receipt.packages.len());
+///     Ok(receipt)
+/// }
 /// ```
 pub fn run_resume(
     ws: &PlannedWorkspace,
@@ -796,7 +840,7 @@ pub fn run_rehearsal(
 ) -> Result<RehearsalOutcome> {
     require_supported_execution_encryption(opts.encryption.enabled)?;
     crate::ops::process::interruption::check()?;
-    crate::config::validate_per_error_config(&opts.retry_per_error)?;
+    validate_retry_options(opts)?;
     let rehearsal_name = opts
         .rehearsal_registry
         .as_ref()
@@ -7671,6 +7715,7 @@ mod tests {
                     &mut event_log,
                     &events_path,
                     &mut reporter,
+                    &Default::default(),
                 );
                 let err = result.expect_err("scheduler should fail");
                 let persisted = state::load_state(&state_dir)
@@ -7772,6 +7817,7 @@ mod tests {
             &mut event_log,
             &events_path,
             &mut reporter,
+            &Default::default(),
         );
         let err = result.expect_err("skip event write should fail");
         assert!(

@@ -15,6 +15,9 @@ use tiny_http::{Header, Response, Server, StatusCode};
 #[path = "e2e_expanded/containment_context.rs"]
 mod containment_context;
 
+#[path = "e2e_expanded/operator_output.rs"]
+mod operator_output;
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -1505,6 +1508,60 @@ fn config_validate_invalid_toml_snapshot() {
             "<CONFIG_PATH>",
         );
     assert_snapshot!("config_validate_invalid_toml", normalized);
+}
+
+fn disconnected_diagnostics(cwd: &Path, args: &[&str]) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    std::process::Command::new(assert_cmd::cargo::cargo_bin!("shipper-cli"))
+        .args(args)
+        .current_dir(cwd)
+        .env("CARGO_NET_OFFLINE", "true")
+        .stderr(writer)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn closed_stderr_preserves_first_run_usage() {
+    let td = tempdir().unwrap();
+    let output = disconnected_diagnostics(td.path(), &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read_dir(td.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn closed_stderr_keeps_inspection_results_on_stdout() {
+    let td = tempdir().unwrap();
+    let archive = td.path().join("archive");
+    fs::create_dir(&archive).unwrap();
+    let args = [
+        "inspect-receipt",
+        "--format",
+        "json",
+        "--state-dir",
+        archive.to_str().unwrap(),
+    ];
+    let missing = disconnected_diagnostics(td.path(), &args);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+
+    let receipt = archive.join("receipt.json");
+    write_remediation_receipt(&receipt);
+    let original = fs::read(&receipt).unwrap();
+    let report = disconnected_diagnostics(td.path(), &args);
+    assert_eq!(report.status.code(), Some(0));
+    let expected: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let actual: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(actual["plan_id"], expected["plan_id"]);
+    assert_eq!(actual["packages"], expected["packages"]);
+    assert_eq!(fs::read(&receipt).unwrap(), original);
+
+    create_workspace(td.path());
+    let empty = disconnected_diagnostics(td.path(), &["inspect-events", "--format", "json"]);
+    assert_eq!(empty.status.code(), Some(0));
+    assert!(empty.stdout.is_empty());
 }
 
 /// Config validate on a nonexistent file fails with an error.
@@ -3884,6 +3941,8 @@ fn inspect_events_preserves_append_order_and_original_timestamps() {
     );
 }
 
+const ARCHIVED_PLAN_EVENT: &str = r#"{"timestamp":"2025-01-01T00:00:00Z","event_type":{"type":"plan_created","plan_id":"archive-419","package_count":1},"package":"all"}"#;
+
 // Exercise the executable with the same retained bytes that the normal
 // workspace-relative path reads. The fake Cargo records even an attempted
 // metadata lookup that a fallback might otherwise swallow.
@@ -3895,7 +3954,7 @@ fn retained_inspection_works_without_cargo_or_workspace() {
     let evidence = root.path().join(".shipper");
     let events = evidence.join("events.jsonl");
     let receipt = evidence.join("receipt.json");
-    let event = r#"{"timestamp":"2025-01-01T00:00:00Z","event_type":{"type":"plan_created","plan_id":"archive-419","package_count":1},"package":"all"}"#;
+    let event = ARCHIVED_PLAN_EVENT;
     write_file(&events, event);
     write_remediation_receipt(&receipt);
     let receipt_bytes = fs::read(&receipt).unwrap();
@@ -3938,6 +3997,10 @@ fn retained_inspection_works_without_cargo_or_workspace() {
                 .stdout
                 .clone();
             assert_eq!(inspected, baseline);
+            assert!(
+                !inspected.contains(&0x1b),
+                "unexpected color in redirected {command} {format}"
+            );
             let expected_id = if command == "inspect-events" {
                 "archive-419"
             } else {
@@ -3988,6 +4051,66 @@ fn retained_inspection_works_without_cargo_or_workspace() {
     assert_eq!(fs::read(events).unwrap(), event.as_bytes());
     assert_eq!(fs::read_dir(evidence).unwrap().count(), 2);
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn retained_inspection_reports_closed_output_without_panicking() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let outside = tempdir().unwrap();
+    let archive = tempdir().unwrap();
+    let receipt = archive.path().join("receipt.json");
+    let events = archive.path().join("events.jsonl");
+    write_remediation_receipt(&receipt);
+    let original = fs::read(&receipt).unwrap();
+    let journal = format!("{ARCHIVED_PLAN_EVENT}\n");
+    write_file(&events, &journal);
+
+    for (command, follow, expected) in [
+        ("inspect-receipt", false, "failed to write receipt output"),
+        ("inspect-events", false, "failed to write event output"),
+        ("inspect-events", true, "failed to write event output"),
+    ] {
+        for format in ["text", "json"] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let mut child = Command::new(assert_cmd::cargo::cargo_bin!("shipper-cli"))
+                .current_dir(outside.path())
+                .env("CARGO_REGISTRY_TOKEN", "inspection-sentinel")
+                .arg("--state-dir")
+                .arg(archive.path())
+                .args([command, "--quiet", "--format", format])
+                .args(follow.then_some("--follow"))
+                .stdout(writer)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // A swallowed error in follow mode would otherwise hang the suite.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{command} {format} follow={follow} did not stop on a closed pipe");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{command} {format}: {stderr}"
+            );
+            assert!(stderr.contains(expected), "{command} {format}: {stderr}");
+            assert!(!stderr.contains("panicked"), "{stderr}");
+            assert!(!stderr.contains("inspection-sentinel"));
+            assert_eq!(fs::read(&receipt).unwrap(), original);
+            assert_eq!(fs::read(&events).unwrap(), journal.as_bytes());
+            assert_eq!(fs::read_dir(archive.path()).unwrap().count(), 2);
+        }
+    }
 }
 
 #[test]
@@ -5131,8 +5254,36 @@ fn plan_max_attempts_zero_accepted() {
     assert!(output.status.success());
 }
 
+#[test]
+#[serial_test::serial]
+fn plan_retry_jitter_accepts_the_inclusive_endpoints() {
+    let td = tempdir().expect("tempdir");
+    create_workspace(td.path());
+    for value in ["0.0", "1.0"] {
+        shipper_cmd()
+            .current_dir(td.path())
+            .args(["plan", "--retry-jitter", value])
+            .assert()
+            .success();
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn plan_retry_jitter_is_checked_before_workspace_discovery() {
+    let td = tempdir().expect("tempdir");
+    shipper_cmd()
+        .current_dir(td.path())
+        .args(["plan", "--retry-jitter", "NaN"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("--retry-jitter must be between 0.0 and 1.0"));
+}
+
 /// Snapshot: error when --retry-jitter is out of range (> 1.0).
 #[test]
+#[serial_test::serial]
 fn plan_retry_jitter_out_of_range_snapshot() {
     let td = tempdir().expect("tempdir");
     create_workspace(td.path());
@@ -5144,9 +5295,13 @@ fn plan_retry_jitter_out_of_range_snapshot() {
         .output()
         .expect("failed to run");
 
-    // Capture whatever happens — plan may still succeed since jitter is only used at publish
+    assert!(!td.path().join("Cargo.lock").exists());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--retry-jitter"), "{stderr}");
+    assert!(stderr.contains("between 0.0 and 1.0"), "{stderr}");
     let combined = format!(
         "exit_code: {:?}\n--- stdout ---\n{}--- stderr ---\n{}",
         output.status.code(),
