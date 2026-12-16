@@ -30,7 +30,7 @@ The 13 publishable crates share one release version. The workspace also contains
 
 The [roadmap](../ROADMAP.md#nine-competencies-the-implementation-ledger) tracks nine competencies. These examples describe the development source. Check the [support tiers](status/SUPPORT_TIERS.md) for the scope of each claim.
 
-- **Prove** — Review the [ordered package versions and registry API base](architecture.md#plan). Check the matching [preflight verdict](preflight.md), then rehearse on the staging registry. Verify the source, archive and permission to publish separately.
+- **Prove** — Review the [ordered package versions and registry API base](architecture.md#plan). Check the matching [preflight verdict](preflight.md). Stop on `failed` or `not_proven` and review the gaps with the release owner. Even after a `proven` result, [rehearsal](how-to/rehearse-against-an-alt-registry.md) uploads real packages and requires separate staging approval. Verify the source, archive and publication approval independently.
 - **Survive** — Preserve the event journal, state and receipts together. Use [durable status](how-to/inspect-a-stalled-run.md) to assess an interruption before resuming.
 - **Reconcile** — Check exact versions against the registry after ambiguous Cargo outcomes. An inconclusive observation blocks automatic retry.
 - **Narrate** — structured retry/backoff events and live CLI narration so operators can see what the engine is waiting on and why.
