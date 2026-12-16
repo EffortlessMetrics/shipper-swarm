@@ -1145,7 +1145,23 @@ fn batch_publish_remembers_the_later_targets_retained_state() {
         if parallel {
             restored.arg("--parallel");
         }
-        restored.assert().success();
+        let result = restored
+            .assert()
+            .success()
+            .stderr(predicates::str::is_empty());
+        let reports = serde_json::Deserializer::from_slice(&result.get_output().stdout)
+            .into_iter::<Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("restored publish stream");
+        let [earlier, later] = reports.as_slice() else {
+            panic!("expected receipts for both restored targets");
+        };
+        let original: Value = serde_json::from_slice(&receipt).expect("retained receipt");
+        assert!(original["plan_id"].is_string());
+        assert_eq!(earlier["plan_id"], first["plan_id"]);
+        assert_eq!(later["plan_id"], original["plan_id"]);
+        assert_eq!(package_names(&earlier["receipt"]), ["common"]);
+        assert_eq!(package_names(&later["receipt"]), ["common", "private-only"]);
         public.assert_no_requests();
         private.assert_no_requests();
         assert_eq!(fs::read(fixture.root().join("cargo.log")).unwrap(), ledger);
