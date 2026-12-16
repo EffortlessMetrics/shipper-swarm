@@ -244,6 +244,19 @@ in the PR so future queue stewards can audit what was proven.
 
 ## Native archive and cleanup checks
 
+To test the verifier locally on Linux x64 or either supported macOS host,
+run the workflow fixtures with the release toolchain from the repository
+root. A newer toolchain override can trigger
+`Rust and Cargo toolchain evidence must match 1.95.0` before the verifier
+reaches the archive checks.
+
+```bash
+cargo +1.95.0 test --locked -p xtask --test release_binary_workflow
+```
+
+These tests use synthetic archives. The native jobs below check the built
+Shipper executables.
+
 After the candidate merges, fetch the current swarm main commit and tree.
 Run this once for the selected source. Use the intended version from the
 release plan.
