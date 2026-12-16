@@ -39,6 +39,31 @@ fn unreadable_later_target_blocks_the_batch_without_a_rehearsal_requirement() {
     assert!(batch.fixture.live_requests.load(Ordering::SeqCst) > 0);
 }
 
+#[test]
+#[serial]
+fn preflight_leads_with_the_unusable_state_directory() {
+    let f = RehearsalFixture::new();
+    fs::write(&f.state, b"preserve this file").unwrap();
+    for flag in [None, Some("--preflight-only")] {
+        let result = f
+            .live_command("preflight")
+            .args(flag)
+            .timeout(Duration::from_secs(12))
+            .assert()
+            .code(1);
+        let out = result.get_output();
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8_lossy(&out.stderr);
+        let first = err.lines().next().unwrap_or_default();
+        assert!(first.contains("cannot resolve state directory"), "{err}");
+        assert!(first.contains(f.state.to_str().unwrap()), "{err}");
+        assert!(!err.contains("--preflight-only"), "{err}");
+        assert_eq!(fs::read(&f.state).unwrap(), b"preserve this file");
+    }
+    assert_eq!(f.live_requests.load(Ordering::SeqCst), 0);
+    assert!(!f.calls.exists());
+}
+
 #[cfg(unix)]
 #[test]
 #[serial]
@@ -69,6 +94,11 @@ fn broken_evidence_is_never_fresh_and_the_link_is_preserved() {
                 String::from_utf8_lossy(&out.stderr).contains(name),
                 "{action}: {out:?}"
             );
+            if action == "preflight" {
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(err.contains("use --preflight-only"), "{err}");
+                assert!(!err.contains("Common blockers to check"), "{err}");
+            }
             if matches!(action, "resume" | "publish") {
                 let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
                 assert_eq!(report["category"], "state_conflict");
@@ -180,7 +210,7 @@ fn missing_ancestor_never_recommends_starting_a_fresh_run() {
             assert!(
                 !err.contains("nothing to resume")
                     && !err.contains("no_state")
-                    && !err.contains("use --preflight-only"),
+                    && !err.contains("--preflight-only"),
                 "{err}"
             );
             assert_eq!(fs::read_link(&link).unwrap(), missing);
