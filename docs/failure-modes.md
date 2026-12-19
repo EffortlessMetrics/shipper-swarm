@@ -772,7 +772,9 @@ rejects `--registries` and `--all-registries`.
 Only clean evidence after the run is settled and you have archived the
 entire state directory. Choose one of these alternatives. Both delete
 the event journal, preflight logs and resumable state in the selected
-directory and its immediate registry directories. Guard files and
+directory and its immediate registry directories. If `rehearsal.json`
+exists, cleanup moves it to `rehearsal-*.previous.json` for inspection.
+That archive cannot satisfy a rehearsal requirement. Guard files and
 sparse-index data remain.
 
 - `shipper clean --keep-receipt` retains `receipt.json` and `reconciliation.json`.

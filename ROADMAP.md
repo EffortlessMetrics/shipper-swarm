@@ -58,9 +58,11 @@ The active release sequence is explicit:
 ### Current 0.5.0 preparation
 
 [Public PR #507](https://github.com/EffortlessMetrics/shipper/pull/507)
-promoted an earlier candidate. Preparation reopened for a successor.
-The [change ledger](docs/release/0.5.0-change-ledger.md#subsequent-05-qualification-changes)
-records the additional work. Keep 0.5.0 undated until the
+promoted the December candidate. The
+[change ledger](docs/release/0.5.0-change-ledger.md#subsequent-05-qualification-changes)
+describes the changes that went into it. Follow
+[swarm #603](https://github.com/EffortlessMetrics/shipper-swarm/issues/603)
+for the successor's review and test results. Keep 0.5.0 undated until the
 [release identity handoff](https://github.com/EffortlessMetrics/shipper/issues/478).
 Source promotion alone gives no permission to publish.
 

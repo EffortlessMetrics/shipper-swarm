@@ -82,14 +82,20 @@ fn local_examples_stop_at_standalone_preflight() {
 fn troubleshooting_shell_examples_only_run_diagnostics() {
     for path in ["docs/failure-modes.md", "docs/readiness.md"] {
         let guide = read_guide(path);
-        for block in guide.split("```").skip(1).step_by(2) {
-            let mut lines = block.lines();
-            if !matches!(lines.next(), Some("sh" | "shell" | "bash" | "console")) {
+        let mut guide_lines = guide.lines().map(str::trim);
+        let mut checked = 0;
+        while let Some(line) = guide_lines.next() {
+            let Some(fence) = ["```", "~~~"].into_iter().find(|f| line.starts_with(f)) else {
+                continue;
+            };
+            let lines: Vec<_> = guide_lines.by_ref().take_while(|s| *s != fence).collect();
+            // Only the known data examples are exempt. A missing or edited
+            // language label must not hide a new command from this check.
+            if matches!(line[fence.len()..].trim(), "toml" | "json" | "jsonl") {
                 continue;
             }
             // Accept the readiness guide's complete read-only pipeline.
             // A command appended to either side must fail this check.
-            let lines = lines.map(str::trim).collect::<Vec<_>>();
             if lines
                 == [
                     "set -o pipefail",
@@ -97,6 +103,7 @@ fn troubleshooting_shell_examples_only_run_diagnostics() {
                     r#"jq -c 'select(.package == "my-core@0.3.0") | {timestamp, event_type}'"#,
                 ]
             {
+                checked += 1;
                 continue;
             }
             for line in lines {
@@ -118,7 +125,9 @@ fn troubleshooting_shell_examples_only_run_diagnostics() {
                     ),
                     "{path}: expected an inspection command, got {command:?}"
                 );
+                checked += 1;
             }
         }
+        assert!(checked > 0, "{path}: expected an inspection block");
     }
 }

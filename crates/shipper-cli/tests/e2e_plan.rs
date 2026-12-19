@@ -12,8 +12,13 @@ fn write_file(path: &Path, content: &str) {
     fs::write(path, content).expect("write");
 }
 
-fn shipper_cmd() -> Command {
-    Command::new(assert_cmd::cargo::cargo_bin!("shipper-cli"))
+fn shipper_cmd(root: &Path) -> Command {
+    // Even local-only metadata takes Cargo's package cache lock.
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("shipper-cli"));
+    command
+        .env("CARGO_HOME", root.join("cargo-home"))
+        .env("CARGO_NET_OFFLINE", "true");
+    command
 }
 
 /// Create a simple workspace with a single crate.
@@ -101,7 +106,7 @@ fn plan_simple_workspace() {
     let td = tempdir().expect("tempdir");
     create_simple_workspace(td.path());
 
-    shipper_cmd()
+    shipper_cmd(td.path())
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("plan")
@@ -116,7 +121,7 @@ fn plan_package_filter() {
     let td = tempdir().expect("tempdir");
     create_multi_crate_workspace(td.path());
 
-    shipper_cmd()
+    shipper_cmd(td.path())
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("--package")
@@ -134,12 +139,15 @@ fn plan_non_workspace_directory_fails() {
     // Write a plain file, not a Cargo.toml
     write_file(&td.path().join("README.md"), "not a workspace");
 
-    shipper_cmd()
+    shipper_cmd(td.path())
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("plan")
         .assert()
-        .failure();
+        .code(1)
+        .stdout("")
+        .stderr(contains("verify `--manifest-path`"))
+        .stderr(contains("does not exist"));
 }
 
 #[test]
@@ -148,7 +156,7 @@ fn plan_explicit_manifest_path() {
     let nested = td.path().join("nested").join("project");
     create_simple_workspace(&nested);
 
-    shipper_cmd()
+    shipper_cmd(td.path())
         .arg("--manifest-path")
         .arg(nested.join("Cargo.toml"))
         .arg("plan")
@@ -162,8 +170,8 @@ fn plan_output_is_deterministic() {
     let td = tempdir().expect("tempdir");
     create_multi_crate_workspace(td.path());
 
-    let run = |cmd: &mut Command| -> String {
-        let output = cmd
+    let run = || -> String {
+        let output = shipper_cmd(td.path())
             .arg("--manifest-path")
             .arg(td.path().join("Cargo.toml"))
             .arg("plan")
@@ -175,8 +183,8 @@ fn plan_output_is_deterministic() {
         String::from_utf8(output).expect("utf8")
     };
 
-    let first = run(&mut shipper_cmd());
-    let second = run(&mut shipper_cmd());
+    let first = run();
+    let second = run();
 
     assert_eq!(first, second);
     let expected = format!("plan_id: {THREE_CRATE_PLAN}");
@@ -193,9 +201,8 @@ const THREE_CRATE_PLAN: &str = "f50f53d98fbd6f2bb7b4a3bbb9e0abf353d277d4c3e6766e
 #[test]
 fn plan_id_tracks_the_api_and_ordered_versions_but_cannot_prove_source_identity() {
     let plan = |root: &Path, api: &str| -> serde_json::Value {
-        let output = shipper_cmd()
+        let output = shipper_cmd(root)
             .current_dir(root)
-            .env("CARGO_NET_OFFLINE", "true")
             .args(["--api-base", api, "plan", "--format", "json"])
             .assert()
             .success()
@@ -274,7 +281,7 @@ fn plan_respects_dependency_ordering() {
     let td = tempdir().expect("tempdir");
     create_multi_crate_workspace(td.path());
 
-    let output = shipper_cmd()
+    let output = shipper_cmd(td.path())
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("plan")
@@ -327,21 +334,19 @@ fn plan_package_filter_unknown_package() {
     let td = tempdir().expect("tempdir");
     create_simple_workspace(td.path());
 
-    // Requesting a package that doesn't exist should produce an empty plan or error
-    let output = shipper_cmd()
+    shipper_cmd(td.path())
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("--package")
         .arg("nonexistent-pkg")
         .arg("plan")
         .assert()
-        .get_output()
-        .stdout
-        .clone();
-
-    let stdout = String::from_utf8(output).expect("utf8");
-    // Should NOT contain the real package
-    assert!(!stdout.contains("alpha@0.1.0"));
+        .code(1)
+        .stdout("")
+        .stderr(contains(
+            "selected package not found or not publishable: nonexistent-pkg",
+        ))
+        .stderr(contains("run `shipper plan` without `--package`"));
 }
 
 #[test]
@@ -349,7 +354,7 @@ fn plan_multi_package_filter() {
     let td = tempdir().expect("tempdir");
     create_multi_crate_workspace(td.path());
 
-    shipper_cmd()
+    shipper_cmd(td.path())
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("--package")
@@ -368,7 +373,7 @@ fn plan_shows_all_workspace_members() {
     let td = tempdir().expect("tempdir");
     create_multi_crate_workspace(td.path());
 
-    shipper_cmd()
+    shipper_cmd(td.path())
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("plan")
