@@ -1139,15 +1139,14 @@ pub enum ReconciliationOperatorAction {
 /// # Example
 ///
 /// ```
-/// use std::time::SystemTime;
-/// use shipper_types::{PackageProgress, PackageState};
+/// use shipper_types::{PackageProgress, PackageState, Timestamp};
 ///
 /// let progress = PackageProgress {
 ///     name: "my-crate".to_string(),
 ///     version: "1.2.3".to_string(),
 ///     attempts: 2,
 ///     state: PackageState::Pending,
-///     last_updated_at: SystemTime::now().into(),
+///     last_updated_at: Timestamp::now(),
 /// };
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1204,15 +1203,14 @@ pub struct AttemptDetail {
 /// # Example
 ///
 /// ```
-/// use std::time::SystemTime;
-/// use shipper_types::{ExecutionState, Registry};
+/// use shipper_types::{ExecutionState, Registry, Timestamp};
 ///
 /// let state = ExecutionState {
 ///     state_version: "shipper.state.v1".to_string(),
 ///     plan_id: "abc123".to_string(),
 ///     registry: Registry::crates_io(),
-///     created_at: SystemTime::now().into(),
-///     updated_at: SystemTime::now().into(),
+///     created_at: Timestamp::now(),
+///     updated_at: Timestamp::now(),
 ///     attempt_history: Vec::new(),
 ///     packages: std::collections::BTreeMap::new(),
 /// };
@@ -1257,10 +1255,9 @@ pub struct ExecutionState {
 /// # Example
 ///
 /// ```
-/// use std::time::SystemTime;
-/// use shipper_types::{PackageReceipt, PackageState, PackageEvidence};
+/// use shipper_types::{PackageEvidence, PackageReceipt, PackageState, Timestamp};
 ///
-/// let observed = SystemTime::now().into();
+/// let observed = Timestamp::now();
 /// let receipt = PackageReceipt {
 ///     name: "my-crate".to_string(),
 ///     version: "1.2.3".to_string(),
@@ -1338,8 +1335,8 @@ type EvidenceMillis = serde_with::As<serde_with::DurationMilliSeconds<u64>>;
 /// # Example
 ///
 /// ```
-/// use std::time::{Duration, SystemTime};
-/// use shipper_types::AttemptEvidence;
+/// use std::time::Duration;
+/// use shipper_types::{AttemptEvidence, Timestamp};
 ///
 /// let evidence = AttemptEvidence {
 ///     attempt_number: 1,
@@ -1347,7 +1344,7 @@ type EvidenceMillis = serde_with::As<serde_with::DurationMilliSeconds<u64>>;
 ///     exit_code: 0,
 ///     stdout_tail: "Uploading my-crate v1.2.3".to_string(),
 ///     stderr_tail: "".to_string(),
-///     timestamp: SystemTime::now().into(),
+///     timestamp: Timestamp::now(),
 ///     duration: Duration::from_secs(5),
 /// };
 /// ```
@@ -1371,13 +1368,13 @@ pub struct AttemptEvidence {
 /// # Example
 ///
 /// ```
-/// use std::time::{Duration, SystemTime};
-/// use shipper_types::ReadinessEvidence;
+/// use std::time::Duration;
+/// use shipper_types::{ReadinessEvidence, Timestamp};
 ///
 /// let evidence = ReadinessEvidence {
 ///     attempt: 1,
 ///     visible: true,
-///     timestamp: SystemTime::now().into(),
+///     timestamp: Timestamp::now(),
 ///     delay_before: Duration::from_secs(2),
 /// };
 /// ```
@@ -1531,11 +1528,10 @@ pub struct Receipt {
 /// # Example
 ///
 /// ```
-/// use std::time::SystemTime;
-/// use shipper_types::{PublishEvent, EventType};
+/// use shipper_types::{EventType, PublishEvent, Timestamp};
 ///
 /// let event = PublishEvent {
-///     timestamp: SystemTime::now().into(),
+///     timestamp: Timestamp::now(),
 ///     event_type: EventType::ExecutionStarted,
 ///     package: "all".to_string(),
 /// };
@@ -2058,8 +2054,7 @@ impl PreflightCheckStatus {
 /// # Example
 ///
 /// ```
-/// use std::time::SystemTime;
-/// use shipper_types::{PreflightReport, Finishability, PreflightPackage, PreflightCheckStatus};
+/// use shipper_types::{Finishability, PreflightCheckStatus, PreflightPackage, PreflightReport, Timestamp};
 ///
 /// let report = PreflightReport {
 ///     plan_id: "abc123".to_string(),
@@ -2079,7 +2074,7 @@ impl PreflightCheckStatus {
 ///             dry_run_output: None,
 ///         },
 ///     ],
-///     timestamp: SystemTime::now().into(),
+///     timestamp: Timestamp::now(),
 ///     estimated_publish_duration: None,
 ///     dry_run_output: None,
 /// };
