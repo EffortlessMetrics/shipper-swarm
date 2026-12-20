@@ -2692,83 +2692,53 @@ fn read_workflow_content(workspace_root: &Path, rel: &str) -> Result<String> {
 
 /// Position-aware command detection inside `run:` blocks only.
 ///
-/// The previous implementation grep-matched the whole YAML for known
-/// command tokens, which produced false positives where a command name
-/// appears as a cargo build target (`-p shipper`), an action ref
-/// (`taiki-e/install-action`), or in a step `name:` line. This refined
-/// scanner:
-///
-/// 1. Walks the YAML by indentation and picks out content under
-///    `run:` keys — both inline (`run: cargo build`) and block scalars
-///    (`run: |` followed by indented lines).
-/// 2. Splits each run-block's content by shell statement separators
-///    (newline, `;`, `&&`, `||`, `|`).
-/// 3. Looks at the **first word** of each segment. Only that first
-///    word can be a command in shell semantics; subsequent tokens are
-///    arguments.
-/// 4. Strips leading redirections and environment-variable assignments
-///    (`FOO=bar cmd ...` ⇒ `cmd`).
-///
-/// `cargo build -p shipper` now flags `cargo` and nothing else.
-/// `sudo apt-get install -y gcc` flags `sudo`.
-/// `mkdir -p /tmp/x` flags `mkdir`.
+/// Match the first command token of each shell segment, leaving step
+/// names, actions and arguments such as `cargo build -p shipper` alone.
+/// This is an indentation-based heuristic for ordinary workflow steps.
 fn detect_commands_in_runs(yaml_text: &str, vocabulary: &[&str]) -> Vec<String> {
     let mut found: BTreeSet<String> = BTreeSet::new();
     let vocab: BTreeSet<&str> = vocabulary.iter().copied().collect();
 
-    let mut buffer = String::new();
-    let mut in_run_block = false;
-    let mut run_indent: usize = 0;
-
+    let mut run_indent = None;
     for line in yaml_text.lines() {
-        let indent = line.len() - line.trim_start().len();
         let trimmed = line.trim_start();
-
-        // If we're inside a run block and the next line's indentation
-        // returns to or below the run's `run:` key indent, the block ends.
-        if in_run_block && !trimmed.is_empty() && indent <= run_indent {
-            scan_run_content(&buffer, &vocab, &mut found);
-            buffer.clear();
-            in_run_block = false;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("run:") {
-            // Flush any prior unterminated block (defensive).
-            if in_run_block {
-                scan_run_content(&buffer, &vocab, &mut found);
-                buffer.clear();
-            }
-            in_run_block = true;
-            run_indent = indent;
-            let value = rest.trim();
-            // Block-scalar markers: `|`, `>`, `|-`, `>-`, `|+`, `>+`.
-            if !value.is_empty() && !matches!(value, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
-                buffer.push_str(value);
-                buffer.push('\n');
-            }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
 
-        if in_run_block {
-            // Skip blank lines (don't end the block; YAML allows them inside).
-            if !trimmed.is_empty() {
-                buffer.push_str(trimmed);
-                buffer.push('\n');
+        if let Some(parent) = run_indent {
+            if line.len() - trimmed.len() > parent {
+                scan_run_content(trimmed, &vocab, &mut found);
+                continue;
             }
+            run_indent = None;
         }
-    }
-    if in_run_block && !buffer.is_empty() {
-        scan_run_content(&buffer, &vocab, &mut found);
+
+        // A step can start with `- run:`. Use the key's column, not the
+        // dash, so siblings such as `name:` and `shell:` end the script.
+        let key = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start();
+        let Some(rest) = key.strip_prefix("run:") else {
+            continue;
+        };
+        run_indent = Some(line.len() - key.len());
+        let value = strip_yaml_inline_comment(rest).trim();
+        if value.is_empty() || is_yaml_block_scalar(value) {
+            continue;
+        }
+
+        // Remove the YAML scalar's outer quotes, keeping shell arguments.
+        let command = ['\'', '"']
+            .into_iter()
+            .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
+            .unwrap_or(value);
+        scan_run_content(command, &vocab, &mut found);
     }
 
     found.into_iter().collect()
 }
 
 fn scan_run_content(content: &str, vocab: &BTreeSet<&str>, found: &mut BTreeSet<String>) {
-    // Split by shell separators. We don't try to honor quoted strings;
-    // false-negatives there are acceptable (an attacker hiding a command
-    // inside quoted strings would also need to break out of them, and the
-    // policy stack assumes review).
+    // Shell quoting and expansion still require source review.
     let separators: &[char] = &['\n', ';', '|', '&'];
     for raw_segment in content.split(separators) {
         let segment = raw_segment.trim();
@@ -4475,6 +4445,27 @@ review_after = "2026-11-06"
     }
 
     #[test]
+    fn process_scan_handles_run_as_the_first_step_key() {
+        let workflow = r#"
+jobs:
+  smoke:
+    steps:
+      - run: docker --version
+        name: npm
+      - run: |-
+          FOO=1 cargo build -p shipper && curl https://example.org
+        shell: bash
+      - name: node
+        run: 'python3 check.py'
+      - run: "jq --version" # validate the helper
+"#;
+        assert_eq!(
+            detect_commands_in_runs(workflow, KNOWN_COMMANDS),
+            ["cargo", "curl", "docker", "jq", "python3"]
+        );
+    }
+
+    #[test]
     fn endpoint_grants_extend_only_to_descendants() {
         let allowed = BTreeSet::from(["api.example.org".to_string()]);
         assert!(endpoint_covered("api.example.org", &allowed));
@@ -4659,6 +4650,13 @@ network_policy = "ci"
                         .expect("read adapter report"),
                 )
                 .expect("parse adapter report");
+                if case.name == "valid" {
+                    let expected = match kind {
+                        ProfileKind::Process => serde_json::json!(["cargo", "curl"]),
+                        ProfileKind::Network => serde_json::json!(["crates.io"]),
+                    };
+                    assert_eq!(report["workflows"][0]["detected"], expected);
+                }
                 assert_eq!(report["summary"]["missing_fields"], case.missing);
                 assert_eq!(report["summary"]["invalid_profiles"], case.invalid);
                 assert_eq!(report["summary"]["stale"], case.stale);
