@@ -213,6 +213,25 @@ fn missing_metadata_reservation_still_excludes_claimers_and_force() {
 
 #[test]
 #[serial_test::serial]
+fn active_lock_reports_the_retained_utc_time_without_rewriting_metadata() {
+    let directory = tempdir().unwrap();
+    let path = lock_path(directory.path(), None);
+    let owner = LockFile::acquire(directory.path(), None).unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&bytes(&path)).unwrap();
+    for fraction in ["", ".100", ".001200", ".000001200"] {
+        record["acquired_at"] = format!("2026-04-01T10:30:00{fraction}+02:00").into();
+        let retained = serde_json::to_vec(&record).unwrap();
+        fs::write(&path, &retained).unwrap();
+        let error = LockFile::acquire(directory.path(), None).unwrap_err();
+        let expected = format!("since 2026-04-01 08:30:00{fraction} UTC");
+        assert!(error.to_string().contains(&expected), "{error}");
+        assert_eq!(bytes(&path), retained);
+    }
+    owner.release().unwrap();
+}
+
+#[test]
+#[serial_test::serial]
 fn live_os_ownership_ignores_old_and_future_metadata_even_with_force() {
     let directory = tempdir().unwrap();
     let path = lock_path(directory.path(), None);

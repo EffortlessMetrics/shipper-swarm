@@ -83,7 +83,7 @@ impl OsGuard {
                         path.display(),
                         info.pid,
                         info.hostname,
-                        info.acquired_at,
+                        lock_time(info.acquired_at),
                         info.plan_id
                     );
                 }
@@ -607,12 +607,24 @@ fn local_hostname() -> String {
     gethostname::gethostname().to_string_lossy().into_owned()
 }
 
+// Keep the operator-facing UTC spelling, including subsecond precision,
+// separate from the RFC 3339 value stored in the lock file.
+fn lock_time(at: Timestamp) -> String {
+    let format = match at.subsec_nanosecond() {
+        0 => "%F %T UTC",
+        n if n % 1_000_000 == 0 => "%F %T%.3f UTC",
+        n if n % 1_000 == 0 => "%F %T%.6f UTC",
+        _ => "%F %T%.9f UTC",
+    };
+    at.strftime(format).to_string()
+}
+
 fn held_record_error(info: &LockInfo) -> anyhow::Error {
     anyhow::anyhow!(
         "lock already held by pid {} on {} since {} (plan_id: {:?})",
         info.pid,
         info.hostname,
-        info.acquired_at,
+        lock_time(info.acquired_at),
         info.plan_id
     )
 }
