@@ -80,7 +80,9 @@ The package check uses a fresh directory under `runner.temp` for each
 attempt. It verifies the archives with versioned dependencies. The full
 suite's `cargo install --path` check exercises the local source installation.
 Debug symbols and incremental state are disabled in the hosted Rust and
-broad CI build caches. Debug assertions stay enabled for tests.
+broad CI build caches. Debug assertions stay enabled for tests. The required
+Rust cache key includes the toolchain, workflow and lockfiles so changes to
+the build profile can save a new cache even when dependencies stay fixed.
 
 Run `cargo test -p xtask --locked --test routed_draft_admission` to check
 the event filters, toolchain, commands and failure cases for the required job.

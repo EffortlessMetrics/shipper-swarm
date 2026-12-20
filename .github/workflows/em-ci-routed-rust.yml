@@ -63,8 +63,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-routed-rust-small-github-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-routed-rust-small-github-
+          # An exact cache hit is immutable. Changes to the profile or commands
+          # must be able to save a fresh build even with unchanged lockfiles.
+          key: hosted-rust-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock', '.github/workflows/em-ci-routed-rust.yml') }}
+          restore-keys: hosted-rust-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
 
       - name: Verify active Rust and Cargo
         shell: bash
