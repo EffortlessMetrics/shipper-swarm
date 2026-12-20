@@ -18,6 +18,10 @@ FORBIDDEN = {
     "plan": ("engine",),
 }
 NATIVE_RUNNERS = {"ubuntu-24.04", "macos-15-intel", "macos-15", "windows-2025"}
+# Match mapping keys rather than arbitrary mentions in a name or command.
+RUNNER_KEY = re.compile(r"""^\s*(?:-\s+)?["']?(runs-on|runner)["']?\s*:""")
+FLOW_MAP = re.compile(r"""^\s*(?:-\s*)?(?:["']?[\w-]+["']?\s*:\s*)?\{""")
+FLOW_RUNS_ON = re.compile(r"""[,{]\s*["']?runs-on["']?\s*:""")
 
 
 def declaration_line(line):
@@ -40,7 +44,18 @@ def runner_problems(name, text):
     lines = [declaration_line(line) for line in text.splitlines()]
     job_start = 0
     runners = set()
+    matrix_indent = None
+    labels_indent = None
     for index, line in enumerate(lines):
+        if not line:
+            continue
+        indent = len(line) - len(line.lstrip())
+        if matrix_indent is not None and indent <= matrix_indent:
+            matrix_indent = None
+        if labels_indent is not None and indent <= labels_indent:
+            labels_indent = None
+        if line.strip() == "matrix:":
+            matrix_indent = indent
         if re.match(r"^  [\w-]+:$", line):
             job_start = index
         if release and line.startswith("    runs-on:"):
@@ -56,20 +71,34 @@ def runner_problems(name, text):
                 continue
 
         # Only the two native build matrices may select a runner indirectly.
-        if re.search(r"""(?:^|[\s,{])["']?runs-on["']?\s*:""", line):
+        if FLOW_MAP.match(line) and FLOW_RUNS_ON.search(line):
+            yield index + 1, "use an explicit hosted runs-on declaration"
+            continue
+        key = RUNNER_KEY.match(line)
+        if key and key[1] == "runs-on":
             if line == "    runs-on: ubuntu-24.04":
                 continue
             if (native or release) and line == "    runs-on: ${{ matrix.runner }}":
                 continue
             yield index + 1, "expected a GitHub-hosted runner"
-        elif re.search(r"""(?:^|[\s,{])["']?runner["']?\s*:""", line):
+        elif key and matrix_indent is not None:
             value = line.removeprefix("            runner: ")
             if (native or release) and value in NATIVE_RUNNERS:
                 runners.add(value)
             else:
                 yield index + 1, "unapproved matrix runner"
-        elif not release and re.search(r"(?<![\w-])self-hosted(?![\w-])", line, re.I):
-            yield index + 1, "self-hosted capacity is not a development route"
+        elif matrix_indent is not None and not release:
+            # Also catch literal matrix label lists before a job consumes them.
+            labels = re.match(r"""^\s*(?:-\s+)?["']?labels["']?\s*:\s*(.*)""", line)
+            if labels:
+                labels_indent = indent if not labels[1] else None
+                value = labels[1]
+            elif labels_indent is not None and line.lstrip().startswith("- "):
+                value = line.strip()[2:]
+            else:
+                continue
+            if re.search(r"(?<![\w-])self-hosted(?![\w-])", value, re.I):
+                yield index + 1, "self-hosted capacity is not a development route"
     if native and runners != NATIVE_RUNNERS:
         yield 1, "incomplete native runner matrix"
 
@@ -119,12 +148,28 @@ def test():
             probe.write_text(f"jobs:\n  probe:\n    runs-on: {runner}\n", encoding="utf-8")
             if bool(check(root, "runners")[1]) != expected:
                 raise AssertionError(runner)
+        hosted = """jobs:
+  probe:
+    name: Check self-hosted runner policy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 'Explain {runs-on: self-hosted}'
+        run: echo 'runner: self-hosted'
+"""
+        probe.write_text(hosted, encoding="utf-8")
+        if check(root, "runners")[1]:
+            raise AssertionError("display or shell text treated as runner configuration")
         probe.write_text("matrix:\n  labels:\n    - self-hosted\n    - linux\n    - x64\n", encoding="utf-8")
         if not check(root, "runners")[1]:
             raise AssertionError("bare matrix block")
         for declaration, expected in (
+            ("matrix:\n  include:\n    - runner: self-hosted", True),
             ("probe: {runs-on: [self-hosted, linux, x64], steps: [{run: 'echo test'}]}", True),
             ("- runs-on: [self-hosted, linux, x64]", True),
+            ("name: {runs-on: self-hosted, steps: []}", True),
+            ("matrix:\n  labels: [self-hosted, linux, x64]", True),
+            ("matrix:\n  labels:\n    - linux\n    - 'self-hosted'", True),
+            ("matrix:\n  labels: [ubuntu-24.04]\n  name: Check self-hosted", False),
             ("- runs-on:\n    - self-hosted\n    - linux\n    - x64\n  name: rust-large", True),
             ("probe: {name: 'CI #1', runs-on: [self-hosted, linux, x64]}", True),
             ("runs-on:\n  - self-hosted\n  - linux\n  - x64 # rust-large", True),
@@ -145,7 +190,7 @@ def test():
             ("release.yml", valid.replace("em-ci-small", "other")),
             ("release.yml", valid.replace("EffortlessMetrics/shipper", "EffortlessMetrics/shipper-swarm")),
             ("release.yml", valid.replace(scoped, "    runs-on: self-hosted\n")),
-            ("native-candidate.yml", "            runner: ${{ inputs.host }}"),
+            ("native-candidate.yml", "      matrix:\n            runner: ${{ inputs.host }}"),
         ]:
             if not list(runner_problems(name, changed)):
                 raise AssertionError((name, changed))
