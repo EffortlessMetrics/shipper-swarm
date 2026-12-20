@@ -279,3 +279,25 @@ fn unsupported_or_incomplete_baselines_are_never_rewritten() {
         }
     }
 }
+
+#[test]
+#[serial]
+fn fixtures_leave_the_callers_object_store_untouched() {
+    // Run an existing fixture in a child so no other test inherits the override.
+    let caller = tempfile::tempdir().unwrap();
+    let case = "tracked_crate_roots_and_nested_modules_reach_both_modes";
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case])
+        .env("GIT_OBJECT_DIRECTORY", caller.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(case),
+        "{out:?}"
+    );
+    assert!(
+        fs::read_dir(caller.path()).unwrap().next().is_none(),
+        "fixture wrote to the caller's object store"
+    );
+}
