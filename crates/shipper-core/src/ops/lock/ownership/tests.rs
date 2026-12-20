@@ -2,7 +2,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
-use chrono::TimeZone;
 use tempfile::tempdir;
 
 use super::*;
@@ -221,7 +220,8 @@ fn live_os_ownership_ignores_old_and_future_metadata_even_with_force() {
     for offset in [-365, 365] {
         let mut record: serde_json::Value = serde_json::from_slice(&bytes(&path)).unwrap();
         record["acquired_at"] =
-            serde_json::to_value(Utc::now() + chrono::Duration::days(offset)).unwrap();
+            serde_json::to_value(Timestamp::now() + jiff::SignedDuration::from_hours(24 * offset))
+                .unwrap();
         let retained = serde_json::to_vec(&record).unwrap();
         fs::write(&path, &retained).unwrap();
         for force in [false, true] {
@@ -251,7 +251,8 @@ fn known_protocol_orphan_is_recoverable_without_relying_on_age_or_pid() {
         let mut record: serde_json::Value = serde_json::from_slice(&bytes(&path)).unwrap();
         owner.release().unwrap();
         record["acquired_at"] =
-            serde_json::to_value(Utc::now() + chrono::Duration::days(offset)).unwrap();
+            serde_json::to_value(Timestamp::now() + jiff::SignedDuration::from_hours(24 * offset))
+                .unwrap();
         fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
         assert!(
             LockFile::acquire(directory.path(), None).is_err(),
@@ -328,7 +329,8 @@ fn positively_live_legacy_holder_is_not_overridden_even_by_force() {
     record.as_object_mut().unwrap().remove("ownership");
     for offset in [-365, 365] {
         record["acquired_at"] =
-            serde_json::to_value(Utc::now() + chrono::Duration::days(offset)).unwrap();
+            serde_json::to_value(Timestamp::now() + jiff::SignedDuration::from_hours(24 * offset))
+                .unwrap();
         let retained = serde_json::to_vec(&record).unwrap();
         fs::write(&path, &retained).unwrap();
         for force in [false, true] {
@@ -355,7 +357,9 @@ fn malformed_ownership_extension_cannot_hide_a_positively_live_legacy_holder() {
     let owner = LockFile::acquire(directory.path(), None).unwrap();
     let mut record: serde_json::Value = serde_json::from_slice(&bytes(&path)).unwrap();
     owner.release().unwrap();
-    record["acquired_at"] = serde_json::to_value(Utc::now() - chrono::Duration::days(365)).unwrap();
+    record["acquired_at"] =
+        serde_json::to_value(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 365))
+            .unwrap();
     let mut encodings = vec![duplicate_ownership(&record)];
     for extension in [
         serde_json::json!({"protocol": 99}),
@@ -392,7 +396,8 @@ fn malformed_ownership_extension_with_absent_or_unknown_holder_requires_force() 
         let mut record = original.clone();
         record["pid"] = serde_json::Value::from(u32::MAX);
         record["acquired_at"] =
-            serde_json::to_value(Utc::now() - chrono::Duration::days(365)).unwrap();
+            serde_json::to_value(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 365))
+                .unwrap();
         record["ownership"] = serde_json::json!({"protocol": 99});
         if !known_absent {
             record.as_object_mut().unwrap().remove("process_identity");
@@ -461,7 +466,8 @@ fn legacy_recovery_requires_local_scope_and_positive_absence() {
     owner.release().unwrap();
     record.as_object_mut().unwrap().remove("ownership");
     record["pid"] = serde_json::Value::from(u32::MAX);
-    record["acquired_at"] = serde_json::to_value(Utc::now() - chrono::Duration::hours(2)).unwrap();
+    record["acquired_at"] =
+        serde_json::to_value(Timestamp::now() - jiff::SignedDuration::from_hours(2)).unwrap();
     let mut foreign_scope = record.clone();
     foreign_scope["process_identity"]["pid_namespace"] =
         serde_json::Value::String("different-scope".into());
@@ -476,7 +482,7 @@ fn legacy_recovery_requires_local_scope_and_positive_absence() {
 #[test]
 #[serial_test::serial]
 fn legacy_timeout_boundary_uses_nonnegative_age_strictly_greater_than_timeout() {
-    let now = Utc.with_ymd_and_hms(2026, 10, 28, 12, 0, 0).unwrap();
+    let now = "2026-10-28T12:00:00Z".parse::<Timestamp>().unwrap();
     let timeout = Duration::from_mins(1);
     for (offset, expected) in [
         (-61, true),
@@ -485,7 +491,7 @@ fn legacy_timeout_boundary_uses_nonnegative_age_strictly_greater_than_timeout() 
         (0, false),
         (61, false),
     ] {
-        let acquired = now + chrono::Duration::seconds(offset);
+        let acquired = now + jiff::SignedDuration::from_secs(offset);
         assert_eq!(
             recovery_allowed(Predecessor::AbsentLegacy, acquired, now, timeout, false),
             expected
@@ -514,7 +520,7 @@ fn legacy_timeout_boundary_uses_nonnegative_age_strictly_greater_than_timeout() 
     }
     assert!(!recovery_allowed(
         Predecessor::AbsentLegacy,
-        now - chrono::Duration::days(365),
+        now - jiff::SignedDuration::from_hours(24 * 365),
         now,
         Duration::MAX,
         false
