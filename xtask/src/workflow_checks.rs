@@ -2,22 +2,18 @@
 //!
 //! Three subcommands:
 //!
-//! - `cargo xtask check-workflow-surfaces`  — every `.github/workflows/*.yml`
+//! - `cargo xtask check-workflow-surfaces`  — each `.yml` or `.yaml` workflow
 //!   (and `.github/dependabot.yml`) must be receipted in
 //!   `policy/workflow-allowlist.toml`. Each entry must name a
 //!   `process_policy` and `network_policy` that exist in their respective
 //!   ledgers.
-//! - `cargo xtask check-process-policy`     — for each receipted workflow,
-//!   scan its file content for command names; flag commands present in any
-//!   other process profile but NOT in this workflow's declared profile.
-//! - `cargo xtask check-network-policy`     — for each receipted workflow,
-//!   scan its file content for `https?://<host>` URLs; flag hostnames not in
-//!   the declared network profile.
+//! - `cargo xtask check-process-policy` compares recognized command names
+//!   in workflow run blocks with each workflow's process profile.
+//! - `cargo xtask check-network-policy` checks literal HTTP(S) hostnames
+//!   against the workflow's allowed endpoints and their subdomains.
 //!
-//! All three accept `--mode advisory|blocking-allowlist|blocking-strict`.
-//! The user's spec for PR 8 says explicitly "start simple": these checks are
-//! grep-style heuristics, not full YAML/AST parsers. Advisory mode is the
-//! default and what CI runs (PR 10).
+//! These checks are static heuristics. CI runs them in blocking-allowlist
+//! mode. All modes require readable input, including advisory reports.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -266,7 +262,9 @@ pub fn check_workflow_surfaces(mode: Mode) -> Result<()> {
 
     // unreceipted / unused
     let entry_paths: BTreeSet<String> = entries.iter().filter_map(|e| e.path.clone()).collect();
-    let workflow_set: BTreeSet<&str> = workflows.iter().map(String::as_str).collect();
+    // Both guard checks must analyze the same bytes. Only read paths from
+    // the Git inventory, never arbitrary paths supplied by ledger entries.
+    let contents = workflow_contents(&workspace_root, &workflows)?;
 
     let unreceipted: Vec<String> = workflows
         .iter()
@@ -278,7 +276,7 @@ pub fn check_workflow_surfaces(mode: Mode) -> Result<()> {
         .filter_map(|e| {
             e.path
                 .as_ref()
-                .filter(|p| !workflow_set.contains(p.as_str()))
+                .filter(|p| !contents.contains_key(p.as_str()))
                 .cloned()
         })
         .collect();
@@ -361,8 +359,8 @@ pub fn check_workflow_surfaces(mode: Mode) -> Result<()> {
         }
     }
 
-    let repository_guard_violations = repository_guard_violations(&workspace_root, &entries);
-    let authority_violations = workflow_authority_violations(&workspace_root, &entries);
+    let repository_guard_violations = repository_guard_violations(&contents, &entries);
+    let authority_violations = workflow_authority_violations(&contents, &entries);
 
     // Reconcile every authority finding against the exact exception ledger.
     // `Date::MAX` as the fallback fails closed: with no readable date,
@@ -748,7 +746,7 @@ fn render_authority_exception_sections(out: &mut String, r: &WorkflowReport) {
 }
 
 fn repository_guard_violations(
-    workspace_root: &Path,
+    contents: &BTreeMap<&str, String>,
     entries: &[RawWorkflowEntry],
 ) -> Vec<RepositoryGuardViolation> {
     let mut violations = Vec::new();
@@ -770,8 +768,11 @@ fn repository_guard_violations(
             None => continue,
         };
 
-        let content = read_workflow_content(workspace_root, &path).unwrap_or_default();
-        let unguarded_jobs = workflow_jobs_missing_repository_guard(&content, &required_repository);
+        let Some(content) = contents.get(path.as_str()) else {
+            // A removed workflow is already reported as an unused entry.
+            continue;
+        };
+        let unguarded_jobs = workflow_jobs_missing_repository_guard(content, &required_repository);
         if unguarded_jobs.is_empty() {
             continue;
         }
@@ -808,7 +809,7 @@ struct PermissionScope {
 /// syntax validation remains actionlint's responsibility; this function owns
 /// only authority-bearing patterns that need a stable policy signal.
 fn workflow_authority_violations(
-    workspace_root: &Path,
+    contents: &BTreeMap<&str, String>,
     entries: &[RawWorkflowEntry],
 ) -> Vec<WorkflowAuthorityFinding> {
     let mut findings = Vec::new();
@@ -820,14 +821,14 @@ fn workflow_authority_violations(
         let Some(path) = entry.path.as_deref() else {
             continue;
         };
-        let Ok(content) = read_workflow_content(workspace_root, path) else {
+        let Some(content) = contents.get(path) else {
             continue;
         };
         findings.extend(analyze_workflow_authority(
             path,
             entry.kind.as_deref().unwrap_or("unknown"),
             entry.required_repository_guard.as_deref(),
-            &content,
+            content,
         ));
     }
 
@@ -2267,7 +2268,7 @@ fn check_process_policy_at(workspace_root: &Path, mode: Mode) -> Result<()> {
             .map(|p| p.allowed_processes.iter().cloned().collect())
             .unwrap_or_default();
 
-        let content = read_workflow_content(workspace_root, path).unwrap_or_default();
+        let content = read_workflow_content(workspace_root, path)?;
         let detected = detect_commands_in_runs(&content, KNOWN_COMMANDS);
         let unknown: Vec<String> = detected
             .iter()
@@ -2326,7 +2327,7 @@ fn check_network_policy_at(workspace_root: &Path, mode: Mode) -> Result<()> {
             .map(|p| p.allowed_endpoints.iter().cloned().collect())
             .unwrap_or_default();
 
-        let content = read_workflow_content(workspace_root, path).unwrap_or_default();
+        let content = read_workflow_content(workspace_root, path)?;
         let mut detected: BTreeSet<String> = BTreeSet::new();
         for caps in host_re.captures_iter(&content) {
             if let Some(host) = caps.get(1) {
@@ -2415,13 +2416,11 @@ fn finish_profile_scan(
 }
 
 fn endpoint_covered(host: &str, allowed: &BTreeSet<String>) -> bool {
-    // Exact match, or `host` is a subdomain of an allowed entry.
-    if allowed.contains(host) {
-        return true;
-    }
-    allowed.iter().any(|a| {
-        host == a || host.ends_with(&format!(".{}", a)) || a.ends_with(&format!(".{}", host))
-    })
+    allowed.contains(host)
+        || allowed.iter().any(|domain| {
+            host.strip_suffix(domain.as_str())
+                .is_some_and(|prefix| prefix.ends_with('.'))
+        })
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -2473,7 +2472,9 @@ fn tracked_workflow_files(workspace_root: &Path) -> Result<Vec<String>> {
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-        .filter(|p| p.starts_with(".github/workflows/") && p.ends_with(".yml"))
+        .filter(|p| {
+            p.starts_with(".github/workflows/") && (p.ends_with(".yml") || p.ends_with(".yaml"))
+        })
         .collect();
     paths.sort();
     Ok(paths)
@@ -2671,6 +2672,16 @@ fn referenced_profiles(
     live_workflow_entries(entries, workflows)
         .into_iter()
         .filter_map(|entry| nonblank(kind.reference(entry)).map(str::to_string))
+        .collect()
+}
+
+fn workflow_contents<'a>(
+    root: &Path,
+    workflows: &'a [String],
+) -> Result<BTreeMap<&'a str, String>> {
+    workflows
+        .iter()
+        .map(|path| Ok((path.as_str(), read_workflow_content(root, path)?)))
         .collect()
 }
 
@@ -4461,6 +4472,21 @@ review_after = "2026-11-06"
         let markdown = render_scan_md(&report);
         assert!(markdown.contains("**Stale profile** `ci`"));
         assert!(markdown.contains("**Orphan profile** `unused`"));
+    }
+
+    #[test]
+    fn endpoint_grants_extend_only_to_descendants() {
+        let allowed = BTreeSet::from(["api.example.org".to_string()]);
+        assert!(endpoint_covered("api.example.org", &allowed));
+        assert!(endpoint_covered("v1.api.example.org", &allowed));
+        for host in [
+            "example.org",
+            "other.example.org",
+            "notapi.example.org",
+            "api.example.org.invalid",
+        ] {
+            assert!(!endpoint_covered(host, &allowed), "{host}");
+        }
     }
 
     #[test]
