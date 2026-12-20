@@ -14,15 +14,21 @@ const CLEAN: &str = r#"{"schema_version":"1.0","entries":[]}"#;
 fn command(program: &str, root: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.current_dir(root);
-    // Never stage fixture files in an invoking Git hook's index.
-    for name in [
-        "GIT_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-    ] {
-        cmd.env_remove(name);
+    // Keep both fixture writes and xtask's Git reads local. A hook can
+    // redirect the index, object store or configuration independently.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(name);
+        }
     }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1").env(
+        "GIT_CONFIG_GLOBAL",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+    );
     cmd
 }
 
