@@ -1,7 +1,7 @@
 """Read the repository's static runner declarations and direct Rust layer imports.
 
-Workflow syntax belongs to actionlint. This check covers the literal label
-forms used here, not expression evaluation or arbitrary YAML. Likewise the
+Workflow syntax belongs to actionlint. This check admits the explicit hosted
+labels and native matrix used here. It does not evaluate expressions. Likewise the
 layer rule checks explicit use paths, not a complete Rust import graph.
 """
 import argparse
@@ -17,10 +17,7 @@ FORBIDDEN = {
     "state": ("engine", "plan"),
     "plan": ("engine",),
 }
-CAPACITY = {
-    "em-ci", "ci-nano", "policy-nano", "workflow-nano", "rust-tiny", "rust-medium",
-    "rust-large", "rust-16gb", "cx23", "cx33", "cx43", "cx53", "cpx42",
-}
+NATIVE_RUNNERS = {"ubuntu-24.04", "macos-15-intel", "macos-15", "windows-2025"}
 
 
 def declaration_line(line):
@@ -32,58 +29,49 @@ def declaration_line(line):
     return line.rstrip()
 
 
-def bare_runners(text):
-    """Report the literal forms checked by the runner policy."""
+def runner_problems(name, text):
+    """Keep development off private pools, including scoped and matrix routes.
+
+    Release jobs belong to the separate release authority. Retain the scoped
+    group requirement there and check the repository guard on each job.
+    """
+    release = name == "release.yml"
+    native = name == "native-candidate.yml"
     lines = [declaration_line(line) for line in text.splitlines()]
-    scoped_through = -1
+    job_start = 0
+    runners = set()
     for index, line in enumerate(lines):
-        # Check inline lists anywhere a key may appear, including flow
-        # mappings and matrix entries with more than one runs-on key.
-        if re.search(r"""(?:^|[\s,{])["']?runs-on["']?\s*:\s*\[[^\]]*\bself-hosted\b""", line, re.I):
-            yield index + 1
-            continue
-        match = re.match(r"""^(\s*(?:-\s+)?)["']?runs-on["']?\s*:\s*(.*)$""", line)
-        if not match:
-            if index <= scoped_through:
+        if re.match(r"^  [\w-]+:$", line):
+            job_start = index
+        if release and line.startswith("    runs-on:"):
+            guard = "    if: >-\n      github.repository == 'EffortlessMetrics/shipper' &&\n"
+            if guard not in "\n".join(lines[job_start:index]):
+                yield index + 1, "release job missing release-authority guard"
+            if line == "    runs-on:":
+                if lines[index + 1:index + 3] != [
+                    "      group: em-ci-small",
+                    "      labels: [self-hosted, linux, x64, em-ci, cx53, rust-large, trusted-pr]",
+                ]:
+                    yield index + 1, "unscoped release runner"
                 continue
-            # A literal label list can also be defined in a matrix and
-            # consumed through an expression. Preserve the block-list check.
-            first = re.match(r"""^(\s*)-\s+["']?self-hosted["']?$""", line)
-            if first:
-                labels = {"self-hosted"}
-                for item in lines[index + 1:]:
-                    if not item:
-                        continue
-                    if not item.startswith(first[1] + "- "):
-                        break
-                    labels.add(item.strip()[1:].strip(" '\""))
-                if {"linux", "x64"} <= labels and not labels & CAPACITY:
-                    yield index + 1
-            continue
-        prefix, value = match.groups()
-        # A list item such as "- runs-on:" has sibling keys aligned with
-        # the start of runs-on, not the start of the dash.
-        indent = " " * len(prefix)
-        # Bound the search to this declaration. An adjacent job cannot
-        # supply a missing capacity label.
-        nested = []
-        for offset, other in enumerate(lines[index + 1:], index + 1):
-            if not other:
+
+        # Only the two native build matrices may select a runner indirectly.
+        if re.search(r"""(?:^|[\s,{])["']?runs-on["']?\s*:""", line):
+            if line == "    runs-on: ubuntu-24.04":
                 continue
-            if not other.startswith(indent + " ") and not other.startswith(indent + "- "):
-                break
-            nested.append(other.strip())
-            scoped_through = offset
-        declaration = " ".join([value, *nested])
-        tokens = set(re.findall(r"[\w-]+", declaration.lower()))
-        if "self-hosted" not in tokens:
-            continue
-        # Keep the ban on inline runs-on lists. Scoped jobs here use a mapping.
-        if value.startswith("[") or not (
-            re.search(r"""(?:^|[\s,{])["']?group["']?\s*:\s*["']?em-ci-""", declaration)
-            or (value == "" and tokens & CAPACITY)
-        ):
-            yield index + 1
+            if (native or release) and line == "    runs-on: ${{ matrix.runner }}":
+                continue
+            yield index + 1, "expected a GitHub-hosted runner"
+        elif re.search(r"""(?:^|[\s,{])["']?runner["']?\s*:""", line):
+            value = line.removeprefix("            runner: ")
+            if (native or release) and value in NATIVE_RUNNERS:
+                runners.add(value)
+            else:
+                yield index + 1, "unapproved matrix runner"
+        elif not release and re.search(r"(?<![\w-])self-hosted(?![\w-])", line, re.I):
+            yield index + 1, "self-hosted capacity is not a development route"
+    if native and runners != NATIVE_RUNNERS:
+        yield 1, "incomplete native runner matrix"
 
 
 def check(root, target):
@@ -91,9 +79,9 @@ def check(root, target):
         directory = root / ".github/workflows"
         paths = sorted(p for p in directory.iterdir() if p.suffix in (".yml", ".yaml"))
         findings = [
-            f"{path}:{line}: bare self-hosted runner"
+            f"{path}:{line}: {message}"
             for path in paths
-            for line in bare_runners(path.read_text(encoding="utf-8"))
+            for line, message in runner_problems(path.name, path.read_text(encoding="utf-8"))
         ]
     else:
         directory = root / "crates/shipper-core/src" / target
@@ -121,9 +109,12 @@ def test():
             ("'self-hosted' # comment", True),
             ("[self-hosted, linux, x64]", True),
             ("\n      - linux\n      - x64\n      - self-hosted\n    name: em-ci", True),
-            ("\n      - self-hosted\n      - linux\n      - x64\n      - rust-large", False),
-            ("\n      group: em-ci-nano\n      labels: [self-hosted, linux, x64]", False),
+            ("\n      - self-hosted\n      - linux\n      - x64\n      - rust-large", True),
+            ("\n      group: em-ci-nano\n      labels: [self-hosted, linux, x64]", True),
             ("ubuntu-24.04", False),
+            ("${{ matrix.runner }}", True),
+            ("${{ inputs.runner }}", True),
+            ("{group: private-builders}", True),
         ):
             probe.write_text(f"jobs:\n  probe:\n    runs-on: {runner}\n", encoding="utf-8")
             if bool(check(root, "runners")[1]) != expected:
@@ -137,11 +128,27 @@ def test():
             ("- runs-on:\n    - self-hosted\n    - linux\n    - x64\n  name: rust-large", True),
             ("probe: {name: 'CI #1', runs-on: [self-hosted, linux, x64]}", True),
             ("runs-on:\n  - self-hosted\n  - linux\n  - x64 # rust-large", True),
-            ("runs-on:\n  labels:\n    - self-hosted\n    - linux\n    - x64\n  group: em-ci-nano", False),
-            ("runs-on: {group: em-ci-nano, labels: [self-hosted, linux, x64]}", False),
+            ("runs-on:\n  labels:\n    - self-hosted\n    - linux\n    - x64\n  group: em-ci-nano", True),
+            ("runs-on: {group: em-ci-nano, labels: [self-hosted, linux, x64]}", True),
         ):
-            if bool(list(bare_runners(declaration))) != expected:
+            if bool(list(runner_problems(probe.name, declaration))) != expected:
                 raise AssertionError(declaration)
+        guard = "    if: >-\n      github.repository == 'EffortlessMetrics/shipper' &&\n      true\n"
+        scoped = ("    runs-on:\n      group: em-ci-small\n"
+                  "      labels: [self-hosted, linux, x64, em-ci, cx53, rust-large, trusted-pr]\n")
+        valid = "jobs:\n  release:\n" + guard + scoped
+        if list(runner_problems("release.yml", valid)):
+            raise AssertionError("release-only scoped route")
+        for name, changed in [
+            ("ci.yml", valid),
+            ("release.yml", valid + "  other:\n" + scoped),
+            ("release.yml", valid.replace("em-ci-small", "other")),
+            ("release.yml", valid.replace("EffortlessMetrics/shipper", "EffortlessMetrics/shipper-swarm")),
+            ("release.yml", valid.replace(scoped, "    runs-on: self-hosted\n")),
+            ("native-candidate.yml", "            runner: ${{ inputs.host }}"),
+        ]:
+            if not list(runner_problems(name, changed)):
+                raise AssertionError((name, changed))
         for layer, forbidden in FORBIDDEN.items():
             directory = root / "crates/shipper-core/src" / layer / "nested"
             directory.mkdir(parents=True)
