@@ -134,7 +134,8 @@ iterations. A timed-out child can have no exit code and empty output.
   export RUSTUP_TOOLCHAIN=1.95.0
   stage=$(mktemp -d)
   echo "Package and test builds are in $stage"
-  cargo package --workspace --locked --exclude xtask --target-dir "$stage"
+  CARGO_BUILD_BUILD_DIR="$stage" \
+    cargo package --workspace --locked --exclude xtask --target-dir "$stage"
   cd "$stage/package"
   mkdir .cargo
   {
@@ -151,6 +152,7 @@ iterations. A timed-out child can have no exit code and empty output.
     echo 'opt-level = 3'
   } > .cargo/config.toml
   export CARGO_NET_OFFLINE=true
+  export CARGO_BUILD_BUILD_DIR="$stage/tests"
   cargo test --manifest-path shipper-core-*/Cargo.toml \
     --target-dir ../tests --lib workspace_metadata_
   mv .cargo/config.toml .cargo/siblings.toml
@@ -164,7 +166,9 @@ iterations. A timed-out child can have no exit code and empty output.
 
 Drop `--no-run` to run the packaged suite. Start with a new directory for
 each candidate, even at the same version. Cargo normalizes archive timestamps
-and a reused build directory can supply stale build scripts. Remove the
+and a reused build directory can supply stale build scripts. Cargo also
+caches sibling sources by temporary registry path in your Cargo home.
+Recreating an old path can select those sources again. Remove the
 printed temporary directory once you finish inspecting the results.
 
 To check just the recovery examples from a checkout, run
