@@ -86,7 +86,7 @@ def junit(path, log):
     output = log.read_bytes()
     run_ids = re.findall(rb"^ *Nextest run ID ([0-9a-f-]{36}) with nextest profile: ci$", output, re.M)
     require(run_ids == [root.attrib["uuid"].encode()] and
-            re.findall(rb"^ *Starting (\d+) tests across ", output, re.M) == [str(len(cases)).encode()],
+            re.findall(rb"^ *Starting (\d+) tests? across ", output, re.M) == [str(len(cases)).encode()],
             "nextest log and JUnit do not describe the same run")
     require(root.tag == "testsuites" and cases and int(root.attrib["tests"]) == len(cases)
             and all(root.get(k) == "0" for k in ("errors", "failures", "skipped"))
@@ -232,7 +232,12 @@ def main():
             print(f"Local checks passed. Retain {args.directory} for independent review.")
         else:
             print(attachment(args.directory, args.reviewer))
-    except (KeyError, OSError, TypeError, ValueError, ET.ParseError, subprocess.CalledProcessError) as e:
+    except subprocess.CalledProcessError as e:
+        command = " ".join(e.cmd)
+        log = (args.directory / f"{COMMANDS.index(command) + 1:02}.log"
+               if command in COMMANDS else args.directory)
+        parser.exit(1, f"NOT_PROVEN — {command} exited with {e.returncode}. Check {log}.\n")
+    except (KeyError, OSError, TypeError, ValueError, ET.ParseError) as e:
         parser.exit(1, f"NOT_PROVEN — {e}. Check the source, toolchain and logs in {args.directory}.\n")
 
 

@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from contextlib import chdir
+import io
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ SUBJECT = dict(repository=proof.REPO, pr=458, base="a" * 40, head="b" * 40, merg
                merge="d" * 40, tree="e" * 40)
 TOOLS = dict(cargo=proof.RUST, rustc=proof.RUST, nextest="0.9.154")
 NEXT = b""" Nextest run ID dc206c00-6ae3-47a2-bf06-7114f213c0ca with nextest profile: ci
-    Starting 1 tests across 1 binaries
+    Starting 1 test across 1 binary
 """
 REPORT = b"""<testsuites tests="1" failures="0" errors="0" skipped="0" uuid="dc206c00-6ae3-47a2-bf06-7114f213c0ca">
     <testsuite><testcase name="test"/></testsuite></testsuites>"""
@@ -130,6 +131,16 @@ class Proof(unittest.TestCase):
                 self.prove(subprocess.CalledProcessError(code, "cargo"))
             self.assertFalse((self.output / "receipt.json").exists())
 
+    def test_cancelled_nextest_points_to_its_log(self):
+        with patch("sys.argv", ["queue_proof.py", "prove", "458", str(self.output)]), \
+                patch.object(proof, "prove", side_effect=subprocess.CalledProcessError(
+                    100, proof.RUST_COMMANDS[3].split())), \
+                patch("sys.stderr", new_callable=io.StringIO) as error, self.assertRaises(SystemExit):
+            proof.main()
+        self.assertIn("NOT_PROVEN", error.getvalue())
+        self.assertIn("exited with 100", error.getvalue())
+        self.assertIn(str(self.output / "04.log"), error.getvalue())
+
     def test_stale_junit_and_changed_source(self):
         self.junit.write_bytes(REPORT)
         with self.assertRaisesRegex(ValueError, "same run"):
@@ -149,6 +160,16 @@ class Proof(unittest.TestCase):
             self.junit.write_bytes(REPORT.replace(old, new))
             with self.assertRaises(ValueError):
                 proof.junit(self.junit, log)
+
+    def test_plural_nextest_count_must_match_the_report(self):
+        log = self.junit.with_suffix(".log")
+        self.junit.write_bytes(REPORT.replace(b'tests="1"', b'tests="2"').replace(
+            b"</testsuite>", b'<testcase name="other"/></testsuite>'))
+        log.write_bytes(NEXT)
+        with self.assertRaisesRegex(ValueError, "same run"):
+            proof.junit(self.junit, log)
+        log.write_bytes(NEXT.replace(b"1 test across", b"2 tests across"))
+        self.assertEqual(proof.junit(self.junit, log)["passed"], 2)
 
     def test_reject_stale_incomplete_and_malformed_review(self):
         self.prove()
