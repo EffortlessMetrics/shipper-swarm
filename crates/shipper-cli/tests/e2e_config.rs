@@ -284,7 +284,8 @@ fn config_init_creation_failure_does_not_claim_success() {
             .stdout("");
         let stderr = String::from_utf8_lossy(&refusal.get_output().stderr);
         assert!(stderr.contains("Failed to create new config file"));
-        assert!(stderr.contains("parent directory") && stderr.contains("--output"));
+        assert!(stderr.contains("Create the parent directory first"));
+        assert!(stderr.contains("--output"));
         assert!(!stderr.contains("unused path"));
     }
     assert!(!missing_parent.exists());
