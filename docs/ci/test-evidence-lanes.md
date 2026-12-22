@@ -124,7 +124,8 @@ python3 -IB "$tool" prove "$pr" "$proof/results"
 
 The command checks a clean two-parent merge, runs the nine Rust commands
 above and the seven blocking policy checks, then compares the nextest run ID
-and case count with JUnit. It records both parents, merge base, merge SHA,
+and case count with the checkout's `target/nextest/ci/junit.xml`, even
+with a shared `CARGO_TARGET_DIR`. It records both parents, merge base, merge SHA,
 tree, tools, command outcomes, byte counts and SHA-256 digests. A failed or
 interrupted command leaves logs for diagnosis. Fix the cause and repeat
 with a fresh directory. Fetch again if the PR head, base or test merge moves.

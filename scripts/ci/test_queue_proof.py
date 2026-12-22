@@ -68,8 +68,9 @@ class Proof(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.output = Path(folder.name) / "evidence"
-        self.target = self.output.parent / "target"
-        self.junit = self.target / "nextest/ci/junit.xml"
+        self.target = self.output.parent / "shared-build"
+        self.source = self.output.parent / "source"
+        self.junit = self.source / "target/nextest/ci/junit.xml"
         self.junit.parent.mkdir(parents=True)
         self.calls = []
 
@@ -86,7 +87,7 @@ class Proof(unittest.TestCase):
             stdout.write(b"output\n")
 
     def prove(self, execute=None, end=SUBJECT):
-        with patch.object(proof, "subject", side_effect=[SUBJECT, end]), \
+        with chdir(self.source), patch.object(proof, "subject", side_effect=[SUBJECT, end]), \
                 patch.object(proof, "local_env", return_value=dict(CARGO_TARGET_DIR=str(self.target))), \
                 patch.object(proof, "toolchain", return_value=TOOLS), \
                 patch("subprocess.run", side_effect=execute or self.execute), patch("builtins.print"):
@@ -149,6 +150,14 @@ class Proof(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stale"):
             self.prove(end=dict(SUBJECT, head="f" * 40))
         self.assertFalse((self.output / "receipt.json").exists())
+
+    def test_junit_uses_the_workspace_store_with_a_shared_build_cache(self):
+        cache = self.target / "nextest/ci/junit.xml"
+        cache.parent.mkdir(parents=True)
+        cache.write_bytes(b"stale result from another checkout")
+        self.prove()
+        self.assertEqual((self.output / "junit.xml").read_bytes(), REPORT)
+        self.assertEqual(cache.read_bytes(), b"stale result from another checkout")
 
     def test_partial_or_red_junit(self):
         log = self.junit.with_suffix(".log")

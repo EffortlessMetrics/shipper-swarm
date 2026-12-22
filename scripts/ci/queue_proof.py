@@ -169,7 +169,9 @@ def prove(number, directory):
                 with tempfile.TemporaryDirectory() as isolated:
                     subprocess.run(command.split(), env=dict(env, CARGO_TARGET_DIR=isolated), **kwargs)
             elif command.startswith("cargo nextest "):
-                path = Path(env["CARGO_TARGET_DIR"]) / "nextest/ci/junit.xml"
+                # Nextest's default store is relative to the workspace root.
+                # A shared CARGO_TARGET_DIR only moves the Cargo build products.
+                path = Path("target/nextest/ci/junit.xml")
                 subprocess.run(command.split(), env=env, **kwargs)
                 require(not path.is_symlink(), "unexpected JUnit symlink")
                 shutil.copyfile(path, directory / "junit.xml")
