@@ -123,6 +123,7 @@ private directory outside the repository. Replace the example PR number.
 ```bash
 set -euo pipefail
 pr=123
+base=$PWD
 proof=$(mktemp -d)
 tool="$PWD/scripts/ci/queue_proof.py"
 git fetch --no-tags origin "refs/pull/$pr/merge"
@@ -203,6 +204,7 @@ Wait for the admission check. From the trusted base checkout, run the
 following read-only command with an authenticated GitHub CLI.
 
 ```bash
+cd "$base"
 python3 -IB scripts/ci/queue_admission.py --check "$pr"
 ```
 
@@ -211,7 +213,16 @@ merge and tree, queue, ruleset, provider, workflow blob, check, run and
 attempt, artifact ID and archive digest. The Actions run retains the
 compact proof for 30 days. The pre-queue check requires a single live
 artifact belonging to that exact run, commit and attempt.
-Compare it with the reviewed source. The live queue must be a single-PR,
+
+Every check reads the effective merge queue rule from GitHub's
+`rules/branches/main` endpoint. The read-only Actions token can read
+the GraphQL queue ID, entry and branch protection, but GitHub restricts
+`mergeQueue.configuration`. The maintainer's `--check` also reads that
+field and requires agreement with the effective rule. If a requested
+field is inaccessible or either source disagrees, stop before enqueueing.
+Keep the workflow token read-only.
+
+Match the receipt to the reviewed source. The live queue must be a single-PR,
 single-build squash queue requiring every result to pass. The active
 rule allows 100 minutes for the 75-minute build, two five-minute
 admission checks and five-minute result. A missing, ambiguous, edited or stale result leaves
@@ -483,10 +494,10 @@ explicitly. The following day's rotation does not backfill missed work.
 
 ## Targeted Mutation on a PR (Label-Gated)
 
-When a maintainer applies the `mutation` or `full-ci` label, `mutation.yml`'s `mutants-pr` job runs:
+For a PR targeting `main`, a maintainer can apply `mutation` or `full-ci` to run this command in the `mutants-pr` job.
 
 ```bash
-cargo xtask mutants-pr --changed --base origin/<PR-base>
+cargo xtask mutants-pr --changed --base origin/main
 ```
 
 The wrapper computes `git diff <base>...HEAD --name-only -- '*.rs'`, filters out `tests/` and `benches/` paths (cargo-mutants only mutates production source), and runs `cargo mutants --no-shuffle --workspace --file <each>`. Workspace selection makes non-default members discoverable; the retained `--file` arguments still limit mutation to the PR's changed production files. A `--dry-run` mode (`cargo mutants --list`) is available locally for shape inspection without running tests. When no production Rust files changed, the wrapper exits before probing or invoking cargo-mutants.
