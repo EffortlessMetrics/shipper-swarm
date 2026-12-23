@@ -19,6 +19,8 @@ from queue_proof import REPO, require
 
 APP = 15368
 CHECK = "Shipper Rust Small Result"
+PRODUCER = "Shipper Rust Small (GitHub-hosted)"
+ROUTED = ".github/workflows/em-ci-routed-rust.yml"
 WORKFLOW = ".github/workflows/queue-admission.yml"
 QUERY = """query($number:Int!) {
   repository(owner:"EffortlessMetrics", name:"shipper-swarm") {
@@ -30,7 +32,7 @@ QUERY = """query($number:Int!) {
       id
       configuration {
         mergeMethod mergingStrategy minimumEntriesToMerge maximumEntriesToMerge
-        maximumEntriesToBuild checkResponseTimeout
+        maximumEntriesToBuild checkResponseTimeout minimumEntriesToMergeWaitTime
       }
     }
     pullRequest(number:$number) {
@@ -100,13 +102,21 @@ def check_rules(data, branch, rules):
     require(len(rules) == 1 and rules[0]["type"] == "merge_queue"
             and rules[0]["ruleset_source"] == REPO, "inspect current main rules")
     params, config = rules[0]["parameters"], queue["configuration"]
+    # REST names its units. GraphQL documents minutes but returned 6000
+    # and 300 for the live 100- and 5-minute settings on 2026-12-23.
+    # Require both clocks to use the same scale and enforce the REST floor.
+    timeout = params["check_response_timeout_minutes"]
+    wait = params["min_entries_to_merge_wait_minutes"]
+    require(type(timeout) is int and timeout >= 90 and type(wait) is int and wait >= 0
+            and any((config["checkResponseTimeout"], config["minimumEntriesToMergeWaitTime"])
+                    == (scale * timeout, scale * wait) for scale in (1, 60)),
+            "unexpected queue timing")
     require(params["merge_method"] == config["mergeMethod"] == "SQUASH"
             and params["grouping_strategy"] == config["mergingStrategy"] == "ALLGREEN"
             and params["max_entries_to_build"] == config["maximumEntriesToBuild"] == 1
             and params["max_entries_to_merge"] == config["maximumEntriesToMerge"] == 1
-            and params["min_entries_to_merge"] == config["minimumEntriesToMerge"] == 1
-            and params["check_response_timeout_minutes"] * 60 == config["checkResponseTimeout"]
-            and config["checkResponseTimeout"] >= 90 * 60, "unexpected queue configuration")
+            and params["min_entries_to_merge"] == config["minimumEntriesToMerge"] == 1,
+            "unexpected queue configuration")
     return rules[0]["ruleset_id"]
 
 
@@ -193,6 +203,17 @@ def review_event(event, env, subject, review):
 
 def admission_check(pr, subject, review, submitting=False):
     checks = complete(pr["statusCheckRollup"]["contexts"])
+    # GitHub creates a dependent result only after the producer finishes.
+    # An absent result alone cannot show that the old route is inactive.
+    producers = [c for c in checks if c.get("name") == PRODUCER]
+    require(pr["headRefName"].casefold().startswith("queue/"), "review admission is limited to queue/ pilots")
+    require(len(producers) == 1, "missing or ambiguous legacy producer state")
+    for producer in producers:
+        suite = producer["checkSuite"]
+        require(producer["status"] == "COMPLETED" and producer["conclusion"] == "SKIPPED"
+                and suite["app"]["databaseId"] == APP and suite["commit"]["oid"] == subject["head"]
+                and suite["workflowRun"]["event"] == "pull_request"
+                and suite["workflowRun"]["file"]["path"] == ROUTED, "legacy PR producer may own this result")
     matching = [c for c in checks if c.get("name") == CHECK or c.get("context") == CHECK]
     if submitting:
         # The current job may already be visible, or not yet indexed. Never
@@ -285,7 +306,7 @@ def legacy_check(pr, subject):
     run = suite["workflowRun"]
     require(suite["app"]["databaseId"] == APP and suite["commit"]["oid"] in
             (subject["head"], subject["merge"]) and run["event"] == "pull_request"
-            and run["file"]["path"] == ".github/workflows/em-ci-routed-rust.yml",
+            and run["file"]["path"] == ROUTED,
             "untrusted PR gate")
     return dict(check_id=checks[0]["databaseId"], run=run["databaseId"], attempt=run["runAttempt"])
 

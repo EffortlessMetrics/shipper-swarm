@@ -35,21 +35,29 @@ class Admission(unittest.TestCase):
         self.check = dict(name=gate.CHECK, conclusion="SUCCESS", isRequired=True, status="COMPLETED",
                           databaseId=301, checkSuite=dict(app=dict(databaseId=15368),
                                                           workflowRun=self.run_info, commit=dict(oid=head)))
-        self.pr = dict(id="PR", number=458, headRepository=dict(nameWithOwner=proof.REPO), baseRefName="main",
+        self.pr = dict(id="PR", number=458, headRefName="queue/experiment",
+                       headRepository=dict(nameWithOwner=proof.REPO), baseRefName="main",
                        baseRefOid=base, headRefOid=head, isDraft=False, state="OPEN", mergeable="MERGEABLE",
                        potentialMergeCommit=dict(oid=merge, tree=dict(oid=SUBJECT["tree"]),
                                                  parents=page(dict(oid=base), dict(oid=head))),
                        reviewThreads=page(dict(isResolved=True)), reviewDecision=None,
                        latestOpinionatedReviews=page(), reviews=page(self.review),
                        statusCheckRollup=dict(contexts=page(self.check)), mergeQueueEntry=None)
+        self.producer = dict(name="Shipper Rust Small (GitHub-hosted)", status="COMPLETED", conclusion="SKIPPED",
+                             checkSuite=dict(app=dict(databaseId=15368), commit=dict(oid=head),
+                                             workflowRun=dict(event="pull_request",
+                                                 file=dict(path=".github/workflows/em-ci-routed-rust.yml"))))
+        self.pr["statusCheckRollup"]["contexts"]["nodes"].append(self.producer)
         ref = dict(refUpdateRule=dict(pattern="main", requiredApprovingReviewCount=0,
                                       requiresConversationResolution=False), target=dict(oid=base))
         config = dict(mergeMethod="SQUASH", mergingStrategy="ALLGREEN", minimumEntriesToMerge=1,
-                      maximumEntriesToMerge=1, maximumEntriesToBuild=1, checkResponseTimeout=6000)
+                      maximumEntriesToMerge=1, maximumEntriesToBuild=1, checkResponseTimeout=6000,
+                      minimumEntriesToMergeWaitTime=300)
         self.data = dict(ref=ref, pullRequest=self.pr, mergeQueue=dict(id="queue", configuration=config))
         self.required = dict(enforcement_level="non_admins", checks=[dict(context=gate.CHECK, app_id=15368)])
         params = dict(merge_method="SQUASH", grouping_strategy="ALLGREEN", min_entries_to_merge=1,
-                      max_entries_to_merge=1, max_entries_to_build=1, check_response_timeout_minutes=100)
+                      max_entries_to_merge=1, max_entries_to_build=1, check_response_timeout_minutes=100,
+                      min_entries_to_merge_wait_minutes=5)
         self.artifact = dict(id=123, name="admission-201-1", digest="sha256:" + "d" * 64,
                              expired=False, size_in_bytes=100, workflow_run=dict(id=201, head_sha=head))
         self.artifacts = dict(total_count=1, artifacts=[self.artifact])
@@ -85,7 +93,7 @@ class Admission(unittest.TestCase):
 
     def test_submission_can_start_without_a_check_but_admission_cannot(self):
         checks = self.pr["statusCheckRollup"]["contexts"]["nodes"]
-        checks.clear()
+        checks.remove(self.check)
         gate.verify(458, self.event)
         saved = json.loads(self.file.read_text())
         self.assertEqual(saved["receipt"]["proof"]["subject"], SUBJECT)
@@ -96,6 +104,17 @@ class Admission(unittest.TestCase):
         result = gate.verify(458)
         self.assertEqual(saved["receipt_sha256"], result["receipt_sha256"])
         self.assertEqual((result["run"], result["app"], result["check_id"]), (201, 15368, 301))
+
+    def test_graphql_timing_must_agree_with_both_rest_settings(self):
+        config = self.data["mergeQueue"]["configuration"]
+        params = self.repo["rules/branches/main"][0]["parameters"]
+        self.assertEqual(gate.verify(458)["ruleset"], 20)
+        self.reject(config, "checkResponseTimeout", 100, 5999)
+        self.reject(config, "minimumEntriesToMergeWaitTime", 5, 301)
+        with patch.dict(config, checkResponseTimeout=100, minimumEntriesToMergeWaitTime=5):
+            self.assertEqual(gate.verify(458)["ruleset"], 20)
+        with patch.dict(params, check_response_timeout_minutes=89):
+            self.reject(config, "checkResponseTimeout", 89 * 60)
 
     def test_rules_and_identity(self):
         self.reject(self.data, "mergeQueue", None)
@@ -142,6 +161,26 @@ class Admission(unittest.TestCase):
         self.reject(os.environ, "GITHUB_SHA", SUBJECT["head"], event=self.event)
         self.assertFalse(self.file.exists())
 
+    def test_live_pr_producer_cannot_overlap_review_admission(self):
+        checks = self.pr["statusCheckRollup"]["contexts"]
+        for status, conclusion in [("QUEUED", None), ("IN_PROGRESS", None), ("COMPLETED", "SUCCESS"),
+                                   ("COMPLETED", "FAILURE"), ("COMPLETED", "CANCELLED")]:
+            running = dict(self.producer, status=status, conclusion=conclusion)
+            with self.subTest(status=status, result=conclusion):
+                # GitHub lists the producer before it creates the original result.
+                with patch.dict(checks, nodes=[running]), self.assertRaisesRegex(ValueError, "legacy"):
+                    gate.verify(458, self.event)
+                with patch.dict(checks, nodes=[running, self.check]), self.assertRaisesRegex(ValueError, "legacy"):
+                    gate.verify(458)
+        self.assertFalse(self.file.exists())
+        self.reject(self.pr, "headRefName", "codex/ordinary", "queue-anything", event=self.event)
+        self.reject(self.pr, "headRefName", "codex/ordinary", "queue-anything")
+        self.reject(checks, "nodes", [], [self.check], event=self.event)
+        self.reject(self.producer["checkSuite"]["app"], "databaseId", 9999)
+        self.reject(self.producer["checkSuite"]["commit"], "oid", SUBJECT["base"])
+        self.reject(self.producer["checkSuite"]["workflowRun"], "event", "workflow_dispatch")
+        self.reject(self.producer["checkSuite"]["workflowRun"]["file"], "path", "other.yml")
+
     def test_check_name_alone_never_suffices(self):
         suite = self.check["checkSuite"]
         self.reject(self.check, "conclusion", None, "FAILURE", "SKIPPED", "CANCELLED", "NEUTRAL")
@@ -153,7 +192,7 @@ class Admission(unittest.TestCase):
         self.reject(self.run_info["file"], "path", ".github/workflows/other.yml", event=self.event)
         self.reject(self.run_info["file"], "path", ".github/workflows/other.yml")
         self.reject(self.run_info, "displayTitle", "PR 458 review 9998")
-        self.reject(self.pr["statusCheckRollup"], "contexts", page(self.check, self.check))
+        self.reject(self.pr["statusCheckRollup"], "contexts", page(self.producer, self.check, self.check))
 
     def test_new_coordinator_comment_invalidates_both_admission_and_group(self):
         group = self.group()
@@ -306,8 +345,17 @@ class Admission(unittest.TestCase):
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", condition)
         self.assertIn("github.event.pull_request.draft == false", condition)
         self.assertIn("github.event.review.author_association", condition)
+        verify, result = source.split("\n  result:\n")
+        self.assertNotIn(gate.CHECK, verify)
+        self.assertIn("artifact: ${{ steps.retain.outputs.artifact-id }}", verify)
+        condition = "needs.admission.result == 'success' && needs.admission.outputs.artifact != ''"
+        self.assertIn("    needs: admission\n", result)
+        self.assertIn("    if: always() && " + condition + "\n", result)
         self.assertIn("name: ${{ " + condition + f" && '{gate.CHECK}' || 'No queue admission requested' " + "}}",
-                      source)
+                      result)
+        self.assertIn("    permissions: {}\n", result)
+        self.assertNotIn("uses:", result)
+        self.assertIn('[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]', result)
 
 
 if __name__ == "__main__":

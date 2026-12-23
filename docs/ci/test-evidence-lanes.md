@@ -158,10 +158,13 @@ the attachment into the PR body does not request admission.
 
 The [admission workflow](../../.github/workflows/queue-admission.yml)
 runs on `pull_request_review: submitted`. Only a ready, same-repository
-PR to swarm `main` with the receipt marker selects the required job.
-An unrelated review cannot emit a skipped `Shipper Rust Small Result`.
-GitHub creates the job's native check under Actions app 15368. The job
-uses a read-only token and the validator at the PR's base SHA. It never
+PR to swarm `main` with the receipt marker requests verification.
+During the pilot the validator accepts only reviewed `queue/` branches.
+It requires proof that the original PR Rust producer was skipped.
+Only successful verification with a retained artifact ID selects
+`Shipper Rust Small Result`. The result job has no token permissions.
+GitHub creates this native check under Actions app 15368. The verification
+job uses a read-only token and the validator at the PR's base SHA. It never
 checks out the candidate or posts a status through the Checks API.
 GitHub [excludes manual workflow jobs from PR requirements](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks#checks-from-some-workflow-jobs-are-not-evaluated).
 
