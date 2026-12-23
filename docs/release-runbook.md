@@ -226,12 +226,17 @@ workspace failure separately.
 Swarm runs integration on the merge queue. Landing does not start a
 second Rust build. For fresh proof of the **exact merged candidate**,
 dispatch the Rust workflow on `main` and verify that the run SHA is the
-recorded candidate. Confirm that the hosted Rust producer succeeded
-and the following normalized result came from GitHub Actions app 15368.
+recorded candidate.
 
 ```bash
 gh workflow run em-ci-routed-rust.yml --repo EffortlessMetrics/shipper-swarm --ref main
 ```
+
+Record the run ID and attempt. Require both `Shipper Rust Small (GitHub-hosted)`
+and the following normalized check to finish with `success` in that same
+attempt on the exact candidate SHA. Verify that GitHub Actions app 15368
+reported the check. A missing, skipped, cancelled or failed job blocks
+qualification.
 
 ```text
 Shipper Rust Small Result
@@ -464,11 +469,21 @@ Keep that tag fixed through finalization. Use the exact same workflow ref
 for the binary dispatch and every resume. A branch, the release tag and a
 different preparation tag at the same commit are refused.
 
-Run the section 3 commands again in the release-authority checkout, including `cargo changelog-roundtrip`.
+Repeat the local checks in section 3 in the release-authority checkout,
+including `cargo changelog-roundtrip`. For the Rust check, replace the
+swarm dispatch in section 3 with this command.
+
+```bash
+gh workflow run em-ci-routed-rust.yml --repo EffortlessMetrics/shipper --ref main
+```
+
+Apply the same provider and success checks to both jobs in one run attempt
+on `RELEASE_SHA`. Stop if public main moved. A run on `SWARM_SHA` cannot
+qualify the public commit.
 
 The release workflow consumes the approved identity through the protected
-`release` environment. Before any tag or dispatch, populate these non-secret
-environment variables from the reviewed GO record:
+`release` environment. Before tagging or dispatching `release.yml`, set
+the following non-secret environment variables from the reviewed GO record.
 
 ```text
 SHIPPER_APPROVED_RELEASE_VERSION

@@ -493,8 +493,9 @@ show how to reproduce the check and where to read its findings.
   Recheck admission against protected main, then enqueue the exact reviewed
   head. Only a ready same-repository PR can qualify.
 - **Merge method.** The queue squash-merges normal `shipper-swarm` PRs.
-  Source-backfill PRs that merge release-authority commits from `shipper/main`
-  are the exception and must use merge commits.
+  [Source backfill](docs/status/SWARM_OPERATION.md#source-backfill-exception)
+  requires a history-preserving merge. Leave it to the release owner and
+  stop while the squash-only queue is required.
 
 ### Review Process
 

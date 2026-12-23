@@ -164,6 +164,12 @@ the checklist contains a blocking, unavailable, pending, or superseded proof.
 
 ## Source-Backfill Exception
 
+**Release owner only.** Check the effective rules on swarm `main` first.
+Stop while the squash-only merge queue is required. It cannot preserve the
+public commit as an ancestor. Do not enqueue the backfill, change protection
+or use an override. The procedure below applies only when the rules permit
+a history-preserving merge.
+
 Release-authority PRs may land directly in `shipper` for release evidence,
 credentials, signing, or repository policy. When that happens while
 `shipper-swarm` has unsynced development commits, backfill the source commit
@@ -184,10 +190,9 @@ git merge-base --is-ancestor "$SOURCE_SHA" HEAD
 git push --no-follow-tags -u origin refs/heads/backfill/shipper-source-YYYY-MM-DD
 ```
 
-Open the backfill PR in `EffortlessMetrics/shipper-swarm`. This is not a normal
-development PR: merge it with a merge commit so `shipper/main` becomes an
-ancestor of `shipper-swarm/main` again. Temporarily allowing merge commits for
-that PR is acceptable; restore squash-only settings immediately afterward.
+Open the backfill PR in `EffortlessMetrics/shipper-swarm`. Recheck the
+effective rules before merging. Require a merge commit and verify that
+`SOURCE_SHA` is an ancestor of the resulting `shipper-swarm/main`.
 
 ## Queue Stewardship
 

@@ -266,6 +266,9 @@ the receipt bytes to the authenticated review. The synthetic commit must
 have the reviewed tree and base. Both checks around the build must agree on
 the exact admission and group. A change during the build blocks the result.
 
+Require the hosted Rust producer and `Shipper Rust Small Result` from
+GitHub Actions app 15368 to both finish with `success` in the same run
+attempt on the exact group SHA. Never combine jobs from different attempts.
 For a replaced group, discard the old checks. Inspect the new group,
 current base and admission. If GitHub removed the entry, fix the cause
 and recheck before enqueueing again. After squash, compare the resulting
@@ -299,9 +302,10 @@ admission attachment. Protected main's `--check` expects a review receipt.
 The restored PR workflow supplies the required check directly. Verify
 the rules, approvals, resolved threads and policy. Inspect the actual
 `pull_request` run of `em-ci-routed-rust.yml` on the reviewed head.
-Require a successful hosted producer and required result from **that
-same run** under app 15368. Compare its checkout with the reviewed test
-merge. Block on any missing or unsuccessful result.
+Verify that the checkout is the exact reviewed test merge. Require
+`success` for both the hosted Rust producer and the required result from
+app 15368 in **that same run attempt**. Block on any missing or
+unsuccessful result.
 
 In the clean, reviewed test-merge worktree, read the live node ID only
 if the head, base and merge still match. Keep the same `repo` and `pr`.
@@ -319,8 +323,8 @@ pr_id=$(gh api "repos/$repo/pulls/$pr" | jq -er \
 ```
 
 Run just the `gh api graphql` enqueue command [above](#enter-and-verify-the-queue)
-with these verified values for `pr_id` and `head`. Watch the complete hosted
-producer and required result on the new synthetic group. Compare the
+with these verified values for `pr_id` and `head`. Require the same two
+successful jobs together in one attempt on the new group SHA. Compare the
 landed tree and parent. Keep protection intact. A manual job or a renamed
 check cannot substitute for required proof. After recovery, compare live
 labels with the restored manifest and reconcile any drift using the
@@ -649,8 +653,8 @@ A complete evidence picture for a release requires all of the following:
 | Evidence | Source |
 |---|---|
 | Admission on the reviewed PR | `queue-admission.yml` verifies the submitted review and local proof |
-| Required integration result | `em-ci-routed-rust.yml` reports `Shipper Rust Small Result` on the current group |
-| Merged candidate Rust proof | Dispatch `em-ci-routed-rust.yml` on the exact merged candidate and verify its producer and result |
+| Required integration result | Require the hosted producer and `Shipper Rust Small Result` to succeed in the same `em-ci-routed-rust.yml` run attempt on the current group SHA |
+| Merged candidate Rust proof | Dispatch `em-ci-routed-rust.yml` and require both jobs to succeed in one run attempt on the exact merged candidate SHA |
 | Workspace tests pass | Required Rust workflow, plus `ci.yml` `test` on weekly or manual runs |
 | Native Linux target check compiles | `ci.yml` `cross-platform` lane for x86_64 Linux on weekly or manual runs |
 | Security advisory check | `ci.yml` `security` (`cargo audit`) on the group, weekly or manual runs |
@@ -688,10 +692,11 @@ These crates receive the most rigorous mutation coverage because they handle rea
 
 ## Routing Follow-Ups
 
-After changing the hosted workflows, inspect the actual producer and
-`Shipper Rust Small Result` on the reviewed source. Confirm branch
-protection still selects that GitHub Actions check. A `merge_group` trigger
-alone cannot establish that the repository has an active merge queue.
+After changing the hosted workflows, require the producer and
+`Shipper Rust Small Result` to succeed in one run attempt on the
+reviewed commit. Confirm that branch protection still selects that
+GitHub Actions check. A `merge_group` trigger alone cannot establish
+that the repository has an active merge queue.
 
 ### Focused evidence on groups
 
