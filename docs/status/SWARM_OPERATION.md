@@ -84,6 +84,11 @@ git push --no-follow-tags -u origin refs/heads/sync/shipper-swarm-YYYY-MM-DD
 Open the sync PR in `EffortlessMetrics/shipper` and merge it with a merge
 commit.
 
+The squash-only development queue cannot preserve a source merge commit.
+Backfill is a separate release-owner operation. Only use the following
+historical procedures when the effective rules permit them. Stop if a
+rule prevents a history-preserving update. Do not bypass protection.
+
 After a swarm-sync PR lands, backfill the release-authority merge commit into
 `shipper-swarm` with a fast-forward update from the `shipper` checkout:
 
@@ -188,7 +193,7 @@ that PR is acceptable; restore squash-only settings immediately afterward.
 
 Treat every open `shipper-swarm` PR as part of the active development queue:
 inspect the intended slice, read CI and review output, fix real findings,
-validate honestly, squash-merge when clean, and delete the branch when safe.
+verify local proof, enqueue the reviewed head and delete the branch when safe.
 Keep overlapping work closed or explicitly deferred before opening another PR
 for the same surface.
 
@@ -204,17 +209,23 @@ and push a repair only when needed. Keep release credentials out of swarm.
 
 ## CI and Branch Protection
 
-`shipper-swarm/main` requires **Shipper Rust Small Result** from GitHub
-Actions. The [Rust workflow](../../.github/workflows/em-ci-routed-rust.yml)
-runs one producer on GitHub-hosted Ubuntu 24.04. The result job always
-runs, has no checkout and accepts only a successful producer. Drafts and
-forks cannot qualify. Mark a same-repository PR ready for review to start
-a fresh run on the same commit.
+`shipper-swarm/main` requires the [merge queue](https://github.com/EffortlessMetrics/shipper-swarm/queue/main)
+and **Shipper Rust Small Result** from GitHub Actions app 15368. Draft,
+ready, edit, synchronize and label events allocate no CI workers. Follow the
+[queue procedure](../ci/test-evidence-lanes.md#prepare-a-local-review-for-the-merge-queue)
+for both human and bot changes. Review and test GitHub's current merge
+locally, resolve conversations and submit one independently reviewed
+receipt. Verify admission from protected main before enqueueing the
+exact reviewed head. Only a ready same-repository PR is eligible.
 
-The [CI guide](../ci/test-evidence-lanes.md) lists triggers, local checks
-and evidence requirements. A trusted ready PR runs policy checks. A main
-push runs policy and Cargo Audit alongside the Rust workflow. Full CI runs
-weekly in swarm and on demand in either repository. For a reviewed source, run
+The queue integrates one reviewed PR at a time by squash. Confirm that
+the actual synthetic group runs the pinned Rust checks, policy, audit
+and selected guards on GitHub-hosted Ubuntu. Check the final parent and
+tree against that group. Each regenerated group needs its own checks.
+Do not bypass the queue for a history operation requiring another merge
+method. Keep such work with the repository owners.
+
+Full CI runs weekly in swarm and on demand in either repository. For a reviewed source, run
 `gh workflow run ci.yml --repo EffortlessMetrics/shipper-swarm --ref "$reviewed_branch"`
 and verify all twelve jobs on the expected SHA.
 

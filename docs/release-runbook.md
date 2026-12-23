@@ -223,14 +223,25 @@ workspace failure separately.
 
 ### Check the merged commit
 
-Require the following normalized GitHub branch-protection result on the
-exact merged candidate.
+Swarm runs integration on the merge queue. Landing does not start a
+second Rust build. For fresh proof of the **exact merged candidate**,
+dispatch the Rust workflow on `main` and verify that the run SHA is the
+recorded candidate. Confirm that the hosted Rust producer succeeded
+and the following normalized result came from GitHub Actions app 15368.
+
+```bash
+gh workflow run em-ci-routed-rust.yml --repo EffortlessMetrics/shipper-swarm --ref main
+```
 
 ```text
 Shipper Rust Small Result
 ```
 
-Do not substitute a PR merge ref, an earlier branch head, a queued job, or a route-specific implementation job. Review output must be complete enough to show that no substantive thread remains unresolved.
+Do not substitute a PR merge ref, an earlier branch head, a queued job,
+or a route-specific implementation job. Review output must show that no
+substantive thread remains unresolved. The manual check can establish
+candidate evidence only. The [admission and queue procedure](ci/test-evidence-lanes.md#enter-and-verify-the-queue)
+governs integration.
 
 ### Install-facade smoke
 

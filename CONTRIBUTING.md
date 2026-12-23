@@ -288,10 +288,8 @@ cargo build --workspace --release
 ### Running
 
 ```bash
-# Run the CLI locally
-cargo run --package shipper -- <command>
-
-# Example
+# List commands, then inspect the plan options
+cargo run --package shipper -- --help
 cargo run --package shipper -- plan --help
 ```
 
@@ -486,10 +484,15 @@ show how to reproduce the check and where to read its findings.
 - **Review map**: name semantic owners, callers/consumers, highest-risk
   invariants, required adversarial/platform proof, and schema/docs/package/
   support/release impact.
-- **Required gate**: `shipper-swarm/main` requires `Shipper Rust Small Result`;
-  do not require route-specific implementation jobs directly because only one
-  route runs per attempt.
-- **Merge method**: use squash merge for normal `shipper-swarm` PRs.
+- **Review and queue.** Opening, editing or marking a PR ready launches no CI.
+  [Run the local proof](docs/ci/test-evidence-lanes.md#prepare-a-local-review-for-the-merge-queue)
+  on the current GitHub test merge. Have an independent reviewer inspect it
+  and resolve conversations before a maintainer submits the review receipt.
+- **Required gate.** `shipper-swarm/main` requires `Shipper Rust Small Result`
+  from GitHub Actions for admission and again on the actual merge group.
+  Recheck admission against protected main, then enqueue the exact reviewed
+  head. Only a ready same-repository PR can qualify.
+- **Merge method.** The queue squash-merges normal `shipper-swarm` PRs.
   Source-backfill PRs that merge release-authority commits from `shipper/main`
   are the exception and must use merge commits.
 
@@ -540,11 +543,11 @@ Keep one concise review with the decisive evidence and unresolved gaps.
    NOT_PROVEN
    ```
 
-7. Merge only when the reviewed effective subject remains current, required
-   checks are terminal and successful or explicitly not applicable,
-   substantive threads are resolved with evidence, and the PR is actually
-   mergeable. Squash-merge normal development PRs; use the separate
-   history-preserving contract for source-backfill PRs.
+7. [Enqueue the reviewed head](docs/ci/test-evidence-lanes.md#enter-and-verify-the-queue)
+   only when its source and review remain current, admission succeeds and
+   substantive threads are resolved with evidence. Verify the successful
+   checks on the current group and its squash commit. Source backfills
+   require a separate history-preserving operation.
 8. Verify merged `main`, reconcile the controlling issue and dependent PRs,
    and retain the review/proof record after merge.
 
