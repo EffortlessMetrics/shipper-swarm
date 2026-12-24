@@ -90,12 +90,15 @@ fn cleanup_hold_from_real_cargo_precedes_exit_timeout_registry_and_resume() {
             opts.readiness.max_total_wait = Duration::ZERO;
             temp_env::with_vars(fixture_env(&bin), || {
                 let mut reporter = CollectingReporter::default();
-                let started = Instant::now();
                 let error = run_publish(&ws, &opts, &mut reporter).unwrap_err();
                 assert_cleanup(&error);
+                // The supervisor watchdog times these three modes directly. Here the
+                // initial registry lookup and durable writes also take time. Prove
+                // that publication stopped while the escaped pipe was still open.
                 assert!(
-                    started.elapsed() < Duration::from_secs(4),
-                    "{mode} {parallel}"
+                    td.path().join("descendant-ready").exists()
+                        && !td.path().join("descendant-finished").exists(),
+                    "{mode}, parallel={parallel}: expected a live pipe holder"
                 );
                 assert_eq!(cargo_calls(td.path()), 1);
                 assert_eq!(
@@ -105,8 +108,9 @@ fn cleanup_hold_from_real_cargo_precedes_exit_timeout_registry_and_resume() {
                 );
                 let retained = state::load_state(&state_dir).unwrap().unwrap();
                 assert!(matches!(
-                    retained.packages[KEY].state,
-                    PackageState::CleanupIncomplete { .. }
+                    &retained.packages[KEY].state,
+                    PackageState::CleanupIncomplete { message }
+                        if message.contains(CleanupFailure::InheritedPipe.description())
                 ));
                 assert_eq!(retained.packages[KEY].attempts, 1);
                 assert_eq!(retained.attempt_history.len(), 1);

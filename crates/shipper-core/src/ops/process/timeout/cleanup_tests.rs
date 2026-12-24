@@ -124,6 +124,20 @@ fn cleanup_fixture(directory: &Path) {
     }
 }
 
+fn stop_escaped_descendant(directory: &Path) {
+    // The group leader was reaped. Ask the separate pipe holder to exit
+    // cooperatively and wait for its acknowledgement before removing the files.
+    let finished = directory.join("descendant-finished");
+    assert!(directory.join("descendant-ready").exists());
+    assert!(!finished.exists());
+    fs::write(directory.join("stop-descendant"), "stop").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !finished.exists() {
+        assert!(Instant::now() < deadline, "pipe holder did not stop");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn resource_counts() -> (usize, usize) {
     (
@@ -163,18 +177,18 @@ fn cleanup_supervisor_probe() {
             std::env::current_exe().unwrap().to_str().unwrap(),
             &["--exact", FIXTURE, "--ignored", "--nocapture"],
             &directory,
-            if mode == "timeout" {
-                Some(Duration::from_millis(500))
-            } else {
-                None
+            match mode.as_str() {
+                "timeout" => Some(Duration::from_millis(500)),
+                "escape-timeout" => Some(Duration::from_secs(1)),
+                _ => None,
             },
             50,
         )
         .unwrap();
         let elapsed = started.elapsed();
         // Clean the escaped fixture before assertions can unwind this probe.
-        if mode == "escape" {
-            cleanup_fixture(&directory);
+        if mode.starts_with("escape") {
+            stop_escaped_descendant(&directory);
         }
         assert!(
             elapsed < Duration::from_secs(3),
@@ -202,33 +216,29 @@ fn cleanup_supervisor_probe() {
             let _ = kill_process(read_pid(&directory, "descendant-pid"), Signal::KILL);
             assert_eq!(result.cleanup_failure, Some(CleanupFailure::GroupSignal));
             assert!(!result.capture.is_complete());
-            assert_eq!(result.output.exit_code, 0);
-            assert!(!result.output.timed_out);
         } else {
             assert!(
                 matches!(group_status, Err(rustix::io::Errno::SRCH)),
                 "the invocation group must be empty after completed shutdown"
             );
         }
-        if mode == "escape" {
+        if mode.starts_with("escape") {
             assert_eq!(result.cleanup_failure, Some(CleanupFailure::InheritedPipe));
             assert!(!result.capture.is_complete());
-            assert_eq!(result.output.exit_code, 42);
-            assert!(!result.output.timed_out);
         } else if mode != "signal-live" {
             assert_eq!(result.cleanup_failure, None);
             assert!(result.capture.is_complete());
             assert!(!directory.join("descendant-finished").exists());
             assert!(result.output.stdout.contains("direct stdout sentinel"));
             assert!(result.output.stderr.contains("direct stderr sentinel"));
-            assert_eq!(result.output.timed_out, mode == "timeout");
-            let expected = match mode.as_str() {
-                "timeout" => -1,
-                "exit42" => 42,
-                _ => 0,
-            };
-            assert_eq!(result.output.exit_code, expected);
         }
+        let (exit_code, timed_out) = match mode.as_str() {
+            "timeout" | "escape-timeout" => (-1, true),
+            "exit42" | "escape" => (42, false),
+            _ => (0, false),
+        };
+        assert_eq!(result.output.exit_code, exit_code);
+        assert_eq!(result.output.timed_out, timed_out);
         println!(
             "{mode} iteration {iteration}: {elapsed:?}, cleanup={:?}",
             result.cleanup_failure
@@ -316,7 +326,9 @@ fn direct_exit_preserves_zero_and_nonzero_status_with_inherited_pipes() {
 #[test]
 #[serial_test::serial]
 fn escaped_inherited_pipe_returns_typed_cleanup_failure_within_allowance() {
-    external_probe("escape");
+    for mode in ["escape0", "escape", "escape-timeout"] {
+        external_probe(mode);
+    }
 }
 
 #[test]

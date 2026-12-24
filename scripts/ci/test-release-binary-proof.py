@@ -207,9 +207,15 @@ class BinaryProof(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.storage = tempfile.TemporaryDirectory(prefix="shipper-binary-proof-tests-")
+        cls.addClassCleanup(cls.storage.cleanup)
         cls.repo = Path(cls.storage.name)
         cls.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        cls.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        # A parent such as `cargo +stable test` exports its rustup selection.
+        # Build and inspect the synthetic archive with the checkout's release pin.
+        cls.env.update(
+            GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+            RUSTUP_TOOLCHAIN=TOOLCHAIN, RUSTUP_AUTO_INSTALL="0",
+        )
         checked(["git", "init", "--quiet"], cwd=cls.repo, env=cls.env)
         for key, value in {"user.name": "Release proof fixture", "user.email": "fixture@example.invalid",
                            "commit.gpgsign": "false", "tag.gpgsign": "false"}.items():
@@ -226,7 +232,13 @@ class BinaryProof(unittest.TestCase):
         cls.tree = checked(["git", "rev-parse", "HEAD^{tree}"], cwd=cls.repo, env=cls.env)
         cls.env.update(APPROVED_SHA=cls.sha, APPROVED_TREE=cls.tree, APPROVED_VERSION=VERSION)
         cls.lock_digest = sha256((cls.repo / "Cargo.lock").read_bytes())
-        rustc = checked(["rustc", "-vV"], cwd=cls.repo, env=cls.env)
+        try:
+            rustc = checked(["rustc", "-vV"], cwd=cls.repo, env=cls.env)
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                "Could not run rustc for the release fixture. With rustup, install the pin "
+                f"using `rustup toolchain install {TOOLCHAIN}`.\n{error.stderr.strip()}"
+            ) from error
         cls.native_target = next(line.removeprefix("host: ") for line in rustc.splitlines() if line.startswith("host: "))
         if cls.native_target not in TARGETS:
             raise RuntimeError(f"native fixture requires a release target host, observed {cls.native_target}")
@@ -235,10 +247,6 @@ class BinaryProof(unittest.TestCase):
         executable = cls.repo / TARGETS[cls.native_target][3]
         checked(["rustc", "--edition=2021", str(source), "-o", str(executable)], cwd=cls.repo, env=cls.env)
         cls.native_data = executable.read_bytes()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.storage.cleanup()
 
     def setUp(self):
         self.artifacts = self.repo / "artifacts"
