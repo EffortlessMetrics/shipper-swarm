@@ -38,6 +38,7 @@ impl Drop for DescendantCleanup {
         let deadline = Instant::now() + Duration::from_secs(2);
         while self.0.join("descendant-ready").exists()
             && !self.0.join("descendant-finished").exists()
+            && !self.0.join("descendant-expired").exists()
             && Instant::now() < deadline
         {
             thread::sleep(Duration::from_millis(10));
@@ -97,8 +98,16 @@ fn cleanup_hold_from_real_cargo_precedes_exit_timeout_registry_and_resume() {
                 // that publication stopped while the escaped pipe was still open.
                 assert!(
                     td.path().join("descendant-ready").exists()
-                        && !td.path().join("descendant-finished").exists(),
+                        && !td.path().join("descendant-finished").exists()
+                        && !td.path().join("descendant-expired").exists(),
                     "{mode}, parallel={parallel}: expected a live pipe holder"
+                );
+                // Stop the holder before replay. Only an observed stop request
+                // writes this marker, and the hold must outlive the process.
+                drop(descendant);
+                assert!(
+                    td.path().join("descendant-finished").exists(),
+                    "{mode}, parallel={parallel}: pipe holder did not acknowledge cleanup"
                 );
                 assert_eq!(cargo_calls(td.path()), 1);
                 assert_eq!(
@@ -163,13 +172,6 @@ fn cleanup_hold_from_real_cargo_precedes_exit_timeout_registry_and_resume() {
                 assert_eq!(cargo_calls(td.path()), 1);
                 assert_eq!(*registry.seen.lock().unwrap(), [404]);
             });
-            // A crashed holder can leave the ready marker behind. Require its
-            // acknowledgement after sending the stop request on the success path.
-            drop(descendant);
-            assert!(
-                td.path().join("descendant-finished").exists(),
-                "{mode}, parallel={parallel}: pipe holder did not acknowledge cleanup"
-            );
         }
     }
 }

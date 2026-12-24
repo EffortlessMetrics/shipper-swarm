@@ -39,10 +39,14 @@ fn cleanup_process_fixture() {
         // Finite fixture lifetime is a backup to the parent test's watchdog and
         // cleanup. It must substantially exceed the production cleanup bound.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline && !Path::new("stop-descendant").exists() {
+        while !Path::new("stop-descendant").exists() {
+            if Instant::now() >= deadline {
+                fs::write("descendant-expired", "expired").unwrap();
+                std::process::exit(0);
+            }
             thread::sleep(Duration::from_millis(10));
         }
-        fs::write("descendant-finished", "finished").unwrap();
+        fs::write("descendant-finished", "stopped").unwrap();
         std::process::exit(0);
     }
 
@@ -133,6 +137,10 @@ fn stop_escaped_descendant(directory: &Path) {
     fs::write(directory.join("stop-descendant"), "stop").unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     while !finished.exists() {
+        assert!(
+            !directory.join("descendant-expired").exists(),
+            "pipe holder expired"
+        );
         assert!(Instant::now() < deadline, "pipe holder did not stop");
         thread::sleep(Duration::from_millis(10));
     }
@@ -230,6 +238,7 @@ fn cleanup_supervisor_probe() {
             assert_eq!(result.cleanup_failure, None);
             assert!(result.capture.is_complete());
             assert!(!directory.join("descendant-finished").exists());
+            assert!(!directory.join("descendant-expired").exists());
             assert!(result.output.stdout.contains("direct stdout sentinel"));
             assert!(result.output.stderr.contains("direct stderr sentinel"));
         }

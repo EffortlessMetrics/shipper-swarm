@@ -203,6 +203,27 @@ class PythonSetup(unittest.TestCase):
         self.assertEqual(native, public)
 
 
+def fixture_compiler_info(repo, env):
+    try:
+        return checked(["rustc", "-vV"], cwd=repo, env=env)
+    except (FileNotFoundError, subprocess.CalledProcessError) as error:
+        detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) else str(error)
+        raise RuntimeError(
+            "Could not run rustc for the release fixture. Check PATH and, with rustup, "
+            f"install the pin using `rustup toolchain install {TOOLCHAIN}`.\n{detail}"
+        ) from error
+
+
+class FixtureSetup(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX executable lookup")
+    def test_missing_rustc_reports_install_command(self):
+        with tempfile.TemporaryDirectory() as empty:
+            with self.assertRaises(RuntimeError) as failure:
+                fixture_compiler_info(empty, {"PATH": empty})
+        self.assertIsInstance(failure.exception.__cause__, FileNotFoundError)
+        self.assertIn(f"rustup toolchain install {TOOLCHAIN}", str(failure.exception))
+
+
 class BinaryProof(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -232,13 +253,7 @@ class BinaryProof(unittest.TestCase):
         cls.tree = checked(["git", "rev-parse", "HEAD^{tree}"], cwd=cls.repo, env=cls.env)
         cls.env.update(APPROVED_SHA=cls.sha, APPROVED_TREE=cls.tree, APPROVED_VERSION=VERSION)
         cls.lock_digest = sha256((cls.repo / "Cargo.lock").read_bytes())
-        try:
-            rustc = checked(["rustc", "-vV"], cwd=cls.repo, env=cls.env)
-        except subprocess.CalledProcessError as error:
-            raise RuntimeError(
-                "Could not run rustc for the release fixture. With rustup, install the pin "
-                f"using `rustup toolchain install {TOOLCHAIN}`.\n{error.stderr.strip()}"
-            ) from error
+        rustc = fixture_compiler_info(cls.repo, cls.env)
         cls.native_target = next(line.removeprefix("host: ") for line in rustc.splitlines() if line.startswith("host: "))
         if cls.native_target not in TARGETS:
             raise RuntimeError(f"native fixture requires a release target host, observed {cls.native_target}")
