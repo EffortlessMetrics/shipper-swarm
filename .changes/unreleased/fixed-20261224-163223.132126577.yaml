@@ -1,0 +1,6 @@
+kind: fixed
+body: Reject packaged executable plans and native smoke receipts with the wrong plan ID for the one-package offline fixture.
+time: 2026-12-24T16:32:23.132126577Z
+custom:
+    Audience: Maintainers
+    Importance: Detailed
