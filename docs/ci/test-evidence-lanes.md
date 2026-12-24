@@ -213,6 +213,17 @@ following read-only command with an authenticated GitHub CLI.
 python3 -IB scripts/ci/queue_admission.py --check "$pr"
 ```
 
+On failure the command exits with status 1 and writes `NOT_PROVEN` to
+stderr. Do not enqueue. Check the reported condition before repeating work.
+
+| Condition | Next step |
+|---|---|
+| GitHub CLI authentication or API failure | Check `gh auth status --hostname github.com` and access to the repository and its rules. Keep the same checks enabled. |
+| Draft or wrong base branch | Confirm the PR is ready and targets `main`. A draft cannot request admission. |
+| Base changed or merge conflict | Reconcile with current `main`, fetch the new test merge and repeat local proof and review. |
+| Missing review attachment | Check the latest submitted maintainer review on this head. A PR description or an edit cannot request admission. |
+| Missing or pending admission result | Inspect **Review for merge queue** for that review. Wait for an active run before submitting anything again. |
+
 The JSON identifies the PR, review, receipt digest, head, base, test
 merge and tree, queue, ruleset, provider, workflow blob, check, run and
 attempt, artifact ID and archive digest. The Actions run retains the
