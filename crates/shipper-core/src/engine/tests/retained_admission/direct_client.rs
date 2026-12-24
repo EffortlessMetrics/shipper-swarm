@@ -91,3 +91,65 @@ fn direct_parallel_rejects_a_client_for_another_registry_before_admission() -> R
     }
     Ok(())
 }
+
+#[test]
+#[serial]
+fn direct_parallel_preserves_the_clients_sparse_index_and_cache() -> Result<()> {
+    let index = r#"{"name":"demo","vers":"0.1.0"}"#;
+    for alias in [false, true] {
+        let mut fixture = Fixture::new(true, false);
+        let server = spawn_registry_server(
+            std::collections::BTreeMap::from([(
+                "/de/mo/demo".to_owned(),
+                vec![(200, index.to_owned())],
+            )]),
+            1,
+        );
+        fixture.ws = planned_workspace(&fixture.ws.workspace_root, server.base_url.clone());
+        let mut registry = fixture.ws.plan.registry.clone();
+        if alias {
+            registry.index_base = Some(format!("sparse+{}/", server.base_url));
+        }
+        let cache = fixture.ws.workspace_root.join("custom-cache");
+        let client = test_registry_client(registry)?.with_cache_dir(cache.clone());
+        let mut opts = fixture.opts.clone();
+        opts.readiness.enabled = true;
+        opts.readiness.method = crate::types::ReadinessMethod::Index;
+        opts.registry_policies.clear();
+        let mut supplied = init_state(&fixture.ws, &fixture.ws.workspace_root.join("seed"))?;
+        let publish = |opts: &RuntimeOptions, supplied: &mut ExecutionState| {
+            fixture.with_cargo("71", || {
+                parallel::run_publish_parallel(
+                    &fixture.ws,
+                    opts,
+                    supplied,
+                    &fixture.state_dir,
+                    &client,
+                    &mut CollectingReporter::default(),
+                )
+            })
+        };
+        if alias {
+            // Different spellings require policy validation for both URLs.
+            // Trust configured on the client alone cannot establish that.
+            let before = fixture.snapshot()?;
+            let error = publish(&opts, &mut supplied)
+                .expect_err("the runtime has not opted into loopback normalization");
+            ensure!(is_publish_admission_error(&error), "{error:#}");
+            ensure!(format!("{error:#}").contains("registry client"));
+            ensure!(server.seen.lock().unwrap().is_empty());
+            ensure!(!cache.exists() && fixture.snapshot()? == before);
+            opts.registry_policies
+                .clone_from(&fixture.opts.registry_policies);
+        }
+        let receipts = publish(&opts, &mut supplied)?;
+        ensure!(receipts.len() == 1 && receipts[0].attempts == 0);
+        ensure!(matches!(receipts[0].state, PackageState::Skipped { .. }));
+        ensure!(fixture.cargo_calls() == 0 && fixture.registry.hits() == 0);
+        ensure!(fs::read_to_string(cache.join("de/mo/demo"))? == index);
+        ensure!(!fixture.state_dir.join("cache").exists());
+        ensure!(server.seen.lock().unwrap().as_slice() == ["/de/mo/demo"]);
+        server.join();
+    }
+    Ok(())
+}

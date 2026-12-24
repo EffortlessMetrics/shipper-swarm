@@ -283,7 +283,9 @@ pub(crate) fn replay_buffered_messages_to_host(
 /// The supplied client must target the plan's Cargo registry name, API and
 /// index. A mismatch is refused before acquiring the lock or issuing requests,
 /// even with a forced resume. Matching clients retain their cache and transport
-/// configuration.
+/// configuration. If index spellings differ, both must resolve to the same URL
+/// under `opts.registry_policies`. For a loopback rehearsal, either use the same
+/// spelling or explicitly permit loopback in both the client and the options.
 pub fn run_publish_parallel(
     ws: &crate::plan::PlannedWorkspace,
     opts: &RuntimeOptions,
