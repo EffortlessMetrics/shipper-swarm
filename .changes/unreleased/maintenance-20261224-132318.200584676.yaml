@@ -1,0 +1,6 @@
+kind: maintenance
+body: Show how to run both shipper-types examples against a local checkout and link shipper-webhook to the delivery guide available before promotion.
+time: 2026-12-24T13:23:18.200584676Z
+custom:
+    Audience: Embedders
+    Importance: Maintenance
