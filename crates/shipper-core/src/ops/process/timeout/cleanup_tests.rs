@@ -87,7 +87,7 @@ fn cleanup_process_fixture() {
             std::process::exit(55);
         }
         "exit0" | "escape0" | "closed-pipes" | "repeated" | "signal-live" => std::process::exit(0),
-        "exit42" | "escape" => std::process::exit(42),
+        "exit42" | "escape" | "escape-no-timeout" => std::process::exit(42),
         _ => panic!("unknown fixture mode"),
     }
 }
@@ -179,7 +179,8 @@ fn cleanup_supervisor_probe() {
             &directory,
             match mode.as_str() {
                 "timeout" => Some(Duration::from_millis(500)),
-                "escape-timeout" => Some(Duration::from_secs(1)),
+                // Both publish schedulers set a deadline, even on early exit.
+                "escape0" | "escape" | "escape-timeout" => Some(Duration::from_secs(1)),
                 _ => None,
             },
             50,
@@ -234,7 +235,7 @@ fn cleanup_supervisor_probe() {
         }
         let (exit_code, timed_out) = match mode.as_str() {
             "timeout" | "escape-timeout" => (-1, true),
-            "exit42" | "escape" => (42, false),
+            "exit42" | "escape" | "escape-no-timeout" => (42, false),
             _ => (0, false),
         };
         assert_eq!(result.output.exit_code, exit_code);
@@ -326,7 +327,7 @@ fn direct_exit_preserves_zero_and_nonzero_status_with_inherited_pipes() {
 #[test]
 #[serial_test::serial]
 fn escaped_inherited_pipe_returns_typed_cleanup_failure_within_allowance() {
-    for mode in ["escape0", "escape", "escape-timeout"] {
+    for mode in ["escape-no-timeout", "escape0", "escape", "escape-timeout"] {
         external_probe(mode);
     }
 }

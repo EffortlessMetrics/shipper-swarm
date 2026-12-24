@@ -76,7 +76,7 @@ fn cleanup_hold_from_real_cargo_precedes_exit_timeout_registry_and_resume() {
     for parallel in [false, true] {
         for mode in ["escape0", "escape", "escape-timeout"] {
             let td = tempdir().unwrap();
-            let _descendant = DescendantCleanup(td.path().to_path_buf());
+            let descendant = DescendantCleanup(td.path().to_path_buf());
             let bin = td.path().join("bin");
             write_cleanup_cargo(&bin);
             fs::write(td.path().join("mode"), mode).unwrap();
@@ -163,6 +163,13 @@ fn cleanup_hold_from_real_cargo_precedes_exit_timeout_registry_and_resume() {
                 assert_eq!(cargo_calls(td.path()), 1);
                 assert_eq!(*registry.seen.lock().unwrap(), [404]);
             });
+            // A crashed holder can leave the ready marker behind. Require its
+            // acknowledgement after sending the stop request on the success path.
+            drop(descendant);
+            assert!(
+                td.path().join("descendant-finished").exists(),
+                "{mode}, parallel={parallel}: pipe holder did not acknowledge cleanup"
+            );
         }
     }
 }
