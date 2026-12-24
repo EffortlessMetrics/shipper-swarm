@@ -160,6 +160,19 @@ pub(super) fn validate_same_registry(
 ) -> Result<()> {
     // The historical plan hash omits the Cargo name and index. A plan
     // override must never redirect an existing attempt to another registry.
+    if !registry_targets_match(previous_registry, current_registry, opts) {
+        bail!(
+            "retained registry does not match the current target. Preserve the evidence and restore the original registry name, API and index before retrying"
+        );
+    }
+    Ok(())
+}
+
+pub(in crate::engine) fn registry_targets_match(
+    previous_registry: &crate::types::Registry,
+    current_registry: &crate::types::Registry,
+    opts: &RuntimeOptions,
+) -> bool {
     // CLI and library callers may represent the same default crates.io
     // index implicitly or explicitly. Compare the policy-validated URLs
     // when their spellings differ, without resolving either host.
@@ -168,16 +181,10 @@ pub(super) fn validate_same_registry(
         let current = crate::engine::validated_registry_identity(current_registry.clone(), opts)?;
         Ok(previous.index_base() == current.index_base())
     };
-    if previous_registry.name != current_registry.name
-        || previous_registry.api_base != current_registry.api_base
-        || (previous_registry.index_base != current_registry.index_base
-            && !same_index().unwrap_or(false))
-    {
-        bail!(
-            "retained registry does not match the current target. Preserve the evidence and restore the original registry name, API and index before retrying"
-        );
-    }
-    Ok(())
+    previous_registry.name == current_registry.name
+        && previous_registry.api_base == current_registry.api_base
+        && (previous_registry.index_base == current_registry.index_base
+            || same_index().unwrap_or(false))
 }
 
 pub(in crate::engine) fn record_execution_start(

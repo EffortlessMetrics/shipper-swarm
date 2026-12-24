@@ -280,9 +280,12 @@ pub(crate) fn replay_buffered_messages_to_host(
 /// controlled-stop evidence on a recoverable failure. Success returns package
 /// receipts without writing a full receipt or an `ExecutionFinished` marker.
 ///
-/// Preserves the preconfigured registry client (including cache directory and
-/// transport configuration) while adapting host reporters for parallel
-/// execution.
+/// The supplied client must target the plan's Cargo registry name, API and
+/// index. A mismatch is refused before acquiring the lock or issuing requests,
+/// even with a forced resume. Matching clients retain their cache and transport
+/// configuration. If index spellings differ, both must resolve to the same URL
+/// under `opts.registry_policies`. For a loopback rehearsal, either use the same
+/// spelling or explicitly permit loopback in both the client and the options.
 pub fn run_publish_parallel(
     ws: &crate::plan::PlannedWorkspace,
     opts: &RuntimeOptions,
@@ -294,6 +297,12 @@ pub fn run_publish_parallel(
     crate::ops::process::interruption::check()?;
     super::validate_retry_options(opts)?;
     crate::engine::publish::admission::ensure_no_cleanup_hold(st)?;
+    if !super::publish::bootstrap::registry_targets_match(reg.registry(), &ws.plan.registry, opts) {
+        return Err(anyhow::anyhow!(
+            "parallel registry client does not match the planned registry name, API and index"
+        )
+        .context(super::PublishAdmissionError));
+    }
     // Direct calls always schedule complete dependency levels, independently
     // of the flag used by the full orchestrator to select its scheduler.
     let mut admission_opts = opts.clone();
