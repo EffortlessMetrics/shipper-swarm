@@ -141,8 +141,8 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
     (
         "clippy::fallible_impl_from",
-        "pub struct Id(u8); impl From<&str> for Id { fn from(s: &str) -> Self { Self(s.parse().unwrap()) } }",
-        "pub struct Id(pub u8); impl TryFrom<&str> for Id { type Error = std::num::ParseIntError; fn try_from(s: &str) -> Result<Self, Self::Error> { s.parse().map(Self) } }",
+        "pub struct Id(pub u8); impl From<u16> for Id { fn from(n: u16) -> Self { Self(u8::try_from(n).unwrap()) } }",
+        "pub struct Id(pub u8); impl TryFrom<u16> for Id { type Error = std::num::TryFromIntError; fn try_from(n: u16) -> Result<Self, Self::Error> { u8::try_from(n).map(Self) } }",
     ),
     (
         "clippy::unchecked_time_subtraction",
