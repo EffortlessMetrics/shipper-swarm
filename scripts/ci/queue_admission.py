@@ -72,10 +72,50 @@ QUERY = """query($number:Int!, $readQueueConfig:Boolean!) {
 }"""
 
 
+def check_graphql_access(response):
+    # gh can exit nonzero even for HTTP 200. Use only recognized fields for
+    # diagnostics and never turn partial data into a successful API read.
+    errors = response.get("errors") if isinstance(response, dict) else None
+    if isinstance(errors, list):
+        for error in errors:
+            if not isinstance(error, dict):
+                continue
+            if error.get("type") == "RATE_LIMITED":
+                raise ValueError("incomplete GitHub response. Wait for the GraphQL rate limit to reset")
+            if error.get("type") == "FORBIDDEN":
+                if error.get("path") == ["repository", "mergeQueue", "configuration"]:
+                    raise ValueError("incomplete GitHub response. Check maintainer access to mergeQueue.configuration")
+                raise ValueError("incomplete GitHub response. Check GraphQL access to the repository")
+
+
+def github_bytes(path, *args):
+    # Never echo a full GraphQL request, response body or artifact redirect.
+    operation = "GraphQL" if path == "graphql" else "REST"
+    if path.endswith("/zip"):
+        operation = "artifact download"
+    try:
+        return subprocess.check_output(["gh", "api", "--hostname", "github.com", path, *args],
+                                       stderr=subprocess.PIPE, timeout=30)
+    except FileNotFoundError:
+        raise ValueError("GitHub CLI (gh) is missing from PATH") from None
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"GitHub {operation} timed out after 30 seconds") from None
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 4:
+            raise ValueError("GitHub CLI needs authentication. Check gh auth status --hostname github.com") from None
+        if path == "graphql" and error.stdout:
+            try:
+                response = json.loads(error.stdout)
+            except (ValueError, RecursionError):
+                response = None
+            check_graphql_access(response)
+        status = re.search(rb"\bHTTP [1-5][0-9]{2}\b", error.stderr or b"")
+        reason = status[0].decode() if status else f"gh exit {error.returncode}"
+        raise ValueError(f"GitHub {operation} failed ({reason}). Check repository access and availability") from None
+
+
 def api(path, *args):
-    data = subprocess.check_output(["gh", "api", "--hostname", "github.com", path, *args],
-                                   timeout=30)
-    return json.loads(data)
+    return json.loads(github_bytes(path, *args))
 
 
 def repo(path):
@@ -93,6 +133,7 @@ def live(number, *, actions=False):
     # up front and never retry a failed request with fewer checks.
     response = api("graphql", "-F", f"number={number}", "-F",
                    "readQueueConfig=" + ("false" if actions else "true"), "-f", f"query={QUERY}")
+    check_graphql_access(response)
     require(not response.get("errors"), "incomplete GitHub response")
     return response["data"]["repository"]
 
@@ -143,16 +184,23 @@ def complete(connection):
 def candidate(data):
     pr = data["pullRequest"]
     rule = data["ref"]["refUpdateRule"]
-    require(pr["state"] == "OPEN" and pr["isDraft"] is False
-            and pr["headRepository"]["nameWithOwner"] == REPO and pr["baseRefName"] == "main"
-            and pr["baseRefOid"] == data["ref"]["target"]["oid"], "draft, fork or stale base")
+    require(pr is not None, "check the PR number and repository access")
+    require(pr["state"] == "OPEN", "PR is not open")
+    require(pr["isDraft"] is False, "draft PRs cannot enter the merge queue")
+    require(pr["headRepository"] is not None, "source repository unavailable")
+    require(pr["headRepository"]["nameWithOwner"] == REPO, "PR must come from the same repository")
+    require(pr["baseRefName"] == "main", "PR must target main")
+    require(pr["baseRefOid"] == data["ref"]["target"]["oid"], "base changed. Refresh the test merge and proof")
     require(type(rule["requiredApprovingReviewCount"]) is int
-            and type(rule["requiresConversationResolution"]) is bool
-            and (pr["reviewDecision"] == "APPROVED" or
-                 (pr["reviewDecision"] is None and rule["requiredApprovingReviewCount"] == 0))
-            and all(r["state"] != "CHANGES_REQUESTED" for r in complete(pr["latestOpinionatedReviews"]))
-            and all(t["isResolved"] is True for t in complete(pr["reviewThreads"])),
-            "review or conversation unresolved")
+            and type(rule["requiresConversationResolution"]) is bool, "review requirements unavailable")
+    require(pr["reviewDecision"] != "CHANGES_REQUESTED"
+            and all(r["state"] != "CHANGES_REQUESTED" for r in complete(pr["latestOpinionatedReviews"])),
+            "address requested changes before queueing")
+    require(pr["reviewDecision"] == "APPROVED" or
+            (pr["reviewDecision"] is None and rule["requiredApprovingReviewCount"] == 0),
+            "required review approval missing or unavailable")
+    require(all(t["isResolved"] is True for t in complete(pr["reviewThreads"])),
+            "resolve outstanding review conversations before queueing")
     return pr
 
 
@@ -175,12 +223,14 @@ def review_time(value):
 def trusted_review(pr, subject):
     reviews = complete(pr["reviews"])
     marked = [r for r in reviews if r["authorCanPushToRepository"] and proof.MARKER in r["body"]]
-    require(marked, "missing current review attachment")
+    require(marked, "missing current review attachment. Check the submitted maintainer review")
     review = max(marked, key=lambda r: review_time(r["submittedAt"]))
-    require(review and review["state"] in ("COMMENTED", "APPROVED")
-            and review["lastEditedAt"] is None and review["commit"]["oid"] == subject["head"]
-            and review["author"]["__typename"] == "User" and review["authorCanPushToRepository"] is True,
-            "missing, stale, edited or untrusted review")
+    require(review["state"] in ("COMMENTED", "APPROVED"), "expected a submitted comment or approval")
+    require(review["lastEditedAt"] is None, "edited review. Submit a new review after revalidation")
+    require(review["commit"] and review["commit"]["oid"] == subject["head"],
+            "review does not match the current head. Refresh local proof and review")
+    require(review["author"]["__typename"] == "User" and review["authorCanPushToRepository"] is True,
+            "untrusted review author")
     login = review["author"]["login"]
     # Editing an older comment can withdraw a decision without changing its
     # position in the list. Refuse ambiguous ties at GitHub's time resolution.
@@ -217,6 +267,7 @@ def review_event(event, env, subject, review):
 
 
 def admission_check(pr, subject, review, submitting=False):
+    require(pr["statusCheckRollup"] is not None, "GitHub check inventory unavailable")
     checks = complete(pr["statusCheckRollup"]["contexts"])
     # GitHub creates a dependent result only after the producer finishes.
     # An absent result alone cannot show that the old route is inactive.
@@ -239,10 +290,12 @@ def admission_check(pr, subject, review, submitting=False):
                     and c["checkSuite"]["workflowRun"]["event"] == "pull_request_review"
                     for c in matching), "another workflow already owns this PR result")
         return {}
-    require(len(matching) == 1, "missing or ambiguous admission result")
+    require(matching, "missing admission result. Check the Review for merge queue workflow")
+    require(len(matching) == 1, "ambiguous admission results. Inspect the required check providers")
     check = matching[0]
-    require(check["isRequired"] is True and check["status"] == "COMPLETED"
-            and check["conclusion"] == "SUCCESS", "required admission did not succeed")
+    require(check.get("isRequired") is True, "admission check is not marked required")
+    require(check["status"] == "COMPLETED", "wait for the admission check to finish")
+    require(check["conclusion"] == "SUCCESS", "required admission did not succeed. Inspect the workflow run")
     suite = check["checkSuite"]
     run = suite["workflowRun"]
     require(suite["app"]["databaseId"] == APP and suite["commit"]["oid"] in
@@ -274,8 +327,7 @@ def verify_archive(check, expected):
     # In the merge group, also compare the exact bytes retained by Actions.
     # Never extract a ZIP or log a temporary download URL.
     path = f"repos/{REPO}/actions/artifacts/{check['artifact']}/zip"
-    raw = subprocess.check_output(["gh", "api", "--hostname", "github.com", path],
-                                  stderr=subprocess.PIPE, timeout=30)
+    raw = github_bytes(path)
     require(check["digest"] == "sha256:" + proof.digest(raw), "admission archive digest changed")
     with zipfile.ZipFile(BytesIO(raw)) as archive:
         require(archive.namelist() == ["shipper-admission.json"]
@@ -316,7 +368,9 @@ def verify(number, event=None, *, group=None, plan=False):
     data = live(number, actions=actions)
     rule = check_rules(data, repo("branches/main"), repo("rules/branches/main"), actions=actions)
     pr = candidate(data)
-    require(pr["number"] == number and pr["mergeable"] == "MERGEABLE", "test merge not ready")
+    require(pr["number"] == number, "unexpected PR number")
+    require(pr["mergeable"] != "CONFLICTING", "resolve merge conflicts and refresh the proof")
+    require(pr["mergeable"] == "MERGEABLE", "GitHub has not confirmed mergeability. Check the PR and retry")
     subject = current_subject(pr)
     result = dict(**subject, pull_request_id=pr["id"], app=APP, ruleset=rule, queue=data["mergeQueue"]["id"])
     identity = group_identity(group, pr, subject) if group is not None else {}

@@ -1,10 +1,11 @@
 """Offline controls for the live queue and review provider."""
 
 import base64
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,6 +18,61 @@ from test_queue_proof import DECISION, SUBJECT, TOOLS
 
 def page(*nodes):
     return dict(nodes=list(nodes), pageInfo={"hasNextPage": False})
+
+
+class Diagnostics(unittest.TestCase):
+    def test_cli_failure_is_bounded_and_never_retries_a_weaker_query(self):
+        argv = ["gh", "api", "graphql", "-f", "query=private"]
+        for failure, hint in [
+            (FileNotFoundError(), "PATH"),
+            (subprocess.TimeoutExpired(argv, 30), "timed out"),
+            (subprocess.CalledProcessError(4, argv), "gh auth status"),
+            (subprocess.CalledProcessError(1, argv, stderr=b"private (HTTP 403)"), "HTTP 403"),
+            (subprocess.CalledProcessError(1, argv, output=b"private"), "exit 1"),
+            (subprocess.CalledProcessError(1, argv, output=b'{"data":{"repository":{}}}'), "exit 1"),
+        ]:
+            with self.subTest(hint=hint):
+                with (
+                    patch.object(gate.subprocess, "check_output", side_effect=failure) as gh,
+                    patch("sys.argv", ["queue_admission.py", "--check", "458"]),
+                    patch("sys.stdout", StringIO()) as out,
+                    patch("sys.stderr", StringIO()) as err,
+                    self.assertRaises(SystemExit) as caught,
+                ):
+                    gate.main()
+                self.assertEqual(caught.exception.code, 1)
+                self.assertEqual(out.getvalue(), "")
+                message = err.getvalue()
+                self.assertTrue(message.startswith("NOT_PROVEN"))
+                self.assertIn(hint, message)
+                self.assertNotIn("private", message)
+                self.assertEqual(len(message.splitlines()), 1)
+                gh.assert_called_once()
+                self.assertEqual(gh.call_args.kwargs["stderr"], subprocess.PIPE)
+
+    def test_archive_failure_keeps_redirects_private(self):
+        failure = subprocess.CalledProcessError(1, ["gh"], stderr=b"private redirect (HTTP 410)")
+        with patch.object(gate.subprocess, "check_output", side_effect=failure) as gh, \
+                self.assertRaisesRegex(ValueError, "artifact download failed.*HTTP 410") as caught:
+            gate.verify_archive({"artifact": 123}, b"")
+        self.assertNotIn("private", str(caught.exception))
+        self.assertEqual(gh.call_args.kwargs["stderr"], subprocess.PIPE)
+
+    def test_graphql_permissions_survive_cli_errors_without_echoing_output(self):
+        for code, path, hint in [
+            ("FORBIDDEN", ["repository", "mergeQueue", "configuration"], "mergeQueue.configuration"),
+            ("FORBIDDEN", ["repository", "private"], "GraphQL access"),
+            ("RATE_LIMITED", [], "rate limit"),
+        ]:
+            payload = json.dumps({"errors": [{"type": code, "path": path, "message": "private"}]}).encode()
+            denied = subprocess.CalledProcessError(1, ["gh"], output=payload, stderr=b"private (HTTP 403)")
+            for response in (payload, denied):
+                with self.subTest(path=path, response=type(response)), \
+                        patch.object(gate.subprocess, "check_output", side_effect=[response]) as gh, \
+                        self.assertRaisesRegex(ValueError, hint) as caught:
+                    gate.live(458)
+                self.assertNotIn("private", str(caught.exception))
+                gh.assert_called_once()
 
 
 class Admission(unittest.TestCase):
@@ -94,6 +150,37 @@ class Admission(unittest.TestCase):
             with self.subTest(field=key, value=value), patch.dict(obj, {key: value}), \
                     self.assertRaises((ValueError, KeyError, TypeError)):
                 gate.verify(458, event)
+
+    def test_check_identifies_the_blocking_condition(self):
+        contexts = self.pr["statusCheckRollup"]["contexts"]
+        for obj, field, value, hint in [
+            (self.data, "pullRequest", None, "PR number"),
+            (self.pr, "state", "CLOSED", "not open"),
+            (self.pr, "isDraft", True, "draft"),
+            (self.pr, "headRepository", None, "source repository"),
+            (self.pr, "headRepository", dict(nameWithOwner="other/repo"), "same repository"),
+            (self.pr, "baseRefName", "topic", "target main"),
+            (self.pr, "baseRefOid", "f" * 40, "base changed"),
+            (self.pr, "reviewDecision", "REVIEW_REQUIRED", "approval"),
+            (self.pr, "reviewDecision", "CHANGES_REQUESTED", "requested changes"),
+            (self.pr, "latestOpinionatedReviews", page(dict(state="CHANGES_REQUESTED")), "requested changes"),
+            (self.pr, "reviewThreads", page(dict(isResolved=False)), "conversation"),
+            (self.pr, "mergeable", "CONFLICTING", "conflict"),
+            (self.pr, "mergeable", "UNKNOWN", "retry"),
+            (self.pr, "reviews", page(), "attachment"),
+            (self.review, "lastEditedAt", "2026-12-23T01:12:00Z", "edited review"),
+            (self.review, "commit", dict(oid=SUBJECT["base"]), "current head"),
+            (self.pr, "statusCheckRollup", None, "check inventory"),
+            (contexts, "nodes", [], "missing admission"),
+            (contexts, "nodes", [self.check, self.check], "ambiguous admission"),
+            (self.check, "status", "IN_PROGRESS", "wait"),
+            (self.check, "isRequired", False, "required"),
+            (self.check, "conclusion", "FAILURE", "did not succeed"),
+        ]:
+            with self.subTest(field=field, hint=hint), patch.dict(obj, {field: value}), \
+                    self.assertRaisesRegex(ValueError, hint):
+                gate.verify(458)
+        self.assertEqual(gate.verify(458)["review"], "9999")
 
     def test_submission_can_start_without_a_check_but_admission_cannot(self):
         checks = self.pr["statusCheckRollup"]["contexts"]["nodes"]
