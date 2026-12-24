@@ -342,8 +342,10 @@ the reusable workflow conclusion.
 The workspace jobs install and select Rust 1.95.0 from the start. Only the
 Linux target check follows stable. Fuzz smoke uses nightly. To reproduce the
 stable check locally, run the command in the table from the workspace root.
-The `+stable` selector overrides `rust-toolchain.toml` for that command.
-Use the pinned toolchain for the test suite and release verification.
+For the [lint examples](../CLIPPY_POLICY.md), install Clippy for stable
+and run `cargo +stable test --locked -p xtask --test lint_contract --target x86_64-unknown-linux-gnu`
+on Linux. The `+stable` selector overrides `rust-toolchain.toml` for each
+command. Use the pinned toolchain for the full suite and release verification.
 
 | Job | Predicate | Configured check |
 |---|---|---|
@@ -357,7 +359,7 @@ Use the pinned toolchain for the test suite and release verification.
 | `docs` | Weekly or manual | `cargo doc --workspace --locked --no-deps --document-private-items` with `RUSTDOCFLAGS=-Dwarnings`. |
 | `bdd` | Weekly or manual | Run the `bdd_publish`, `bdd_resume`, and `e2e_rehearse` CLI integration binaries. |
 | `fuzz-smoke` | Weekly or manual | Five targets with a 60-second budget each: `load_state`, `resolve_token`, `schema_version`, `release_levels`, and `redact_output`. |
-| `cross-platform` | Weekly or manual | `cargo +stable check --workspace --locked --target x86_64-unknown-linux-gnu`. This checks compilation on the current stable toolchain for one Linux target. |
+| `cross-platform` | Weekly or manual | `cargo +stable check --workspace --locked --target x86_64-unknown-linux-gnu` followed by the `lint_contract` test above. This covers one Linux target. |
 | `release-build` | Weekly or manual | `cargo build --release --locked` for the default members, followed by a Linux CLI artifact upload. This is release-profile compilation, not publication. |
 
 Policy and both nextest jobs cache `target/debug` so that their report

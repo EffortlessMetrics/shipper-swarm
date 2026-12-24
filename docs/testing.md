@@ -626,8 +626,10 @@ full CI to a candidate. The queue selects a smaller set of jobs.
 Both CI workflows run workspace tests and doc tests on Linux with Rust 1.95.0.
 To check the workspace on current stable as the `cross-platform` job does,
 run `cargo +stable check --workspace --locked --target x86_64-unknown-linux-gnu`.
-This compiles for one Linux target. Use the pinned toolchain for the full
-test suite, which also checks the release compiler identity.
+The same Linux job exercises the [lint examples](CLIPPY_POLICY.md) with
+`cargo +stable test --locked -p xtask --test lint_contract --target x86_64-unknown-linux-gnu`.
+Install Clippy for stable to run that test. Use the pinned toolchain for
+the full test suite, which also checks the release compiler identity.
 
 Broad CI's `release-build` runs `cargo build --release --locked` for the default members
 on weekly and manual runs, then uploads the Linux CLI artifact. The release authority's separate

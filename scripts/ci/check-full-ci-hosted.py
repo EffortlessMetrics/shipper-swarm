@@ -47,7 +47,7 @@ ARTIFACTS = {
 }
 LINT_CACHE = "hosted-ci-${{ runner.os }}-cargo-lint-${{ env.RUSTUP_TOOLCHAIN }}-"
 TEST_CACHE = "hosted-ci-${{ runner.os }}-cargo-tests-${{ env.RUSTUP_TOOLCHAIN }}-"
-STABLE_CACHE = "hosted-ci-${{ runner.os }}-stable-${{ matrix.target }}-${{ steps.stable.outputs.cachekey }}-"
+STABLE_CACHE = "hosted-ci-${{ runner.os }}-stable-tests-${{ matrix.target }}-${{ steps.stable.outputs.cachekey }}-"
 CACHE_SCOPES = {"lint": LINT_CACHE, "test": TEST_CACHE, "bdd": TEST_CACHE, "cross-platform": STABLE_CACHE}
 POLICY_CHECKS = (
     "python3 scripts/ci/check-full-ci-hosted.py --test",
@@ -101,7 +101,17 @@ COMMANDS = {
         f"cargo fuzz run {target} --target x86_64-unknown-linux-gnu -- -max_total_time=60"
         for target in ("load_state", "resolve_token", "schema_version", "release_levels", "redact_output")
     ),),
-    "cross-platform": ("cargo +stable check --workspace --locked --target ${{ matrix.target }}",),
+    "cross-platform": (
+        "cargo +stable check --workspace --locked --target ${{ matrix.target }}",
+        """|
+set -euo pipefail
+log="$RUNNER_TEMP/lint-contract.log"
+cargo +stable test --locked -p xtask --test lint_contract --target ${{ matrix.target }} -- --color never | tee "$log"
+grep -Fxq 'test workspace_rules_fire_at_the_configured_level_and_accept_clean_controls ... ok' "$log" || {
+echo "::error::The stable lint test did not report a pass. Check for an ignored or renamed test."
+exit 1
+}""",
+    ),
     "release-build": ("cargo build --release --locked",),
 }
 INSTALLERS = {
@@ -157,6 +167,7 @@ def check_setup(job, checkout, rust, require):
         inputs["components"] = "rust-src"
     elif job == "cross-platform":
         inputs["targets"] = "${{ matrix.target }}"
+        inputs["components"] = "clippy"
         fields.add("id")
         require(rust.get("id") == "stable", "bind the target cache to the stable compiler")
     require(checkout == expected, f"{job}: check out the event source without persisting credentials")
@@ -425,6 +436,12 @@ def test_mutations(text):
         ("wrong fuzz channel", "RUSTUP_TOOLCHAIN: nightly", "RUSTUP_TOOLCHAIN: stable"),
         ("wrong target setup", "RUSTUP_TOOLCHAIN: stable", "RUSTUP_TOOLCHAIN: nightly"),
         ("unselected stable check", "cargo +stable check", "cargo check"),
+        ("missing stable Clippy", "targets: ${{ matrix.target }}\n          components: clippy",
+         "targets: ${{ matrix.target }}"),
+        ("implicit lint compiler", "cargo +stable test", "cargo test"),
+        ("unrun lint examples", "--test lint_contract", "--test lint_contract --no-run"),
+        ("masked stable test failure", 'set -euo pipefail\n          log="$RUNNER_TEMP/lint-contract.log"',
+         'set -eu\n          log="$RUNNER_TEMP/lint-contract.log"'),
         ("repeated target setup", "run: cargo +stable check",
          "run: rustup target add ${{ matrix.target }}\n      - name: Check\n        run: cargo +stable check"),
         ("unlocked nextest", "nextest run --workspace --locked", "nextest run --workspace"),
@@ -513,6 +530,28 @@ def test_mutations(text):
     print(f"Passed {len(mutants)} rejecting workflow fixtures.")
 
 
+def test_stable_lints(text):
+    jobs = sections(sections(text, 0)["jobs"], 2)
+    script = job_steps(jobs, "cross-platform")[-1]["run"].removeprefix("|\n")
+    script = script.replace("${{ matrix.target }}", "x86_64-unknown-linux-gnu")
+    stub = 'cargo() { echo "$TEST_LINE"; return "$TEST_EXIT"; }\n'
+    passed = "test workspace_rules_fire_at_the_configured_level_and_accept_clean_controls ... ok"
+    with TemporaryDirectory() as directory:
+        for line, status, expected in [
+            (passed, 0, 0),
+            (passed.replace("... ok", "... ignored"), 0, 1),
+            ("test unrelated ... ok", 0, 1),
+            ("running 0 tests", 0, 1),
+            (passed, 101, 101),
+        ]:
+            env = dict(os.environ, RUNNER_TEMP=directory, TEST_LINE=line, TEST_EXIT=str(status))
+            result = subprocess.run(["bash", "-c", stub + script], cwd=directory, env=env,
+                                    capture_output=True, text=True)
+            if result.returncode != expected:
+                raise ValueError(f"stable lint fixture: {line=}, {status=}, {result=}")
+    print("Passed stable lint execution, skipped test and Cargo failure controls.")
+
+
 def test_msrv_invocation(text):
     jobs = sections(sections(text, 0)["jobs"], 2)
     script = job_steps(jobs, "msrv")[-1]["run"].split("\n", 1)[1]
@@ -576,6 +615,7 @@ def main():
         if args.workflow is None:
             test_schedules(schedules)
         test_mutations(text)
+        test_stable_lints(text)
         test_msrv_invocation(text)
     return 0
 
