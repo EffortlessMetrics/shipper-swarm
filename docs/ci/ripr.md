@@ -1,12 +1,20 @@
 # ripr — Static Mutation-Exposure Analysis
 
-This document describes the `ripr` advisory lane for `shipper`: what it does, when it runs, what it means, and how to act on its findings.
+Use [ripr](https://github.com/EffortlessMetrics/ripr) to find behavior that
+tests might miss. Start at the workspace root with the version used in CI.
 
-`ripr` is the external [EffortlessMetrics/ripr](https://github.com/EffortlessMetrics/ripr) CLI (`crates.io/crates/ripr`). Selected merge groups and manual runs use it for advisory analysis. The configuration lives in `ripr.toml` at the workspace root, and the wrapper subcommand is `cargo xtask ripr-pr`.
+```sh
+cargo install ripr --locked --version 0.5.0
+cargo xtask ripr-pr --timeout-ms 450000
+```
+
+Start with `target/ripr/pilot/shipper-result.json`. If the scan completed,
+open `target/ripr/pilot/pilot-summary.md` for the top recommendations.
+Check the affected code against your diff before deciding what to test.
 
 ## What ripr Does
 
-`ripr` is **static mutation-exposure analysis**. The pinned 0.5.0 pilot reads the checked-out repository and checks whether tests could detect changes to the behavior it finds. Its report can include code untouched by the PR. It does **not** find or run actual mutants — mutation testing remains the runtime backstop, scoped to targeted/nightly/release lanes.
+`ripr` is **static mutation-exposure analysis**. The pinned 0.5.0 pilot checks whether tests could detect changes in the checked-out repository. Its report can include code untouched by the PR. Run mutation testing separately to execute concrete mutants.
 
 During drafting, run `cargo xtask ripr-pr` locally to check the following.
 
@@ -17,7 +25,7 @@ an assertion or check that would catch the changed behavior?
 
 Under the hood ripr uses the RIPR model — **Reachability**, **Infection**, **Propagation**, **Revealability** — to classify each probe's exposure evidence.
 
-The three tiers, side by side:
+Use each tool to answer a different question.
 
 | Tier | Question |
 |---|---|
@@ -27,7 +35,7 @@ The three tiers, side by side:
 
 ## Advisory Status
 
-`ripr` is advisory. A failing `ripr` report does not block merge. It is a signal, not a gate.
+`ripr` is advisory. Findings and analysis failures do not block a merge.
 
 Suppressions for findings that are intentionally untested are receipted in `policy/ripr-suppressions.toml`. Each suppression requires a reason and an owner.
 
@@ -49,12 +57,20 @@ It also runs on `workflow_dispatch`. Only verified same-repository PRs reach the
 The pilot runs on GitHub-hosted Ubuntu 24.04.
 The job has 30 minutes for installation, analysis and artifact upload.
 
-The runner caches only the pinned `ripr` executable in a separate tool
-cache keyed by Ubuntu image, architecture and version. A miss or version
+Cargo downloads and the pinned executable have separate caches. The tool
+cache is keyed by Ubuntu image, architecture and version. A miss or version
 mismatch builds from the tool's own lockfile. Every run checks the version,
 analyzes the current checkout and compares both projections with the native
 summary. After a version bump, a manual run on `main` can populate the
 cache for subsequent groups. A cache miss needs no intervention.
+
+The hosted runner performs one scan. It leaves the pinned tool's
+`target/ripr/cache/repo-seam-facts` directory read-only to avoid cloning
+and serializing several gigabytes of classifications that no later step
+reads. RIPR computes the same report in memory. File-level caching and
+all five native outputs stay enabled. A cache-store warning in a latency
+trace is expected for that directory. Local runs keep RIPR's own cache
+defaults.
 
 The pilot analyzes the full checkout. `--base origin/main` is accepted for
 compatibility and has no effect on the analysis. Compare a finding with the
@@ -66,16 +82,35 @@ A new run on the same ref cancels the previous analysis. A push to a PR does not
 
 ## How to Read a ripr Report
 
-Open the selected job and check **Verify complete repository analysis**.
-A green advisory workflow alone cannot establish that the analysis finished.
-Inspect the `ripr-pr` artifact. Its `ripr/pilot/pilot-summary.json` should
-report `scope: repo` and `status: complete`. A missing or partial report is
-incomplete evidence. The workflow retains partial output for diagnosis.
+The wrapper records the child result separately from its own advisory exit.
+In GitHub Actions, check **Verify complete repository analysis** and the
+`ripr-pr` artifact from the current run and attempt. The artifact keeps the
+`ripr/` and `policy/` directories without their local `target/` prefix.
+Retention is 30 days. A missing or expired artifact leaves no verifiable
+report, even if the job is green.
 
-The pilot writes its output under `target/ripr/pilot/`. The wrapper copies
-its JSON and Markdown summaries to `target/policy/ripr-report.*`. CI checks
-both copies against the originals. Cargo downloads and the pinned ripr
-executable have separate caches.
+| Outcome in `ripr/pilot/shipper-result.json` | What to do |
+|---|---|
+| `completed_clean` | The scan found zero actionable seams under the current policy. Continue with the normal tests. |
+| `completed_with_findings` | Check `actionable_seams_total` and inspect `agent-seam-packets.json` for suggested tests. The count covers the whole checkout, including opaque seams. |
+| `timed_out` | Retry with a larger `--timeout-ms`. The pinned tool can exit zero after writing a partial summary. |
+| `partial` | Inspect the native files for missing, malformed or inconsistent output. Rerun with the pinned CLI. |
+| `failed` | Inspect the tool diagnostic, exit code and `ripr.toml`. A nonzero exit cannot certify findings. |
+| `cancelled` | The wrapper observed an interrupt or termination signal in the child. Run again. |
+| `unavailable` | Check `ripr --version` and install the pinned CLI if needed. |
+
+An interrupted wrapper or failed installation can leave no result at all.
+Treat absence as unavailable. Local filesystem errors, redirected output
+directories and a second concurrent wrapper can stop the command before it
+writes a result. Resolve the error before using any files left on disk.
+
+Each run clears just the previous result, five native pilot outputs and
+two policy copies. Only a successful child with a complete repository
+report can populate `target/policy/ripr-report.{json,md}`. The wrapper checks
+the summary, the exposure and packet inventories, and both Markdown headers.
+CI verifies the native sizes and SHA-256 digests against the result, then
+compares both policy copies byte for byte. Partial native files stay available
+for diagnosis. Each job must supply its own verified result.
 
 Findings classify each probe's evidence via `[severity.findings]` in `ripr.toml`. The canonical severity assignments (out of the box):
 
@@ -99,9 +134,9 @@ ripr also classifies seam-level grip via `[severity.seams]` (off/info/warning/no
 
 **`info` and `note` findings are advisory context.** They are not failures; review them when convenient.
 
-## Triggering Full Mutation
+## Triggering Targeted Mutation
 
-If `ripr` raises a `warning`-level finding in a trust-critical crate that you want execution-backed confirmation for, add the `mutation` label before the next queue entry or run `cargo xtask mutants-pr --changed` locally. Trust-critical crates are:
+If `ripr` raises a `warning`-level finding in a trust-critical crate that you want execution-backed confirmation for, add the `mutation` or `full-ci` label before the next queue entry. To check changed files locally, run `cargo xtask mutants-pr --changed --base origin/main` after fetching the base. Prioritize these trust-critical crates.
 
 - `shipper-core` (publish, reconcile, readiness, state)
 - `shipper-encrypt`
@@ -150,23 +185,14 @@ review_after = "2026-08-12"
 
 `finding_id`, `path`, `owner`, and `reason` are required by ripr. `created` and `review_after` are Shipper conventions added so suppressions age out in line with the rest of `policy/`.
 
-## Nightly Mutation Scope
+## Weekly Mutation Scope
 
-Full mutation runs nightly against the trust-critical surface:
-
-```
-shipper-core
-shipper-types
-shipper-encrypt
-shipper-output-sanitizer
-shipper-cargo-failure
-shipper-sparse-index
-shipper-registry
-shipper-cli
-shipper
-```
-
-The mutation workflow uses `.cargo/mutants.toml` to set per-mutant and minimum test timeouts.
+The [mutation workflow](../../.github/workflows/mutation.yml) runs on
+Sundays at 04:00 UTC in the development repository. The weekly and manual
+jobs exercise `shipper-duration`, `shipper-types` and `shipper-config`.
+The label-selected queue job covers changed production Rust files against
+the verified group base. See [test evidence lanes](test-evidence-lanes.md)
+for budgets and interpretation.
 
 ## xtask Integration
 
@@ -174,20 +200,28 @@ The mutation workflow uses `.cargo/mutants.toml` to set per-mutant and minimum t
 # Run ripr's zero-config pilot against the current workspace.
 cargo xtask ripr-pr
 
-# Reproduce CI's 450-second analysis budget. The local default is 30 seconds.
-cargo xtask ripr-pr --base origin/main --timeout-ms 450000
+# Use CI's 450-second analysis budget and faster report hashing.
+# The short command above uses ripr's default 30-second budget.
+cargo --config profile.dev.package.sha2.opt-level=3 xtask ripr-pr --base origin/main --timeout-ms 450000
 
 # Regenerate the public README badge endpoints.
 cargo xtask repo-ripr-badge-artifacts
 ```
 
-`cargo xtask ripr-pr` is a thin wrapper that invokes `ripr pilot --root .` after confirming the external `ripr` binary is on PATH. If `ripr` is not installed locally, the wrapper prints install instructions and exits success — local sessions are never blocked by a missing tool. CI installs a pinned version via `cargo install ripr --locked --version <pinned>` before the wrapper runs.
+The Cargo override optimizes `sha2` for this invocation. It leaves the
+workspace profiles unchanged. The wrapper runs `ripr pilot --root .`
+in the current checkout. A missing
+binary produces an install hint and an advisory success exit. For scripts,
+read the recorded outcome before opening either policy copy.
 
 Use `ripr pilot --help` to see the supported modes and output options.
 
 ## Repo Badges
 
-The public README badges (`ripr` and `ripr+`) are **repo-scoped**, not diff-scoped. Per upstream ripr policy, README badges should count unresolved seam-native exposure gaps under the configured `[severity.seams]` policy — a diff-scoped badge would read `0` on `main` simply because no diff exists, not because the repo is clean. The PR-time pilot artifact remains diff-scoped and is never republished as a README badge.
+The pilot and the public README badges (`ripr` and `ripr+`) both cover
+the whole repository. The badges use a separate ready-mode check and count
+headline-eligible seams. Opaque seams can contribute to the pilot total
+without increasing the badge count. The pilot never updates the badges.
 
 Both endpoint JSON files are committed to `badges/` and served via `raw.githubusercontent.com`:
 

@@ -73,23 +73,65 @@ jobs:
           fi
           echo "$root/bin" >> "$GITHUB_PATH"
 
+      # This runner analyzes exactly one checkout. In ripr 0.5.0 a writable
+      # classification cache clones and serializes the entire seam graph.
+      # Leave the small per-file cache and all reports writable.
+      - name: Skip the disposable RIPR classification cache
+        run: |
+          set -euo pipefail
+          mkdir -p target/ripr/cache
+          mkdir -m 0555 target/ripr/cache/repo-seam-facts
+          test ! -w target/ripr/cache/repo-seam-facts
+
+      # Optimize only the dependency hashing the two large JSON files.
       - name: cargo xtask ripr-pr (advisory)
-        run: cargo xtask ripr-pr --base origin/main --timeout-ms 450000
+        run: cargo --config profile.dev.package.sha2.opt-level=3 xtask ripr-pr --base origin/main --timeout-ms 450000
 
       - name: Verify complete repository analysis
         run: |
-          python3 - <<'PY'
+          python3 -I - <<'PY'
+          import hashlib
           import json
+          import os
           from pathlib import Path
+
           root = Path("target/ripr/pilot")
-          summary = json.loads((root / "pilot-summary.json").read_text())
-          if (summary.get("tool"), summary.get("scope"), summary.get("status")) != ("ripr", "repo", "complete"):
-              raise SystemExit("Missing or partial repository analysis. Inspect the advisory artifact.")
+          result = json.loads((root / "shipper-result.json").read_bytes())
+          outcome = result["outcome"]
+          if outcome in ("unavailable", "failed", "cancelled", "timed_out", "partial"):
+              raise SystemExit(f"RIPR {outcome}. Inspect ripr-pr for diagnostics.")
+          count = result["actionable_seams_total"]
+          if (type(result["schema_version"]) is not int or result["schema_version"] != 1 or
+                  type(result["exit_code"]) is not int or result["exit_code"] != 0 or
+                  result["tool_version"] != "ripr " + os.environ["PILOT_VERSION"] or
+                  result["args"] != ["pilot", "--root", ".", "--timeout-ms", "450000"] or
+                  type(count) is not int or count < 0 or
+                  outcome != ("completed_with_findings" if count else "completed_clean")):
+              raise SystemExit("Unexpected RIPR producer result")
+
+          for name in ("pilot-summary.json", "pilot-summary.md", "repo-exposure.json",
+                       "repo-exposure.md", "agent-seam-packets.json"):
+              path = root / name
+              with path.open("rb") as source:
+                  digest = hashlib.file_digest(source, "sha256").hexdigest()
+              record = result["files"][name]
+              if (type(record["bytes"]) is not int or record["bytes"] <= 0 or
+                      record != {"bytes": path.stat().st_size, "sha256": digest}):
+                  raise SystemExit(f"RIPR output changed after analysis: {name}")
+
+          summary = json.loads((root / "pilot-summary.json").read_bytes())
+          if (type(summary["actionable_seams_total"]) is not int or summary["actionable_seams_total"] != count or
+                  (summary["tool"], summary["scope"], summary["status"]) != ("ripr", "repo", "complete")):
+              raise SystemExit("Incomplete or inconsistent RIPR summary")
           for ext in ("json", "md"):
               native = (root / f"pilot-summary.{ext}").read_bytes()
               if not native or native != Path(f"target/policy/ripr-report.{ext}").read_bytes():
                   raise SystemExit(f"Pilot summary and projection disagree for {ext}")
-          print("Verified complete ripr repository report and both projections")
+          noun = "seam" if count == 1 else "seams"
+          message = f"RIPR found {count:,} actionable {noun} across the checkout. See `ripr-pr` for details."
+          print(message)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as page:
+              print(message, file=page)
           PY
 
       - name: Upload ripr artifacts
@@ -97,11 +139,15 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ripr-pr
-          # Includes both ripr's native output tree and Shipper's projection
-          # under `target/policy/ripr-report.*` so the artifact carries the
-          # same shape `cargo xtask policy-report` expects.
+          # Keep diagnostics on failure. Exclude unrelated local pilot files.
           path: |
-            target/ripr/pilot/
-            target/policy/ripr-report.*
+            target/ripr/pilot/shipper-result.json
+            target/ripr/pilot/pilot-summary.json
+            target/ripr/pilot/pilot-summary.md
+            target/ripr/pilot/repo-exposure.json
+            target/ripr/pilot/repo-exposure.md
+            target/ripr/pilot/agent-seam-packets.json
+            target/policy/ripr-report.json
+            target/policy/ripr-report.md
           if-no-files-found: error
           retention-days: 30

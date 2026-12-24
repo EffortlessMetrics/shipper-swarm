@@ -195,7 +195,8 @@ fn queue_routes_preserve_analysis_and_runner_scope() {
         ));
     }
     for step in [
-        "        run: cargo xtask ripr-pr --base origin/main --timeout-ms 450000",
+        "      - name: Skip the disposable RIPR classification cache",
+        "        run: cargo --config profile.dev.package.sha2.opt-level=3 xtask ripr-pr --base origin/main --timeout-ms 450000",
         "      - name: Verify complete repository analysis",
         "      - name: Upload ripr artifacts",
         "          if-no-files-found: error",

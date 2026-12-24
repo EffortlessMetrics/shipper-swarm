@@ -6,17 +6,11 @@
 //! does NOT implement RIPR analysis — that surface lives in the upstream
 //! crate.
 //!
-//! Local behaviour: if `ripr` is missing on PATH, print install
-//! instructions and exit success (advisory). CI installs a pinned version
-//! before calling, so the binary is always present there. The wrapper
-//! defaults to `ripr pilot --root .` which is the zero-config analysis
-//! ripr documents as the first useful invocation.
-//!
-//! After ripr writes its native outputs under `target/ripr/`, the wrapper
-//! projects two of them into `target/policy/ripr-report.{md,json}` so the
-//! rest of Shipper's policy tooling (notably `cargo xtask policy-report`)
-//! can treat ripr as an eventual ninth policy area without crawling into
-//! ripr's per-mode directory layout.
+//! Only fresh, complete repo reports reach the policy projections. The
+//! child outcome is recorded independently of the advisory wrapper exit.
+//! See docs/ci/ripr.md for the report and timeout contract.
+
+mod pilot;
 
 use std::fs;
 use std::num::NonZeroU64;
@@ -28,15 +22,6 @@ use serde_json::Value;
 
 const RIPR_INSTALL_HINT: &str =
     "ripr not found on PATH. Install with: `cargo install ripr --locked --version 0.5.0`";
-
-const RIPR_NATIVE_MD: &str = "target/ripr/pilot/pilot-summary.md";
-// pilot-summary.json is the compact summary (~13 KB). repo-exposure.json
-// and agent-seam-packets.json are also written by `ripr pilot` but each
-// runs into tens of MB on real workspaces, which makes them too heavy to
-// republish as a policy-report artifact.
-const RIPR_NATIVE_JSON: &str = "target/ripr/pilot/pilot-summary.json";
-const POLICY_REPORT_MD: &str = "target/policy/ripr-report.md";
-const POLICY_REPORT_JSON: &str = "target/policy/ripr-report.json";
 
 /// Arguments for `cargo xtask ripr-pr`. `--base` is forward-looking: `ripr
 /// pilot` does not consume it today, but the wrapper accepts it so the CI
@@ -66,78 +51,100 @@ fn pilot_command(timeout_ms: Option<NonZeroU64>) -> Command {
 }
 
 pub fn ripr_pr(args: &Args) -> Result<()> {
-    if which_ripr().is_none() {
-        // Local advisory: do not fail the developer's session if ripr isn't
-        // installed. CI pre-installs a pinned version, so this branch is
-        // for local-only invocations.
-        println!("{RIPR_INSTALL_HINT}");
-        println!("`cargo xtask ripr-pr` exiting advisory-success (no ripr binary).");
-        return Ok(());
-    }
-
-    // `ripr pilot` is the zero-config analysis. `args.base` is not passed
-    // through today (pilot has no `--base` flag); it is reserved for the
-    // forthcoming `ripr check --base <ref>` invocation. Acknowledge the
-    // value so a stale CI argument does not look like a silent drop.
+    let _lock = pilot::begin().context("preparing fresh ripr output")?;
     if args.base != "origin/main" {
-        eprintln!(
-            "note: ripr pilot does not consume --base today; received `{}` (ignored)",
-            args.base
-        );
+        eprintln!("note: ripr pilot analyzes the whole checkout and ignores --base");
     }
 
-    let status = pilot_command(args.timeout_ms)
-        .status()
-        .context("spawning `ripr pilot --root .`")?;
+    let mut command = pilot_command(args.timeout_ms);
+    let version = ripr_version();
+    let mut files = pilot::Files::new();
+    let (outcome, code) = match &version {
+        Some(tool) => {
+            println!("{tool}");
+            let budget = args.timeout_ms.map_or(30_000, NonZeroU64::get);
+            run_pilot(&mut command, budget, &mut files)?
+        }
+        None => {
+            println!("{RIPR_INSTALL_HINT}");
+            (Outcome::Unavailable, None)
+        }
+    };
+    let (label, findings) = match outcome {
+        Outcome::Complete(0) => ("completed_clean", Some(0)),
+        Outcome::Complete(n) => ("completed_with_findings", Some(n)),
+        Outcome::TimedOut => ("timed_out", None),
+        Outcome::Partial => ("partial", None),
+        Outcome::Failed => ("failed", None),
+        Outcome::Unavailable => ("unavailable", None),
+        #[cfg(unix)]
+        Outcome::Cancelled => ("cancelled", None),
+    };
+    let result = serde_json::json!({
+        "schema_version": 1, "outcome": label, "exit_code": code,
+        "tool_version": version, "actionable_seams_total": findings,
+        "args": command.get_args().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>(),
+        "files": files,
+    });
+    pilot::write(pilot::RESULT, &serde_json::to_vec(&result)?)?;
+    println!("ripr (advisory) {label} — see {}", pilot::RESULT);
+    Ok(())
+}
 
+enum Outcome {
+    Complete(usize),
+    TimedOut,
+    Partial,
+    Failed,
+    Unavailable,
+    #[cfg(unix)]
+    Cancelled,
+}
+
+fn run_pilot(
+    command: &mut Command,
+    budget: u64,
+    files: &mut pilot::Files,
+) -> Result<(Outcome, Option<i32>)> {
+    let status = match command.status() {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("failed to start ripr pilot: {error}");
+            return Ok((Outcome::Failed, None));
+        }
+    };
+    // ripr 0.5.0 has no nonzero findings exit code.
     if !status.success() {
-        // ripr findings are advisory by policy — surface its exit code as
-        // an `eprintln!` annotation but do not propagate non-zero out.
-        // CI's `continue-on-error: true` belt-and-braces this anyway, but
-        // local invocations of `cargo xtask ripr-pr` should also be
-        // advisory.
-        eprintln!(
-            "ripr pilot exited with status {} — findings are advisory; see target/ripr/",
-            status.code().unwrap_or(-1)
-        );
+        eprintln!("ripr pilot failed ({status})");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if matches!(status.signal(), Some(2 | 15)) {
+                return Ok((Outcome::Cancelled, None));
+            }
+        }
+        return Ok((Outcome::Failed, status.code()));
     }
 
-    project_to_policy_report().context("projecting ripr outputs to target/policy/ripr-report.*")?;
-    Ok(())
+    let outcome = match pilot::validate(budget, files) {
+        Ok(Some(report)) => Outcome::Complete(report.project()?),
+        Ok(None) => {
+            eprintln!("ripr timed out. Increase --timeout-ms for a complete report.");
+            Outcome::TimedOut
+        }
+        Err(error) => {
+            eprintln!("incomplete ripr output: {error:#}");
+            Outcome::Partial
+        }
+    };
+    Ok((outcome, Some(0)))
 }
 
-/// Copy ripr's native pilot outputs into `target/policy/ripr-report.{md,json}`
-/// so they sit alongside the other policy reports. Each side is best-effort:
-/// if ripr did not produce a given output (e.g. analysis failed before
-/// writing), skip silently rather than fail the wrapper.
-fn project_to_policy_report() -> Result<()> {
-    let dst_dir = Path::new("target/policy");
-    fs::create_dir_all(dst_dir).context("creating target/policy/")?;
-
-    project_one(RIPR_NATIVE_MD, POLICY_REPORT_MD)?;
-    project_one(RIPR_NATIVE_JSON, POLICY_REPORT_JSON)?;
-    Ok(())
-}
-
-fn project_one(src: &str, dst: &str) -> Result<()> {
-    let src_path = Path::new(src);
-    if !src_path.exists() {
-        // Quiet skip — ripr may not have written this output (e.g. it
-        // bailed early). The CI workflow uploads target/ripr/ either way.
-        return Ok(());
-    }
-    fs::copy(src_path, dst).with_context(|| format!("copying {src} -> {dst}"))?;
-    Ok(())
-}
-
-fn which_ripr() -> Option<()> {
-    // Cross-platform "is ripr on PATH?" using `--version` as a lightweight
-    // probe. Avoid `which`/`where` to keep the dependency surface flat.
-    let status = Command::new("ripr").arg("--version").status();
-    match status {
-        Ok(s) if s.success() => Some(()),
-        Ok(_) | Err(_) => None,
-    }
+fn ripr_version() -> Option<String> {
+    let output = Command::new("ripr").arg("--version").output().ok()?;
+    let version = std::str::from_utf8(&output.stdout).ok()?.trim();
+    (output.status.success() && version.starts_with("ripr ") && version.lines().count() == 1)
+        .then(|| version.to_owned())
 }
 
 // ─── repo-ripr-badge-artifacts ──────────────────────────────────────────────
@@ -162,7 +169,7 @@ const SHIELDS_RIPR_PLUS_PATH: &str = "badges/ripr-plus.json";
 const RIPR_CHECK_REPO_OUT: &str = "target/ripr/check-repo.json";
 
 pub fn repo_badge_artifacts() -> Result<()> {
-    if which_ripr().is_none() {
+    if ripr_version().is_none() {
         bail!(
             "ripr not found on PATH. Install with: `cargo install ripr --locked --version 0.5.0` \
              before regenerating badges."
@@ -288,22 +295,6 @@ mod tests {
                 && workflow.contains(r#""$tool" --version | grep -Fx "ripr $PILOT_VERSION""#),
             ".github/workflows/ripr.yml does not pin ripr at version {pin} \
              (xtask install hint and workflow are out of sync)"
-        );
-    }
-
-    #[test]
-    fn project_one_skips_missing_source() {
-        // Best-effort copy: if ripr did not produce a given output, the
-        // wrapper should not fail. Use a clearly-non-existent path so this
-        // is deterministic across hosts.
-        let result = project_one(
-            "target/this/path/does/not/exist.txt",
-            "target/policy/ripr-projection-skip-probe.txt",
-        );
-        assert!(result.is_ok());
-        assert!(
-            !Path::new("target/policy/ripr-projection-skip-probe.txt").exists(),
-            "no destination should be written when the source is missing"
         );
     }
 
