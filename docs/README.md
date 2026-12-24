@@ -38,6 +38,7 @@ Task-oriented recipes. Each solves one focused problem.
 ## Release preparation
 
 - [Release preparation and evidence index](release/README.md) — authority, exact-identity rules, and current release-line posture
+- [0.6.0 development notes](../RELEASE_NOTES_v0.6.0.md) — compiler requirements and local CLI installation
 - [0.5.0 release notes](../RELEASE_NOTES_v0.5.0.md) — reviewed GitHub Release publication input; the file alone is not publication evidence
 - [0.5.0 migration guide](release/0.5.0-migration.md) — source, config, artifact, command, and recovery changes for the candidate
 - [0.5.0 change ledger](release/0.5.0-change-ledger.md) — complete editorial source inventory and compatibility dispositions

@@ -38,7 +38,7 @@ DEPENDENCIES = {
     "release-build": ["lint", "test"],
 }
 CACHE_PREFIX = "hosted-ci-"
-CHANNELS = {"cross-platform": "stable", "fuzz-smoke": "nightly"}
+CHANNELS = {"msrv": "1.95.0", "cross-platform": "stable", "fuzz-smoke": "nightly"}
 ARTIFACTS = {
     "policy": ("policy-reports", "target/policy/", "30"),
     "test": ("junit-tests", "target/nextest/ci/junit.xml", "14"),
@@ -77,7 +77,9 @@ export CARGO_BUILD_RUSTC_WRAPPER="" CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=""
 rustc_version=$("$RUSTC" -vV)
 printf '%s\n' "$rustc_version"
 [[ $'\n'"$rustc_version"$'\n' == *$'\nrelease: 1.95.0\n'* ]]
-cargo +1.95.0 -vV
+cargo_version=$(cargo +1.95.0 -vV)
+printf '%s\n' "$cargo_version"
+[[ $'\n'"$cargo_version"$'\n' == *$'\nrelease: 1.95.0\n'* ]]
 cargo +1.95.0 check --workspace --locked"""
 COMMANDS = {
     "lint": ("cargo fmt --all -- --check",
@@ -177,6 +179,10 @@ def check_build_cache(job, step, require):
             and inputs.get("key") == prefix + digest, f"{job}: keep cache writes and restores scoped together")
     if job in CACHE_SCOPES:
         require(prefix == CACHE_SCOPES[job], f"{job}: build cache scope changed")
+    elif job == "msrv":
+        require(prefix.endswith("-cargo-msrv-1.95.0-"), "MSRV cache must use the floor")
+    elif job != "fuzz-smoke":
+        require(prefix.endswith("-${{ env.RUSTUP_TOOLCHAIN }}-"), f"{job}: cache must use the build pin")
     # Never restore a previous run's JUnit, policy results or uploaded binary.
     if job in ("lint", "policy", "test", "crypto-proptests-heavy", "bdd"):
         targets = ["target/debug"]
@@ -283,7 +289,7 @@ def check(text):
             "dispatch must default to the only supported hosted route")
     require(document.get("permissions", "").strip() == "contents: read", "CI must retain read-only permissions")
     require(sections(document.get("env", ""), 2) == {
-        "RUSTUP_TOOLCHAIN": '"1.95.0"', "RUSTFLAGS": "-Dwarnings", "CARGO_TERM_COLOR": "always",
+        "RUSTUP_TOOLCHAIN": '"1.100.1"', "RUSTFLAGS": "-Dwarnings", "CARGO_TERM_COLOR": "always",
         "CARGO_INCREMENTAL": '"0"', "CARGO_PROFILE_DEV_DEBUG": '"0"', "CARGO_PROFILE_TEST_DEBUG": '"0"',
     }, "full CI must retain the Rust pin, warnings and build profile")
     expected_group = ("ci-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && "
@@ -414,7 +420,10 @@ def test_mutations(text):
         ("masked shell failure", "\non:\n", "\ndefaults:\n  run:\n    shell: bash {0}\n\non:\n"),
         ("weakened deep proof", 'PROPTEST_CASES: "256"', 'PROPTEST_CASES: "16"'),
         ("cache mixing", "key: " + CACHE_PREFIX, "key: "),
-        ("floating workspace", 'RUSTUP_TOOLCHAIN: "1.95.0"', "RUSTUP_TOOLCHAIN: stable"),
+        ("floating workspace", 'RUSTUP_TOOLCHAIN: "1.100.1"', "RUSTUP_TOOLCHAIN: stable"),
+        ("floor substituted for pin", 'RUSTUP_TOOLCHAIN: "1.100.1"', 'RUSTUP_TOOLCHAIN: "1.95.0"'),
+        ("wrong MSRV environment", "RUSTUP_TOOLCHAIN: 1.95.0", "RUSTUP_TOOLCHAIN: stable"),
+        ("pin substituted for floor", "toolchain: 1.95.0", "toolchain: 1.100.1"),
         ("unbound setup", "toolchain: ${{ env.RUSTUP_TOOLCHAIN }}", "toolchain: stable"),
         ("missing test clippy", "components: clippy", "components: rustfmt"),
         ("step override", 'INSTA_UPDATE: "no"', "RUSTUP_TOOLCHAIN: stable"),
@@ -430,14 +439,14 @@ def test_mutations(text):
         ("unlocked nextest", "nextest run --workspace --locked", "nextest run --workspace"),
         ("unlocked release build", "build --release --locked", "build --release"),
         ("broad lint restore", "restore-keys: " + LINT_CACHE, "restore-keys: hosted-ci-${{ runner.os }}-cargo-"),
-        ("stale reports", "target/debug\n          key: hosted-ci-${{ runner.os }}-cargo-policy-",
-         "target\n          key: hosted-ci-${{ runner.os }}-cargo-policy-"),
+        ("stale reports", "target/debug\n          key: hosted-ci-${{ runner.os }}-cargo-policy-${{ env.RUSTUP_TOOLCHAIN }}-",
+         "target\n          key: hosted-ci-${{ runner.os }}-cargo-policy-${{ env.RUSTUP_TOOLCHAIN }}-"),
         ("stale JUnit", "target/debug\n          key: " + TEST_CACHE, "target\n          key: " + TEST_CACHE),
         ("duplicate test cache writer", "actions/cache/restore@v6", "actions/cache@v6"),
         ("disabled test restore", "uses: actions/cache/restore@v6", "uses: actions/cache/restore@v6\n        if: false"),
-        ("wrong crypto cache", "key: hosted-ci-${{ runner.os }}-cargo-crypto-heavy-", "key: " + TEST_CACHE),
-        ("colliding writers", "hosted-ci-${{ runner.os }}-cargo-crypto-heavy-${{ hashFiles('**/Cargo.lock') }}\n"
-         "          restore-keys: hosted-ci-${{ runner.os }}-cargo-crypto-heavy-",
+        ("wrong crypto cache", "key: hosted-ci-${{ runner.os }}-cargo-crypto-heavy-${{ env.RUSTUP_TOOLCHAIN }}-", "key: " + TEST_CACHE),
+        ("colliding writers", "hosted-ci-${{ runner.os }}-cargo-crypto-heavy-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}\n"
+         "          restore-keys: hosted-ci-${{ runner.os }}-cargo-crypto-heavy-${{ env.RUSTUP_TOOLCHAIN }}-",
          TEST_CACHE + "${{ hashFiles('**/Cargo.lock') }}\n          restore-keys: " + TEST_CACHE),
         ("unstamped stable cache", STABLE_CACHE, CACHE_PREFIX),
         ("wrong JUnit source", "path: target/nextest/ci/junit.xml", "path: target/other.xml"),
@@ -454,8 +463,8 @@ def test_mutations(text):
          "      - uses: actions/checkout@v7.0.1\n\n      - name: Run doc tests\n"),
         ("installer drift", "tool: cargo-nextest", "tool: cargo-audit"),
         ("disabled installer", "name: Install cargo-nextest", "name: Install cargo-nextest\n        if: false"),
-        ("missing lock digest", "cargo-policy-${{ hashFiles('**/Cargo.lock') }}",
-         "cargo-policy-${{ hashFiles('**/Cargo.toml') }}"),
+        ("missing lock digest", "cargo-policy-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}",
+         "cargo-policy-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.toml') }}"),
         ("stale binary", "target/release/.fingerprint", "target/release"),
         ("stale binary sibling", "target/release/deps", "target/release/shipper"),
         ("missing job", "  release-build:", "  omitted-release-proof:"),
@@ -468,6 +477,7 @@ def test_mutations(text):
          "name: Check locked workspace with Rust 1.95.0\n        if: false"),
         ("misbound MSRV checkout", "steps.msrv-checkout.outputs.commit", "github.sha"),
         ("MSRV compiler assertion removed", "release: 1.95.0", "release:"),
+        ("MSRV Cargo probe drift", "cargo_version=$(cargo +1.95.0 -vV)", "cargo_version=$(cargo -vV)"),
         ("missing MSRV lock digest", "sha256sum Cargo.lock", "true"),
         ("MSRV compiler not bound", 'export RUSTC CARGO_BUILD_RUSTC="$RUSTC"', "export CARGO_BUILD_RUSTC"),
         ("MSRV compiler probe drift", 'rustc_version=$("$RUSTC" -vV)', "rustc_version=$(rustc -vV)"),
@@ -524,12 +534,13 @@ def test_msrv_invocation(text):
             "rustup": """[[ "$*" == "which --toolchain 1.95.0 rustc" ]] || exit 10
 printf '%s\\n' "$TEST_COMPILER" """,
             "toolchain rustc": """[[ "$*" == "-vV" ]] || exit 11
-printf '%s\\n' 'release: 1.95.0'""",
+printf 'release: %s\\n' "$TEST_RUST" """,
             "rustc": "printf '%s\\n' 'release: 1.95.0'",
             "cargo": """[[ "$RUSTC" == "$TEST_COMPILER" && "$CARGO_BUILD_RUSTC" == "$TEST_COMPILER" ]] || exit 12
 [[ -z "$RUSTC_WRAPPER" && -z "$RUSTC_WORKSPACE_WRAPPER" ]] || exit 13
 [[ -z "$CARGO_BUILD_RUSTC_WRAPPER" && -z "$CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER" ]] || exit 14
-printf '%s\\n' "$*" >> cargo-invocations""",
+printf '%s\\n' "$*" >> cargo-invocations
+if [[ "$*" == "+1.95.0 -vV" ]]; then printf 'release: %s\\n' "$TEST_CARGO"; fi""",
         }
         for name, body in stubs.items():
             path = root / name
@@ -537,17 +548,33 @@ printf '%s\\n' "$*" >> cargo-invocations""",
             path.chmod(0o755)
         (root / "Cargo.lock").write_text("fixture lockfile\n", encoding="utf-8")
         env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
-                   CHECKOUT_SHA="a" * 40, GITHUB_SHA="a" * 40, TEST_COMPILER=str(compiler))
+                   CHECKOUT_SHA="a" * 40, GITHUB_SHA="a" * 40, TEST_COMPILER=str(compiler),
+                   TEST_RUST="1.95.0", TEST_CARGO="1.95.0")
         for key in ("RUSTC", "CARGO_BUILD_RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
                     "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"):
             env[key] = "/fixture/ambient-override"
-        result = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True)
         calls = root / "cargo-invocations"
-        if result.returncode or not calls.exists() or calls.read_text(encoding="utf-8").splitlines() != [
-            "+1.95.0 -vV", "+1.95.0 check --workspace --locked",
-        ]:
-            raise ValueError(f"MSRV proof did not bind pinned rustc and reset inherited wrappers: {result.stderr}")
-    print("Passed MSRV invocation fixture with conflicting ambient compiler and wrappers.")
+        probe = "+1.95.0 -vV"
+        check = "+1.95.0 check --workspace --locked"
+
+        def exercise(label, changes, status, expected_calls, expected_versions):
+            calls.unlink(missing_ok=True)
+            result = subprocess.run(["bash", "-c", script], cwd=root, env={**env, **changes},
+                                    capture_output=True, text=True)
+            actual = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+            versions = [s.removeprefix("release: ") for s in result.stdout.splitlines()
+                        if s.startswith("release: ")]
+            if (result.returncode != status or result.stderr or actual != expected_calls
+                    or versions != expected_versions):
+                raise ValueError(f"MSRV fixture {label} failed: {result} {actual=}")
+
+        # Observe the last successful stage of each failing shell command.
+        exercise("matching", {}, 0, [probe, check], ["1.95.0", "1.95.0"])
+        exercise("wrong source", {"CHECKOUT_SHA": "b" * 40}, 1, [], [])
+        exercise("wrong rustc", {"TEST_RUST": "1.100.1"}, 1, [], ["1.100.1"])
+        exercise("wrong Cargo", {"TEST_CARGO": "1.100.1"}, 1, [probe], ["1.95.0", "1.100.1"])
+        exercise("restored", {}, 0, [probe, check], ["1.95.0", "1.95.0"])
+    print("Passed MSRV wrapper isolation and source, rustc and Cargo mismatch controls.")
 
 
 def main():
@@ -560,8 +587,11 @@ def main():
     failures = check(text)
     if args.workflow is None:
         toolchain = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))
-        if toolchain.get("toolchain", {}).get("channel") != "1.95.0":
+        if toolchain.get("toolchain", {}).get("channel") != "1.100.1":
             failures.append("full CI must agree with the checkout's Rust pin")
+        package = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]
+        if package.get("rust-version") != "1.95":
+            failures.append("the broad CI minimum must agree with the workspace rust-version")
         schedules = {
             name: workflow.with_name(f"{name}.yml").read_text(encoding="utf-8")
             for name in ("fuzz", "mutation")

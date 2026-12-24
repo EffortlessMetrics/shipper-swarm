@@ -1504,18 +1504,18 @@ dependencies = [
 
 [[package]]
 name = "shipper"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "shipper-core",
 ]
 
 [[package]]
 name = "shipper-cargo-failure"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "shipper-config"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "awhile",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-duration"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "awhile",
  "serde",
@@ -1583,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-encrypt"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1597,11 +1597,11 @@ dependencies = [
 
 [[package]]
 name = "shipper-output-sanitizer"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "shipper-registry"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "rand",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-retry"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rand",
  "serde",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-sparse-index"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "semver",
  "serde",
@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-types"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "awhile",
@@ -1646,7 +1646,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-webhook"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "hmac",

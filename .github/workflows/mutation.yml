@@ -29,7 +29,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
 
       - name: Install cargo-mutants
         uses: taiki-e/install-action@v2
@@ -43,8 +45,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: hosted-${{ runner.os }}-cargo-mutants-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: hosted-${{ runner.os }}-cargo-mutants-
+          key: hosted-${{ runner.os }}-rust-1.100.1-cargo-mutants-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: hosted-${{ runner.os }}-rust-1.100.1-cargo-mutants-
 
       - name: Run mutation testing
         # Note: shipper-plan, shipper-policy, shipper-levels removed during
@@ -84,7 +86,9 @@ jobs:
           fetch-depth: 2
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
 
       - name: Install cargo-mutants
         uses: taiki-e/install-action@v2
@@ -98,8 +102,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: hosted-${{ runner.os }}-cargo-mutants-pr-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: hosted-${{ runner.os }}-cargo-mutants-pr-
+          key: hosted-${{ runner.os }}-rust-1.100.1-cargo-mutants-pr-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: hosted-${{ runner.os }}-rust-1.100.1-cargo-mutants-pr-
 
       - name: cargo xtask mutants-pr --changed
         env:

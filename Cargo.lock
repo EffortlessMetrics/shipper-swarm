@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "shipper"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "insta",
@@ -2077,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-cargo-failure"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "insta",
  "proptest",
@@ -2085,7 +2085,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2116,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-config"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "insta",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "awhile",
@@ -2175,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-duration"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "awhile",
  "insta",
@@ -2187,7 +2187,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-encrypt"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-output-sanitizer"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "insta",
  "proptest",
@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-registry"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "insta",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-retry"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "insta",
  "proptest",
@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-sparse-index"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "insta",
  "proptest",
@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-types"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "awhile",
@@ -2271,7 +2271,7 @@ dependencies = [
 
 [[package]]
 name = "shipper-webhook"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "hmac",

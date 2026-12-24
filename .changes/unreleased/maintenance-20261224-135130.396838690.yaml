@@ -1,0 +1,6 @@
+kind: maintenance
+body: Use Rust 1.100.1 for development builds, generated GitLab and CircleCI jobs, and native archives. Keep preview artifacts from release branches separate from main qualification.
+time: 2026-12-24T13:51:30.39683869Z
+custom:
+    Audience: Mixed
+    Importance: Maintenance

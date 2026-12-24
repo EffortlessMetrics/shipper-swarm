@@ -29,7 +29,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 TOOLCHAIN = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
 TARGETS = {
     "x86_64-unknown-linux-gnu": ("tar.gz", "Linux", "x86_64", "shipper"),
@@ -95,7 +95,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let case = env::var("SMOKE_FIXTURE_CASE").unwrap_or_default();
     if args == ["--version"] {
-        println!("shipper {}", if case == "wrong-version" { "0.0.1" } else { "0.5.0" });
+        println!("shipper {}", if case == "wrong-version" { "0.0.1" } else { "0.6.0" });
     } else if args == ["--help"] {
         println!("{}", if case == "bad-help" { "incomplete" } else { "Usage: shipper plan publish resume" });
     } else if args.iter().any(|arg| arg == "plan") {
@@ -177,6 +177,7 @@ class PythonSetup(unittest.TestCase):
                     modes = {
                         "native": ("source", "smoke"),
                         "aggregate": ("aggregate",),
+                        "preview-aggregate": ("aggregate",),
                         "release-identity-gate": ("source",),
                         "build-binaries": ("smoke",),
                         "verify-binaries": ("aggregate",),
@@ -201,7 +202,8 @@ class PythonSetup(unittest.TestCase):
                         self.assertEqual(step, f"*{anchor}")
             return re.findall(r"actions/setup-python@([0-9a-f]{40})", workflow)
 
-        native = setup(candidate, "native_python", "native", ("aggregate", "windows-diagnostic"))
+        native = setup(candidate, "native_python", "native",
+                       ("aggregate", "preview", "preview-aggregate", "windows-diagnostic"))
         public = setup(release, "source_python", "release-identity-gate", (
             "build-binaries", "verify-binaries", "release-proof-gate", "publish-crates-io",
             "create-release", "release-rehearse", "release-resume",
@@ -372,7 +374,7 @@ class BinaryProof(unittest.TestCase):
         guard = ("github.repository == 'EffortlessMetrics/shipper-swarm' && "
                  "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'")
         self.assertEqual(workflow.count("    if: " + guard), 2)
-        self.assertIn(guard + " && !inputs.windows_diagnostic", workflow)
+        self.assertIn(guard + " && !inputs.windows_diagnostic && !inputs.branch_preview\n", workflow)
         self.assertIn(guard + " && needs.native.result == 'success'", workflow)
         self.assertEqual(workflow.count("persist-credentials: false"), 2)
         self.assertIn("digest-mismatch: error", workflow)
@@ -385,7 +387,7 @@ class BinaryProof(unittest.TestCase):
         self.assertIn("type: boolean\n        default: false", proof)
         self.assertIn("    if: github.repository == 'EffortlessMetrics/shipper-swarm' && "
                       "github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && "
-                      "github.ref != 'refs/heads/main' && inputs.windows_diagnostic\n", diagnostic)
+                      "github.ref != 'refs/heads/main' && inputs.windows_diagnostic && !inputs.branch_preview\n", diagnostic)
         self.assertIn("          - *windows_host\n", diagnostic)
         self.assertIn("          - &windows_host\n            target: x86_64-pc-windows-msvc", proof)
         self.assertNotIn("upload-artifact", diagnostic)
@@ -399,6 +401,71 @@ class BinaryProof(unittest.TestCase):
         self.assertIn("--show-output", script)
         self.assertIn("for probe in capture resources cleanup", script)
         self.assertIn('grep -F "verified Windows $probe in "', script)
+
+    def test_preview_is_opt_in_and_uses_the_same_hosts_and_checks(self):
+        workflow = (ROOT / ".github/workflows/native-candidate.yml").read_text(encoding="utf-8")
+        main, branch = workflow.split("\n  preview:\n")
+        preview, aggregate = branch.split("\n  preview-aggregate:\n")
+        aggregate = aggregate.split("\n  windows-diagnostic:\n")[0]
+        guard = ("    if: github.repository == 'EffortlessMetrics/shipper-swarm' && "
+                 "github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/') "
+                 "&& inputs.branch_preview")
+        self.assertRegex(main, r"branch_preview:\n +description: [^\n]+\n +type: boolean\n +default: false\n")
+        self.assertIn(guard + " && !inputs.windows_diagnostic\n", preview)
+        self.assertIn("    needs: preview\n" + guard + " && needs.preview.result == 'success'\n", aggregate)
+        for field in ("matrix: *native_matrix", "env: *archive_env", "path: *native_files"):
+            self.assertIn(field, preview)
+            self.assertIn(field.replace("*", "&"), main)
+        shared = re.findall(r"^      - &(\w+)$", main, re.M)
+        self.assertEqual(re.findall(r"^      - \*(\w+)$", preview, re.M), shared)
+        self.assertIn("name: preview-shipper-${{ matrix.target }}", preview)
+        self.assertIn("pattern: preview-shipper-*", aggregate)
+        self.assertIn("digest-mismatch: error", aggregate)
+        self.assertIn("name: native-preview-receipts", aggregate)
+        self.assertNotIn("candidate-shipper-", branch)
+        self.assertNotIn("native-candidate", branch)
+        self.assertNotIn("preview-shipper-", main)
+
+    def test_preview_rejects_other_refs_and_changed_dispatch_identity(self):
+        check = "Match dispatched workflow and source"
+        branch = dict(GITHUB_JOB="preview", GITHUB_REF="refs/heads/release/next")
+        self.assert_pass(self.candidate_step(check, **branch))
+        for ref in ("refs/heads/main", "refs/tags/release/next", "refs/heads/topic",
+                    "refs/heads/Release/next", "refs/heads/release/"):
+            with self.subTest(ref=ref):
+                self.assertNotEqual(self.candidate_step(check, GITHUB_JOB="preview", GITHUB_REF=ref).returncode, 0)
+        for field in ("GITHUB_SHA", "GITHUB_WORKFLOW_SHA", "SOURCE_SHA", "SOURCE_TREE"):
+            with self.subTest(field=field):
+                self.assertNotEqual(self.candidate_step(check, **branch, **{field: "f" * 40}).returncode, 0)
+
+    def test_preview_aggregate_requires_its_own_four_artifacts(self):
+        step = "Verify the four branch preview archives"
+        branch = dict(GITHUB_JOB="preview-aggregate", GITHUB_REF="refs/heads/release/next")
+        output = self.repo / "target/native-preview.json"
+        output.parent.mkdir(exist_ok=True)
+        candidate = output.with_name("native-candidate.json")
+        candidate.write_bytes(b"retained main evidence")
+        self.addCleanup(candidate.unlink, missing_ok=True)
+        self.addCleanup(output.unlink, missing_ok=True)
+        for source, missing in (("candidate", False), ("preview", True), ("preview", False)):
+            with self.subTest(source=source, missing=missing):
+                shutil.rmtree(self.artifacts, ignore_errors=True)
+                for target, (archive, _) in self.aggregate_fixtures().items():
+                    if missing and target == "x86_64-pc-windows-msvc":
+                        archive.unlink()
+                    archive.parent.rename(self.artifacts / (source + "-" + archive.parent.name))
+                for field, value in (("GITHUB_REF", "refs/heads/main"), ("GITHUB_SHA", "f" * 40),
+                                     ("GITHUB_WORKFLOW_SHA", "f" * 40)):
+                    self.assertNotEqual(self.candidate_step(step, **{**branch, field: value}).returncode, 0)
+                    self.assertFalse(output.exists())
+                result = self.candidate_step(step, **branch)
+                if source == "preview" and not missing:
+                    self.assert_pass(result)
+                    self.assertEqual(len(json.loads(output.read_text())["targets"]), 4)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
+                self.assertEqual(candidate.read_bytes(), b"retained main evidence")
 
     def test_candidate_matches_dispatch_and_runs_actual_smoke_step(self):
         check = "Match dispatched workflow and source"
@@ -746,6 +813,8 @@ python() {
         for field, value in [
             ("rustc_verbose", f"rustc 1.100.0 (fixture)\nhost: {target}\nrelease: 1.100.0"),
             ("cargo", "cargo 1.100.0 (fixture)"),
+            ("rustc_verbose", f"rustc 1.95.0 (fixture)\nhost: {target}\nrelease: 1.95.0"),
+            ("cargo", "cargo 1.95.0 (fixture)"),
         ]:
             with self.subTest(field=field):
                 changed = copy.deepcopy(receipt)
@@ -888,7 +957,7 @@ sys.stdout.buffer.write((Path(os.environ["RESPONSE_DIR"]) / path).read_bytes())
         for field, value in (("DISPATCH_MODE", "rehearse"), ("GITHUB_EVENT_NAME", "push"),
                              ("GITHUB_WORKFLOW_SHA", "b" * 40), ("GITHUB_REPOSITORY", "wrong/repo")):
             command("record", success=False, **{field: value})
-        for ref in ("refs/heads/main", "refs/heads/review", "refs/tags/main", "refs/tags/v0.5.0",
+        for ref in ("refs/heads/main", "refs/heads/review", "refs/tags/main", "refs/tags/v0.6.0",
                     "refs/tags/refs/heads/main", "refs/tags/" + self.sha, "b" * 40):
             command("record", success=False, GITHUB_WORKFLOW_REF=f"{repo}/{workflow}@" + ref)
         command("record")

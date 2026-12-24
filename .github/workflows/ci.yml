@@ -26,8 +26,8 @@ concurrency:
 
 env:
   # Use the same Rust as the reviewed workspace, including the policy and audit
-  # jobs called by the queue. Only the stable target check and fuzzing opt out.
-  RUSTUP_TOOLCHAIN: "1.95.0"
+  # jobs called by the queue. The MSRV, stable target and fuzz jobs select their own compilers.
+  RUSTUP_TOOLCHAIN: "1.100.1"
   CARGO_TERM_COLOR: always
   # Keep debug symbols and incremental state out of ephemeral build caches.
   CARGO_INCREMENTAL: "0"
@@ -103,8 +103,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/debug
-          key: hosted-ci-${{ runner.os }}-cargo-policy-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: hosted-ci-${{ runner.os }}-cargo-policy-
+          key: hosted-ci-${{ runner.os }}-cargo-policy-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: hosted-ci-${{ runner.os }}-cargo-policy-${{ env.RUSTUP_TOOLCHAIN }}-
 
       - name: Verify hosted CI triggers and proof steps
         run: python3 scripts/ci/check-full-ci-hosted.py --test
@@ -223,8 +223,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: hosted-ci-${{ runner.os }}-cargo-install-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: hosted-ci-${{ runner.os }}-cargo-install-
+          key: hosted-ci-${{ runner.os }}-cargo-install-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: hosted-ci-${{ runner.os }}-cargo-install-${{ env.RUSTUP_TOOLCHAIN }}-
 
       - name: Install shipper facade crate
         run: |
@@ -267,8 +267,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target/debug
-          key: hosted-ci-${{ runner.os }}-cargo-crypto-heavy-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: hosted-ci-${{ runner.os }}-cargo-crypto-heavy-
+          key: hosted-ci-${{ runner.os }}-cargo-crypto-heavy-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: hosted-ci-${{ runner.os }}-cargo-crypto-heavy-${{ env.RUSTUP_TOOLCHAIN }}-
 
       - name: Run shipper-encrypt proptests at full strength
         run: cargo nextest run -p shipper-encrypt --locked --all-features --profile ci
@@ -287,6 +287,8 @@ jobs:
 
   msrv:
     name: MSRV Check
+    env:
+      RUSTUP_TOOLCHAIN: 1.95.0
     if: *full_suite
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -308,8 +310,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: hosted-ci-${{ runner.os }}-cargo-msrv-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: hosted-ci-${{ runner.os }}-cargo-msrv-
+          key: hosted-ci-${{ runner.os }}-cargo-msrv-1.95.0-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: hosted-ci-${{ runner.os }}-cargo-msrv-1.95.0-
 
       - name: Check locked workspace with Rust 1.95.0
         env:
@@ -326,7 +328,9 @@ jobs:
           rustc_version=$("$RUSTC" -vV)
           printf '%s\n' "$rustc_version"
           [[ $'\n'"$rustc_version"$'\n' == *$'\nrelease: 1.95.0\n'* ]]
-          cargo +1.95.0 -vV
+          cargo_version=$(cargo +1.95.0 -vV)
+          printf '%s\n' "$cargo_version"
+          [[ $'\n'"$cargo_version"$'\n' == *$'\nrelease: 1.95.0\n'* ]]
           cargo +1.95.0 check --workspace --locked
 
   security:
@@ -375,8 +379,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: hosted-ci-${{ runner.os }}-cargo-docs-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: hosted-ci-${{ runner.os }}-cargo-docs-
+          key: hosted-ci-${{ runner.os }}-cargo-docs-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: hosted-ci-${{ runner.os }}-cargo-docs-${{ env.RUSTUP_TOOLCHAIN }}-
 
       - name: Build documentation
         run: cargo doc --workspace --locked --no-deps --document-private-items
@@ -526,8 +530,8 @@ jobs:
             target/release/.fingerprint
             target/release/build
             target/release/deps
-          key: hosted-ci-${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: hosted-ci-${{ runner.os }}-cargo-release-
+          key: hosted-ci-${{ runner.os }}-cargo-release-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: hosted-ci-${{ runner.os }}-cargo-release-${{ env.RUSTUP_TOOLCHAIN }}-
 
       - name: Build release
         run: cargo build --release --locked

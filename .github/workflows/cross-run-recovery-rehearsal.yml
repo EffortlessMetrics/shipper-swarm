@@ -60,8 +60,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: hosted-cross-run-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: hosted-cross-run-${{ runner.os }}-
+          key: hosted-cross-run-${{ runner.os }}-rust-1.100.1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: hosted-cross-run-${{ runner.os }}-rust-1.100.1-
 
       - name: Execute one controlled recovery phase
         env:

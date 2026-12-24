@@ -53,23 +53,22 @@ Install the latest version currently exposed by the public registry:
 cargo install shipper --locked
 ```
 
-The retained public-install evidence available when this source snapshot was
-prepared covers 0.4.0. Pin that verified baseline for a reproducible install:
+To reproduce the earlier public 0.4.0 baseline, pin the version explicitly.
 
 ```bash
 cargo install shipper --version 0.4.0 --locked
 ```
 
-The unversioned command resolves whatever version the registry exposes when it
-runs; source text alone does not prove that a candidate was published. This
-snapshot was prepared for 0.5.0 before its public result existed. See the live
-registry/release and [support tiers](docs/status/SUPPORT_TIERS.md) for the exact
-stable, internal, advisory, and planned boundaries.
+This checkout builds 0.6.0 with Rust 1.100.1. Check the [public registry](https://crates.io/crates/shipper)
+for available versions and the [support tiers](docs/status/SUPPORT_TIERS.md)
+for the scope of each guarantee.
 
-To exercise the current candidate from a checkout:
+To try the checkout without changing your existing installation, run these
+commands from the workspace root.
 
 ```bash
-cargo run -p shipper -- --help
+cargo run --locked -p shipper -- --version
+cargo run --locked -p shipper -- plan --format json
 ```
 
 ## First useful path
@@ -86,8 +85,8 @@ shipper preflight --preflight-only
 ```
 
 Check that the plan matches the intended packages, versions and registry.
-Read the preflight verdict even if the command exits successfully. In 0.5,
-a completed assessment can report `FAILED` or `NOT PROVEN` with exit code
+Read the preflight verdict even if the command exits successfully.
+A completed assessment can report `FAILED` or `NOT PROVEN` with exit code
 `0`. Stop and investigate either result. The standalone check records
 events separately from the publication journal.
 
@@ -104,8 +103,8 @@ shipper inspect-receipt # summarized retained evidence
 ```
 
 Use `shipper resume` only when the evidence agrees and the recovery
-decision calls for it. The 0.5.0 candidate also provides
-`shipper status --durable`, which evaluates retained evidence without live
+decision calls for it. Use `shipper status --durable` to evaluate retained
+evidence without live
 publication checks. Cargo metadata can still fetch dependencies during
 workspace discovery. If identity, evidence or liveness is inconclusive,
 stop. An old or missing lock alone cannot authorize resume. The current command surface is always
@@ -121,7 +120,7 @@ directory):
 | `events.jsonl` | Append-only authoritative truth. |
 | `state.json` | Resumable projection of the events. |
 | `receipt.json` | Derived end-of-run summary, when finalized. |
-| `receipt.prior.<sha256>.json` | Historical receipt retained for audit in 0.5. |
+| `receipt.prior.<sha256>.json` | Historical receipt retained for audit. |
 | `reconciliation.json` | Registry-truth evidence for ambiguous outcomes. |
 
 If these sources disagree, stop and investigate; events win, and drift is a
@@ -156,8 +155,9 @@ a workspace and read preflight evidence with the CLI feature disabled.
 | Look up commands and flags | [CLI reference](docs/reference/cli.md) |
 | Configure Shipper | [Configuration reference](docs/configuration.md) |
 | Understand failure modes | [Failure modes](docs/failure-modes.md) |
+| Build the 0.6 development version | [Development pin and source install](RELEASE_NOTES_v0.6.0.md) |
 | Review 0.5 migration impact | [0.5.0 migration guide](docs/release/0.5.0-migration.md) |
-| Review the prepared release story | [0.5.0 release notes](RELEASE_NOTES_v0.5.0.md) |
+| Review the 0.5 release notes | [0.5.0 release notes](RELEASE_NOTES_v0.5.0.md) |
 | Check supported claims | [Support tiers](docs/status/SUPPORT_TIERS.md) |
 
 ## Repository split

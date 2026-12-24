@@ -16,21 +16,19 @@ the latest version exposed by the public registry when it runs:
 cargo install shipper --locked
 ```
 
-The retained public-install evidence available when this source snapshot was
-prepared covers 0.4.0. Pin that verified baseline for reproducibility:
+To reproduce the earlier public 0.4.0 baseline, pin the version explicitly.
 
 ```bash
 cargo install shipper --version 0.4.0 --locked
 ```
 
-This snapshot was prepared for 0.5.0 before its public result existed. A source
-version or README cannot prove registry publication; check the live registry
-and release evidence for the version available now.
-
-From a checkout, exercise the same facade with:
+This guide describes the 0.6.0 sources. Check the [public registry](https://crates.io/crates/shipper)
+for the versions available by name. From a Shipper checkout, try the
+same facade with the pinned compiler.
 
 ```bash
-cargo run -p shipper -- --help
+cargo run --locked -p shipper -- --version
+cargo run --locked -p shipper -- plan --format json
 ```
 
 ## Preview a release
@@ -44,7 +42,7 @@ shipper --version
 shipper plan
 ```
 
-When reporting a problem with 0.5, include the output of
+When reporting a problem, include the output of
 `shipper --version --verbose`. It adds the CLI source commit when known,
 the build profile and the Rust compiler version.
 
@@ -52,7 +50,7 @@ Check the registry and the publishable and skipped packages against your
 release decision. For automation, `shipper plan --format json` prints the
 plan to stdout. Save it explicitly if you need it for review.
 
-### Check readiness in 0.5
+### Check readiness
 
 Start from a clean commit with `/.shipper/` ignored by Git. Keep any existing
 release evidence. Run `shipper doctor` to check your setup, then
@@ -68,7 +66,7 @@ Running `shipper publish` can permanently add versions to the registry.
 
 Preserve the state directory and use the release binary. Check
 `shipper inspect-events` and, if a receipt exists, `shipper inspect-receipt`.
-In 0.5, `shipper status --durable` checks retained evidence without querying
+`shipper status --durable` checks retained evidence without querying
 live publication status. Cargo may still fetch dependencies during workspace
 discovery. Use `shipper resume` only when the evidence agrees and the
 reported next action recommends it. Stop if the result is inconclusive.

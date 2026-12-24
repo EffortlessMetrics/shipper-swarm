@@ -40,7 +40,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         uses: actions/cache@v6
@@ -48,8 +50,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.environment }}-${{ runner.os }}-cargo-ripr-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.environment }}-${{ runner.os }}-cargo-ripr-
+          key: ${{ runner.environment }}-${{ runner.os }}-rust-1.100.1-cargo-ripr-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.environment }}-${{ runner.os }}-rust-1.100.1-cargo-ripr-
 
       # This executable depends on ripr's own lock, independent of Shipper's.
       # Use only an exact match. A dispatch on main can prime the cache.

@@ -8,7 +8,7 @@ to build a plan or load retained evidence, start with
 
 ## Try the examples
 
-These examples use the 0.5 API, including Jiff's `Timestamp`. To try an
+These examples use the 0.6 API, including Jiff's `Timestamp`. To try an
 unreleased revision, put a Rust binary crate next to a checkout of
 [`shipper-swarm`](https://github.com/EffortlessMetrics/shipper-swarm).
 The binary's `Cargo.toml` needs this line under `[dependencies]`.

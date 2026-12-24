@@ -167,7 +167,7 @@ The isolated package gate is the complete 13-crate archive proof. It makes Cargo
 ### Check Cargo's publish dry runs
 
 Keep the isolated archive proof above. To check the whole release together
-with Cargo 1.95, run this from the clean workspace root. Use a new path for
+with the checkout’s pinned Cargo, run this from the clean workspace root. Use a new path for
 each check. Cargo can reuse a cached sibling at the same version even if you
 delete the old target directory. A separate `build.build-dir` can also
 control where Cargo creates its temporary registry, so set both paths.

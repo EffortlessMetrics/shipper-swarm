@@ -29,7 +29,7 @@ TARGETS = {
     "x86_64-pc-windows-msvc": ("zip", "Windows", "x86_64", "shipper.exe"),
 }
 SCHEMA = "shipper.release_binary_smoke.v1"
-RELEASE_TOOLCHAIN = "1.95.0"
+RELEASE_TOOLCHAIN = "1.100.1"
 MAX_PAYLOAD = 256 * 1024 * 1024
 SMOKE_PACKAGE = {"name": "shipper-packaged-smoke-fixture", "version": "0.0.0", "dependencies": []}
 SMOKE_REGISTRY = {"name": "crates-io", "api_base": "https://crates.io"}
