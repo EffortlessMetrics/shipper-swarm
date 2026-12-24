@@ -62,11 +62,13 @@ cargo test --workspace --all-features --locked
 # With nextest (used in CI); run doc tests separately
 cargo nextest run --workspace --all-features --locked
 
-# CI profile (retries, JUnit output)
-cargo nextest run --workspace --all-features --locked --profile ci
+# Queue workspace tests with retries and JUnit output
+cargo nextest run --workspace --locked --all-targets --all-features --profile ci
 ```
 
-Nextest runs test binaries; it does not replace the doc-test command below.
+The [local queue proof](ci/test-evidence-lanes.md#prepare-a-local-review-for-the-merge-queue)
+requires Nextest. Check the installation with `cargo nextest --version`.
+Nextest runs test binaries. Run doc tests separately as shown below.
 These commands retain the runners' normal ignored-test filters.
 
 ### Running inside a Linux container
@@ -385,13 +387,9 @@ Configured in [`.config/nextest.toml`](../.config/nextest.toml):
 | `nightly` | 3 (exponential, 2s delay) | `num-cpus` | Optional profile; select it explicitly |
 
 The `ci` profile sets `fail-fast=false`, so remaining tests continue after a
-failure. Retries apply to failed tests; successful tests are not repeated.
-`test-threads` controls concurrency, not a timeout. Profile names do not
-schedule runs; the current CI commands explicitly select `ci`.
-
-```bash
-cargo nextest run --profile ci --workspace --all-features
-```
+failure. Only failed tests are retried. The `test-threads` setting controls
+concurrency. Profile names do not schedule runs.
+Select `ci` explicitly as shown in [Workspace tests](#workspace-tests).
 
 ---
 
