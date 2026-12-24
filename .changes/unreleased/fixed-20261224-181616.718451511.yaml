@@ -1,0 +1,6 @@
+kind: fixed
+body: Direct parallel publishing now rejects a registry client whose Cargo name, API or index differs from the plan before it contacts a registry or changes run evidence.
+time: 2026-12-24T18:16:16.718451511Z
+custom:
+    Audience: Embedders
+    Importance: Detailed
