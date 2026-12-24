@@ -33,6 +33,11 @@ RELEASE_TOOLCHAIN = "1.95.0"
 MAX_PAYLOAD = 256 * 1024 * 1024
 SMOKE_PACKAGE = {"name": "shipper-packaged-smoke-fixture", "version": "0.0.0", "dependencies": []}
 SMOKE_REGISTRY = {"name": "crates-io", "api_base": "https://crates.io"}
+# Match shipper-core's compute_plan_id. The fixture's temporary paths vary by host.
+SMOKE_PLAN_ID = hashlib.sha256(
+    (f"{SMOKE_REGISTRY['api_base']}\n"
+     f"{SMOKE_PACKAGE['name']}@{SMOKE_PACKAGE['version']}\n").encode("utf-8")
+).hexdigest()
 
 
 def require(condition, message):
@@ -271,6 +276,7 @@ def offline_plan(executable, scratch):
     require(isinstance(registry, dict) and {key: registry.get(key) for key in SMOKE_REGISTRY} == SMOKE_REGISTRY,
             "offline plan registry metadata mismatch")
     require(is_sha256(report.get("plan_id")), "offline plan ID is missing or invalid")
+    require(report["plan_id"] == SMOKE_PLAN_ID, "offline plan ID mismatch for smoke fixture")
     require(Path(report.get("workspace_root", "")).resolve() == workspace.resolve(), "offline plan used the wrong workspace")
     require(Path(packages[0].get("manifest_path", "")).resolve() == manifest.resolve(), "offline plan used the wrong manifest")
     return {"result": "success", "exit_code": 0, "cargo_offline": True, "schema_version": "shipper.plan.v1",
@@ -373,6 +379,7 @@ def aggregate(artifacts, sha, tree, version, output):
             require(plan_check.get(field) == value, f"{target}: offline plan {field} mismatch or missing proof")
         for field in ("plan_id", "stdout_sha256"):
             require(is_sha256(plan_check.get(field)), f"{target}: offline plan {field} missing or invalid")
+        require(plan_check["plan_id"] == SMOKE_PLAN_ID, f"{target}: offline plan ID mismatch for smoke fixture")
         accepted.append({"target": target, "archive_sha256": expected["archive_sha256"], "smoke_receipt": str(receipt_path)})
     summary = {"schema_version": "shipper.release_binary_smoke_set.v1", "result": "success",
                "source_sha": sha, "source_tree": tree, "approved_version": version, "targets": accepted}

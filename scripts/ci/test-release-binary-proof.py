@@ -45,6 +45,10 @@ RUNNERS = {
 }
 
 
+# Golden plan from the real one-package offline workspace, independent of its temporary path.
+FIXTURE_PLAN_ID = "6269a11baef3adde56274bb128d49523c4a2e6ade54b167a99f23f61ba80f834"
+
+
 class ReleaseRunners(unittest.TestCase):
     def test_release_uses_hosted_runners_for_every_job(self):
         jobs = WORKFLOW.read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
@@ -102,12 +106,14 @@ fn main() {
         let name = if case == "wrong-package" { "unexpected-package" } else { "shipper-packaged-smoke-fixture" };
         let registry = if case == "wrong-registry" { "other-registry" } else { "crates-io" };
         let published = case == "published";
-        let report = format!(r#"{{"schema_version":"shipper.plan.v1","outcome":{{"status":"planned","publication_performed":{published}}},"plan_id":"{}","workspace_root":{root:?},"publishable_count":1,"skipped_count":0,"packages":[{{"name":{name:?},"version":"0.0.0","dependencies":[],"manifest_path":{manifest:?}}}],"registry":{{"name":{registry:?},"api_base":"https://crates.io"}}}}"#, "a".repeat(64));
+        let plan_id = "FIXTURE_PLAN_ID";
+        let report = format!(r#"{{"schema_version":"shipper.plan.v1","outcome":{{"status":"planned","publication_performed":{published}}},"plan_id":"{plan_id}","workspace_root":{root:?},"publishable_count":1,"skipped_count":0,"packages":[{{"name":{name:?},"version":"0.0.0","dependencies":[],"manifest_path":{manifest:?}}}],"registry":{{"name":{registry:?},"api_base":"https://crates.io"}}}}"#);
         let report = match case.as_str() {
             "duplicate" => report.replace(r#""status":"planned""#, r#""status":"failed","status":"planned""#),
             "boolean-count" => report.replace(r#""publishable_count":1"#, r#""publishable_count":true"#),
             "float-count" => report.replace(r#""skipped_count":0"#, r#""skipped_count":0.0"#),
-            "numeric-id" => report.replace(&format!("{:?}", "a".repeat(64)), &"1".repeat(64)),
+            "numeric-id" => report.replace(&format!("{plan_id:?}"), &"1".repeat(64)),
+            "wrong-id" => report.replace(plan_id, &"a".repeat(64)),
             _ => report,
         };
         println!("{report}");
@@ -115,7 +121,7 @@ fn main() {
         process::exit(99);
     }
 }
-'''
+'''.replace('FIXTURE_PLAN_ID', FIXTURE_PLAN_ID)
 
 
 def synthetic_header(target):
@@ -309,7 +315,7 @@ class BinaryProof(unittest.TestCase):
                 "help": {"result": "success", "exit_code": 0, "stdout_sha256": "a" * 64},
                 "plan": {"result": "success", "exit_code": 0, "cargo_offline": True, "schema_version": "shipper.plan.v1",
                          "publication_performed": False, "package": {"name": "shipper-packaged-smoke-fixture", "version": "0.0.0", "dependencies": []},
-                         "registry": {"name": "crates-io", "api_base": "https://crates.io"}, "plan_id": "b" * 64, "stdout_sha256": "c" * 64},
+                         "registry": {"name": "crates-io", "api_base": "https://crates.io"}, "plan_id": FIXTURE_PLAN_ID, "stdout_sha256": "c" * 64},
             },
         }
 
@@ -580,6 +586,7 @@ python() {
         self.assertEqual(receipt["executable_sha256"], sha256(self.native_data))
         self.assertEqual(set(receipt["checks"]), {"version", "help", "plan"})
         self.assertTrue(receipt["checks"]["plan"]["cargo_offline"])
+        self.assertEqual(receipt["checks"]["plan"]["plan_id"], FIXTURE_PLAN_ID)
 
     def test_actual_native_workflow_step_produces_retained_receipt(self):
         archive = self.archive_path(self.native_target)
@@ -598,7 +605,7 @@ python() {
         for case, message in [("wrong-package", "package name"), ("wrong-registry", "registry metadata"),
                               ("published", "nonpublishing plan"), ("duplicate", "duplicate JSON fields"),
                               ("boolean-count", "one expected package"), ("float-count", "one expected package"),
-                              ("numeric-id", "plan ID")]:
+                              ("numeric-id", "plan ID"), ("wrong-id", "plan ID mismatch")]:
             with self.subTest(case=case):
                 self.assert_refused(self.smoke(env={**self.env, "SMOKE_FIXTURE_CASE": case}), message)
 
@@ -685,6 +692,15 @@ python() {
                         changed["checks"][name]["result"] = state
                     self.write_receipt(archive, changed)
                     self.assert_refused(self.aggregate(), "proof")
+
+    def test_aggregate_rejects_a_well_formed_plan_id_from_another_workspace(self):
+        archive, receipt = next(iter(self.aggregate_fixtures().values()))
+        changed = copy.deepcopy(receipt)
+        changed["checks"]["plan"]["plan_id"] = sha256(b"https://crates.io\nother-package@0.0.0\n")
+        self.write_receipt(archive, changed)
+        self.assert_refused(self.aggregate(), "plan ID mismatch")
+        self.write_receipt(archive, receipt)
+        self.assert_pass(self.aggregate())
 
     def test_aggregate_rejects_wrong_json_types_in_smoke_receipts(self):
         archive, receipt = next(iter(self.aggregate_fixtures().values()))
