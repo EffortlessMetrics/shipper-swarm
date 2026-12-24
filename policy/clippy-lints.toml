@@ -5,7 +5,7 @@ schema_version = "1.0"
 policy = "clippy-lints"
 owner = "rust/lints"
 status = "active"
-msrv = "1.95"
+msrv = "1.100"
 
 # Compiler
 

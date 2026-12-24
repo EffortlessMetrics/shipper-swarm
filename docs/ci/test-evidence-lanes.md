@@ -339,7 +339,7 @@ For an admitted merge group the Rust controller calls only `policy`
 and `security`. It checks their individual step outcomes as well as
 the reusable workflow conclusion.
 
-The workspace jobs use Rust 1.100.1. The MSRV job selects Rust 1.95.0 and
+The workspace jobs use Rust 1.100.1. The MSRV job selects Rust 1.100.0 and
 checks the versions of both rustc and Cargo before building. The Linux
 target check follows stable and fuzz smoke uses nightly. To reproduce the
 stable check locally, run the command in the table from the workspace root.
@@ -353,7 +353,7 @@ Use the pinned toolchain for the test suite and release verification.
 | `test` (nextest) | Weekly or manual | `cargo nextest run --workspace --locked --all-features --profile ci` with `INSTA_UPDATE=no`, `PROPTEST_CASES=16`, and `PROPTEST_MAX_SHRINK_ITERS=1000`; then `cargo test --workspace --locked --doc`. Execution is on Linux. |
 | `install-smoke` | Weekly or manual | Install the `shipper` facade from its local path, then run version/help commands. The required Rust producer verifies `.crate` packages separately. |
 | `crypto-proptests-heavy` | Weekly or manual | `cargo nextest run -p shipper-encrypt --locked --all-features --profile ci` with `PROPTEST_CASES=256`; only this crate receives the heavier job. |
-| `msrv` | Weekly or manual | Verify the checkout SHA, rustc and Cargo, log the lockfile digest, then run `cargo +1.95.0 check --workspace --locked`. |
+| `msrv` | Weekly or manual | Verify the checkout SHA, rustc and Cargo, log the lockfile digest, then run `cargo +1.100.0 check --workspace --locked`. |
 | `security` | Group, weekly or manual | `cargo audit` against the advisory database fetched by the run. |
 | `docs` | Weekly or manual | `cargo doc --workspace --locked --no-deps --document-private-items` with `RUSTDOCFLAGS=-Dwarnings`. |
 | `bdd` | Weekly or manual | Run the `bdd_publish`, `bdd_resume`, and `e2e_rehearse` CLI integration binaries. |

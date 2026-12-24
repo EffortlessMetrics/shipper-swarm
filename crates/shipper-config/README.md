@@ -32,7 +32,7 @@ or choosing a rehearsal target.
 
 ## Development
 
-From a Shipper checkout with Rust 1.95 or newer, run
+From a Shipper checkout with Rust 1.100 or newer, run
 `cargo test --locked -p shipper-config` to check the crate and its
 documentation examples.
 

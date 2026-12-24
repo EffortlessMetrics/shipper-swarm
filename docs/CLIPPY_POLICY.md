@@ -1,6 +1,6 @@
 # Rust and Clippy policy
 
-Shipper targets Rust 1.95. The [workspace manifest](../Cargo.toml) sets the
+Shipper targets Rust 1.100. The [workspace manifest](../Cargo.toml) sets the
 lint levels. The [ledger](../policy/clippy-lints.toml) records the reason,
 class and activation version for each explicit Rust and Clippy rule. Both
 lists must agree. Rust and Clippy also run their normal default checks.
@@ -60,7 +60,8 @@ features with warnings promoted to errors, including tests.
 
 A future rule belongs only in `[[planned]]` with `name`, `min_msrv`,
 `owner`, `expected_fallout` and `activation`. Move it to active after
-measurement. For example, `clippy::manual_pop_if` is unavailable on 1.95.
+measurement. For example, Rust 1.100 supports `clippy::manual_pop_if`.
+Measure it against the workspace before proposing activation.
 Both `rust::function_casts_as_integer` and `rust::unused_visibilities`
 are available and have compiler tests.
 

@@ -34,7 +34,7 @@ and counts attempts across publish and resume.
 
 ## Development
 
-From a Shipper checkout with Rust 1.95 or newer, run
+From a Shipper checkout with Rust 1.100 or newer, run
 `cargo test --locked -p shipper-retry` to check the crate and its
 documentation examples.
 

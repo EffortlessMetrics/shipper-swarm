@@ -5,7 +5,7 @@ This file captures durable invariants for human, Claude Code, and Codex review o
 ## Product invariants
 
 - **`unsafe_code = "forbid"` is enforced workspace-wide.** No `unsafe` blocks anywhere.
-- **Edition 2024, MSRV 1.95, resolver v3.** Bumping the MSRV is a semver-significant operation. Coordinate changes to `Cargo.toml`, `rust-toolchain.toml`, `clippy.toml`, the workflow pins (including the required Rust job, full CI, coverage, native builds and the release gate) and documentation.
+- **Edition 2024, MSRV 1.100, resolver v3.** Bumping the MSRV is a semver-significant operation. Coordinate changes to `Cargo.toml`, `rust-toolchain.toml`, `clippy.toml`, the workflow pins (including the required Rust job, full CI, coverage, native builds and the release gate) and documentation.
 - **Three-crate product shape.** Behavior work lives in `shipper-core`. CLI work (clap derive, help text, progress rendering) lives in `shipper-cli`. The `shipper` crate is an install façade plus curated re-export; it changes rarely.
 - **Events are authoritative.** `events.jsonl` is the source of truth for what happened. `state.json` is a projection. `receipt.json` is a summary derived at end-of-run. When the three disagree, events win — and a drift is a bug.
 - **Tokens are opaque strings, never logged.** Token resolution follows `CARGO_REGISTRY_TOKEN` → `CARGO_REGISTRIES_<NAME>_TOKEN` → `$CARGO_HOME/credentials.toml`. The `shipper-output-sanitizer` crate sanitizes cargo and shell output before persistence or logging.
@@ -14,7 +14,7 @@ This file captures durable invariants for human, Claude Code, and Codex review o
 ## CI invariants
 
 - **Check [Shipper Rust Small Result](../ci/test-evidence-lanes.md#required-pr-gate) on both the reviewed PR and the actual group.** Verify admission against the current local receipt. The group requires a successful `Shipper Rust Small (GitHub-hosted)` job. That job verifies Rust and Cargo 1.100.1 on Linux and runs formatting, workspace compilation, Clippy, nextest, doctests, package verification and CLI help.
-- **Look for `MSRV Check` in [weekly or manually triggered full CI](../../.github/workflows/ci.yml).** The queue uses the 1.100.1 pin. The full CI job and the separate release `msrv-gate` exercise Rust 1.95.0.
+- **Look for `MSRV Check` in [weekly or manually triggered full CI](../../.github/workflows/ci.yml).** The queue uses the 1.100.1 pin. The full CI job and the separate release `msrv-gate` exercise Rust 1.100.0.
 - **Tests that mutate environment variables or filesystem are `#[serial]`** via `serial_test` for isolation.
 - **Registry interactions in tests use `tiny_http` mock servers, never real registries.**
 - **Snapshot tests use `insta`; property-based tests use `proptest`.**

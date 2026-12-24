@@ -66,7 +66,7 @@ The operating policy is documented in
 
 ### Prerequisites
 
-- **Rust**: 1.95 or later (check with `rustc --version`)
+- **Rust**: 1.100 or later (check with `rustc --version`)
 - **Git**: For version control
 - **Changie**: v1.25.1 for local change-fragment authoring and pre-commit validation
 - **cargo-nextest** (optional): For better test output
@@ -147,8 +147,8 @@ run `tini -s -- cargo test --workspace --all-features --locked`. See the
 
 Rustup manages both the moving `stable` channel for general tools and the
 checkout's pinned toolchain for Shipper. For 0.6, `rust-toolchain.toml` pins
-1.100.1. The workspace requires Rust 1.95. Check the minimum version separately
-with `cargo +1.95.0 check --workspace --locked`. The 0.5 branch keeps Rust 1.95.0.
+1.100.1. The workspace requires Rust 1.100. Check the minimum version separately
+with `cargo +1.100.0 check --workspace --locked`. The 0.5 branch keeps Rust 1.95.0.
 The install also prepares the latest final Node.js release (including npm) and
 latest uv for general use, plus the repository versions of Changie and jactionlint.
 Node's upstream `latest` channel can point to a release that has entered LTS.

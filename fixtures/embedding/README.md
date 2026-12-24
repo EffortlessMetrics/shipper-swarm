@@ -7,7 +7,7 @@ registry account.
 
 ## Run it
 
-Use Rust 1.95, a POSIX shell and `jq`. From the repository root, fetch the
+Use Rust 1.100, a POSIX shell and `jq`. From the repository root, fetch the
 locked dependencies once, then run the offline check.
 
 ```sh

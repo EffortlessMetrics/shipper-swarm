@@ -17,7 +17,7 @@ authorized release, because a registry upload cannot be undone.
 
 ## What you'll need
 
-- Rust 1.95 or newer.
+- Rust 1.100 or newer.
 - A clean workspace with two publishable crates, one depending on the other.
 - About 15 minutes.
 

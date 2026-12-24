@@ -318,18 +318,13 @@ cargo +nightly fuzz run load_state fuzz/corpus/load_state
 
 [fuzz/Cargo.toml](../fuzz/Cargo.toml) uses Cargo resolver 3 and declares the
 workspace MSRV so fresh dependency resolution prefers versions that also build
-on Rust 1.95. You can check all binaries locally with
-`cargo +1.95.0 check --manifest-path fuzz/Cargo.toml --bins` without installing
+on Rust 1.100. You can check all binaries locally with
+`cargo +1.100.0 check --manifest-path fuzz/Cargo.toml --bins` without installing
 `cargo-fuzz`. The [runtime campaigns](#ci-integration) run subsets on nightly.
 
-The fuzz package has its own ignored `fuzz/Cargo.lock`. If a previous run
-locked `cargo-platform 0.3.5` and Cargo reports that it requires Rust 1.97,
-update just that dependency and recheck the result.
-
-```bash
-cargo +1.95.0 update --manifest-path fuzz/Cargo.toml -p cargo-platform@0.3.5 --precise 0.3.3
-cargo +1.95.0 check --manifest-path fuzz/Cargo.toml --bins --locked
-```
+The fuzz package has its own ignored `fuzz/Cargo.lock`. After a fresh
+resolution, use `cargo +1.100.0 check --manifest-path fuzz/Cargo.toml --bins --locked`
+to repeat the check with the same dependencies.
 
 Local runs use `fuzz/artifacts/` and `fuzz/corpus/`. For hosted runs, see the
 [rotation, selection commands and evidence checks](ci/test-evidence-lanes.md#fuzz-campaigns).

@@ -26,7 +26,7 @@ uncertain uploads, see [failure modes](https://github.com/EffortlessMetrics/ship
 
 ## Development
 
-From a Shipper checkout with Rust 1.95 or newer, run
+From a Shipper checkout with Rust 1.100 or newer, run
 `cargo test --locked -p shipper-cargo-failure` to check the crate and its
 documentation examples.
 
