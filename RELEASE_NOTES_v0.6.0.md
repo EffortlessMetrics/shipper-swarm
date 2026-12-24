@@ -1,16 +1,20 @@
 # Shipper 0.6.0 release notes
 
-## Development toolchain transition
+## Upgrade the compiler before upgrading Shipper
 
-The 0.6 checkout pins Rust 1.100.1 for development, queue verification
-and native archives. The workspace keeps the 1.95 build minimum during
-the transition so the preceding queue verifier can test this change.
-The final 0.6 minimum will be qualified separately.
+All 13 Shipper crates now require Rust 1.100 or newer. This also applies
+when you embed `shipper` with default features disabled. If you need Rust
+1.95, keep using the 0.5 source line. The registry checks and recovery
+safeguards described in the [0.5 migration guide](docs/release/0.5.0-migration.md)
+already apply there.
+
+The 0.6 checkout pins Rust 1.100.1 for development and native archives.
+Use a separate toolchain to check the minimum supported version.
 
 ```sh
-rustup toolchain install 1.95.0 --profile minimal
+rustup toolchain install 1.100.0 --profile minimal
 rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
-cargo +1.95.0 check --workspace --locked
+cargo +1.100.0 check --workspace --locked
 ```
 
 ## Try the CLI from this checkout

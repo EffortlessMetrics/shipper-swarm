@@ -6,7 +6,7 @@ will do and which proof gaps remain before the first irreversible command.
 
 ## What you'll need
 
-- Rust 1.95 or newer.
+- Rust 1.100 or newer.
 - A Rust workspace with publishable crates.
 - A clean git working tree, unless you intend to pass `--allow-dirty`.
 - A crates.io token if you want ownership and authenticated registry checks.

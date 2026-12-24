@@ -1,0 +1,6 @@
+kind: changed
+body: Shipper 0.6.0 requires Rust 1.100 or newer to build. The 0.5.0 line retains its Rust 1.95 minimum.
+time: 2026-12-03T08:48:48Z
+custom:
+  Audience: Mixed
+  Importance: Headline

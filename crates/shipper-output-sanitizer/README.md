@@ -29,7 +29,7 @@ values out of logs at the source and review output before sharing it.
 
 ## Development
 
-From a Shipper checkout with Rust 1.95 or newer, run
+From a Shipper checkout with Rust 1.100 or newer, run
 `cargo test --locked -p shipper-output-sanitizer` to check the crate and its
 documentation examples.
 

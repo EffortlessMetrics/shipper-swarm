@@ -5,7 +5,7 @@ publish = false
 edition = "2021"
 # This standalone package resolves its own lockfile. Prefer dependencies
 # compatible with the workspace MSRV, even when Cargo runs on nightly.
-rust-version = "1.95"
+rust-version = "1.100"
 resolver = "3"
 
 [package.metadata]

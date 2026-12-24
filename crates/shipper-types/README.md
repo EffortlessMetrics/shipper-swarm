@@ -17,7 +17,7 @@ The binary's `Cargo.toml` needs this line under `[dependencies]`.
 shipper-types = { path = "../shipper-swarm/crates/shipper-types" }
 ```
 
-Copy either Rust block into `src/main.rs` and run `cargo run` with Rust 1.95
+Copy either Rust block into `src/main.rs` and run `cargo run` with Rust 1.100
 or newer. Each example checks its result with assertions.
 
 ## Read a preflight result
@@ -81,7 +81,7 @@ for the dependency boundaries.
 
 ## Development
 
-From a Shipper checkout with Rust 1.95 or newer, run
+From a Shipper checkout with Rust 1.100 or newer, run
 `cargo test --locked -p shipper-types` to check the data contracts and
 examples. Use `cargo xtask package-surface` to verify dependency direction.
 

@@ -23,7 +23,7 @@ so sub-millisecond precision is lost. Use values representable as a
 
 ## Development
 
-From a Shipper checkout with Rust 1.95 or newer, run
+From a Shipper checkout with Rust 1.100 or newer, run
 `cargo test --locked -p shipper-duration` to check the crate and its
 documentation examples.
 

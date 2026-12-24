@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <a href="https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field"><img alt="MSRV" src="https://img.shields.io/badge/MSRV-1.95-blue.svg" /></a>
+  <a href="https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field"><img alt="MSRV" src="https://img.shields.io/badge/MSRV-1.100-blue.svg" /></a>
   <a href="#license"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" /></a>
 </p>
 
@@ -155,7 +155,7 @@ a workspace and read preflight evidence with the CLI feature disabled.
 | Look up commands and flags | [CLI reference](docs/reference/cli.md) |
 | Configure Shipper | [Configuration reference](docs/configuration.md) |
 | Understand failure modes | [Failure modes](docs/failure-modes.md) |
-| Build the 0.6 development version | [Development pin and source install](RELEASE_NOTES_v0.6.0.md) |
+| Build the 0.6 development version | [Rust 1.100 migration and source install](RELEASE_NOTES_v0.6.0.md) |
 | Review 0.5 migration impact | [0.5.0 migration guide](docs/release/0.5.0-migration.md) |
 | Review the 0.5 release notes | [0.5.0 release notes](RELEASE_NOTES_v0.5.0.md) |
 | Check supported claims | [Support tiers](docs/status/SUPPORT_TIERS.md) |

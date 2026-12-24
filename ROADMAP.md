@@ -182,7 +182,7 @@ A green branch, merged PR, configuration value, or successful token mint is not 
 
 ### Forbid unsafe; respect MSRV
 
-`unsafe_code = "forbid"` is workspace-wide. Edition 2024 and MSRV 1.95 are policy boundaries, with repository checks preventing silent regression.
+`unsafe_code = "forbid"` is workspace-wide. Edition 2024 and MSRV 1.100 are policy boundaries, with repository checks preventing silent regression.
 
 ## Now / Next / Later
 

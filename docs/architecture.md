@@ -338,7 +338,7 @@ rather than a move.
 ## Conventions
 
 - `unsafe_code = "forbid"` workspace-wide.
-- Edition 2024, MSRV 1.95, resolver v3.
+- Edition 2024, MSRV 1.100, resolver v3.
 - Tests touching env vars or filesystem use `#[serial]` from `serial_test`.
 - Registry interactions in tests use `tiny_http` mock servers, never real
   registries.

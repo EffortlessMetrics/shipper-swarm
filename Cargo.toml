@@ -23,7 +23,7 @@ resolver = "3"
 version = "0.6.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.95"
+rust-version = "1.100"
 # Link to the operator guides and the source separately on the public repository.
 homepage = "https://github.com/EffortlessMetrics/shipper/blob/main/docs/README.md"
 repository = "https://github.com/EffortlessMetrics/shipper"

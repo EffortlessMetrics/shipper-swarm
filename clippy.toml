@@ -1,5 +1,5 @@
 # shipper Clippy configuration.
-msrv = "1.95"
+msrv = "1.100"
 cognitive-complexity-threshold = 40
 too-many-arguments-threshold = 8
 type-complexity-threshold = 300

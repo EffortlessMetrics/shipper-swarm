@@ -28,7 +28,7 @@ encrypted state or receipts, follow the
 
 ## Development
 
-From a Shipper checkout with Rust 1.95 or newer, run
+From a Shipper checkout with Rust 1.100 or newer, run
 `cargo test --locked -p shipper-encrypt` to check the crate and its
 documentation examples.
 
