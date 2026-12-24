@@ -862,8 +862,8 @@ def workflow_contract(text):
     cache = sections(steps[5]["with"], 10)
     require(set(cache) == {"path", "key", "restore-keys"}
             and cache["path"].removeprefix("|").split() == ["~/.cargo/registry", "~/.cargo/git", "target"]
-            and cache["key"] == "hosted-cross-run-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}"
-            and cache["restore-keys"] == "hosted-cross-run-${{ runner.os }}-", "cache isolation changed")
+            and cache["key"] == "hosted-cross-run-${{ runner.os }}-rust-1.100.1-${{ hashFiles('**/Cargo.lock') }}"
+            and cache["restore-keys"] == "hosted-cross-run-${{ runner.os }}-rust-1.100.1-", "cache isolation changed")
     require(set(steps[6]) == {"name", "run", "env"} and steps[6]["run"] ==
             'cargo "+$RUSTUP_TOOLCHAIN" test -p shipper-cli --test e2e_rehearse cross_run::hosted_recovery_phase --locked -- --ignored --exact --nocapture',
             "actual phase execution changed")
@@ -882,6 +882,8 @@ def workflow_tests():
     mutations = [("--mode select-toolchain", "--mode verify-toolchain"),
                  ("--mode verify-toolchain", "--mode select-toolchain"),
                  ('cargo "+$RUSTUP_TOOLCHAIN" test', "cargo test"),
+                 ("key: hosted-cross-run-${{ runner.os }}-rust-1.100.1-", "key: hosted-cross-run-${{ runner.os }}-rust-1.95.0-"),
+                 ("restore-keys: hosted-cross-run-${{ runner.os }}-rust-1.100.1-", "restore-keys: hosted-cross-run-${{ runner.os }}-"),
                  ("name: shipper-toolchain", "name: unrelated-toolchain"),
                  ("workflow_dispatch:\n", "pull_request:\n"),
                  ("github.repository == 'EffortlessMetrics/shipper-swarm'", "true"),

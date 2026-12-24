@@ -6,7 +6,7 @@ version: 2.1
 jobs:
   check:
     docker:
-      - image: cimg/rust:1.95
+      - image: cimg/rust:1.100.1
     steps:
       - checkout
       - run: rustup component add rustfmt clippy
@@ -19,7 +19,7 @@ jobs:
 
   publish:
     docker:
-      - image: cimg/rust:1.95
+      - image: cimg/rust:1.100.1
     steps:
       - checkout
       - restore_cache:

@@ -211,6 +211,17 @@ created = "2026-05-11"
 review_after = "2027-06-20"
 
 [[file]]
+path = "RELEASE_NOTES_v0.6.0.md"
+kind = "release_artifact"
+surface = "release"
+classification = "documentation"
+owner = "release/ci"
+reason = "Rust 1.95 migration and source installation for the 0.6.0 train. Publication requires separate approval."
+covered_by = ["cargo test -p xtask --locked --test release_finalization", "manual release review"]
+created = "2026-12-24"
+review_after = "2027-03-20"
+
+[[file]]
 path = "RELEASE_NOTES_v0.5.0.md"
 kind = "release_artifact"
 surface = "release"

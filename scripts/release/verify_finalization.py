@@ -442,7 +442,7 @@ def verify(checkpoints, output, tag_oid, report_sha256=None, operation=None):
                 and reviewed["release"]["operation"] == operation, "wrong reviewed operation")
     identity = binary["approved_identity"]()
     sha, tree, version = (identity[k] for k in ("approved_sha", "approved_tree", "approved_version"))
-    require(version == "0.5.0", "only the reviewed 0.5.0 procedure is supported")
+    require(version == "0.6.0", "only the reviewed 0.6.0 procedure is supported")
     config = Path(".shipper.toml")
     require(not config.exists() and not config.is_symlink(), "unexpected workspace configuration")
     binary["proof"]["source_identity"](sha, tree)

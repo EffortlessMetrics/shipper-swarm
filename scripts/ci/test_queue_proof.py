@@ -271,8 +271,8 @@ class Proof(unittest.TestCase):
             self.assertNotIn("CARGO_BUILD_BUILD_DIR", env)
             self.assertEqual(env["RUSTC_WRAPPER"], "")
         for tool in (0, 1):
-            versions = ["release: 1.95.0", "release: 1.95.0", "release: 0.9.154"]
-            versions[tool] = "release: 1.96.0"
+            versions = [f"release: {proof.RUST}", f"release: {proof.RUST}", "release: 0.9.154"]
+            versions[tool] = "release: 1.95.0"
             with patch("subprocess.check_output", side_effect=versions), self.assertRaises(ValueError):
                 proof.toolchain(env)
 

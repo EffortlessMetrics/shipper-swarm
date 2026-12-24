@@ -146,8 +146,9 @@ run `tini -s -- cargo test --workspace --all-features --locked`. See the
 [testing guide](docs/testing.md) for focused test commands.
 
 Rustup manages both the moving `stable` channel for general tools and the
-checkout's pinned toolchain for Shipper. For 0.5, `rust-toolchain.toml` pins
-1.95.0 and `workspace.package.rust-version` in `Cargo.toml` declares MSRV 1.95.
+checkout's pinned toolchain for Shipper. For 0.6, `rust-toolchain.toml` pins
+1.100.1. The workspace requires Rust 1.95. Check the minimum version separately
+with `cargo +1.95.0 check --workspace --locked`. The 0.5 branch keeps Rust 1.95.0.
 The install also prepares the latest final Node.js release (including npm) and
 latest uv for general use, plus the repository versions of Changie and jactionlint.
 Node's upstream `latest` channel can point to a release that has entered LTS.
@@ -269,7 +270,7 @@ export PATH="$HOME/.local/share/shipper-codex/node/bin:$HOME/.local/share/shippe
 ```
 
 For later project commands in a shell with a Rust toolchain override, use
-`cargo +1.95.0` on the 0.5 checkout (use the checkout pin on other branches).
+`cargo +1.100.1` on the 0.6 checkout (use the checkout pin on other branches).
 For workflow edits, run the prepared linter offline from the repository root
 with `jactionlint --profile correctness --no-online --shellcheck=""`.
 

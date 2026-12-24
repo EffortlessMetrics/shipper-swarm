@@ -13,7 +13,8 @@ A green swarm commit is not publication authorization. A release becomes tag-eli
 
 - [Release operator runbook](../release-runbook.md) — the ordered procedure from changelog preparation through post-release backfill.
 - [Release preparation checklist](release-preparation-checklist.md) — keep the working copy outside the checkout and record exact SHAs, trees, workflow runs, artifacts and stop decisions.
-- [Current 0.5.0 preparation control record](0.5.0-preparation.md) — live blockers, superseded publication identity, and the fields that must be populated by the next fresh candidate.
+- [0.6.0 development notes](../../RELEASE_NOTES_v0.6.0.md) — build and try the next release from source. Keep its toolchain and archive evidence separate from the 0.5 line.
+- [0.5.0 preparation control record](0.5.0-preparation.md) — live blockers, superseded publication identity, and the fields that must be populated by the next fresh candidate.
 - [0.5.0 readiness record](0.5.0-readiness.md) — retained product, compatibility, semver, binary, and historical candidate evidence for the 0.5 line.
 - [Swarm operation policy](../status/SWARM_OPERATION.md) — development/release authority, merge model, queue freeze, and source-backfill rules.
 - [Swarm sync policy](../status/SWARM_SYNC.md) — history-preserving promotion and backfill mechanics.

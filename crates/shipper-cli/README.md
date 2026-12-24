@@ -9,21 +9,19 @@ command resolves the latest version available from the public registry.
 cargo install shipper --locked
 ```
 
-The retained public-install evidence available when this source snapshot was
-prepared covers facade version 0.4.0. Pin that baseline when reproducibility
-matters:
+To reproduce the earlier public 0.4.0 baseline, pin the version explicitly.
 
 ```bash
 cargo install shipper --version 0.4.0 --locked
 ```
 
-This snapshot was prepared for the 0.5.0 candidate before its public result
-existed. Package source or README text does not by itself prove registry
-publication; check the live registry and release evidence.
+Check `shipper --version` before choosing a wrapper. This guide describes the
+0.6.0 sources. Check the [published versions](https://crates.io/crates/shipper)
+to see which binaries you can install by name.
 
 ## Use this crate when
 
-Use `shipper-cli` when a Rust wrapper needs Shipper's command line. In 0.5,
+Use `shipper-cli` when a Rust wrapper needs Shipper's command line.
 `run()` reads the process arguments and leaves signal handling to the host.
 Clap can exit directly for help and usage errors. Forward the returned exit
 code, including `2` for a partial result. Call `report_error` on failure to
@@ -62,7 +60,7 @@ the `shipper` facade.
 Engine behavior, durable event folding, state, receipts, registry policy, and
 publish/resume orchestration remain in `shipper-core`.
 
-In 0.5, `status --durable` reads retained evidence and skips live publication
+`status --durable` reads retained evidence and skips live publication
 checks. Cargo metadata may still fetch dependencies during workspace
 discovery. In JSON mode, durable status emits `shipper.status.durable.v1`.
 `inspect-events` streams JSONL and `inspect-receipt` returns the receipt JSON.

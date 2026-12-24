@@ -189,7 +189,9 @@ jobs:
             --approved-sha "$APPROVED_SHA" --approved-tree "$APPROVED_TREE"
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
 
       - name: Validate approved source identity
         id: identity
@@ -263,7 +265,7 @@ jobs:
       contents: read
     runs-on: ${{ matrix.runner }}
     env:
-      RUSTUP_TOOLCHAIN: "1.95.0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
     strategy:
       fail-fast: false
       matrix:
@@ -295,7 +297,7 @@ jobs:
         run: *check_release_source
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           targets: ${{ matrix.target }}
@@ -524,11 +526,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7.0.1
+        id: msrv-checkout
         with:
           ref: ${{ needs.release-identity-gate.outputs.approved_sha }}
           fetch-depth: 0
       - name: Install Rust (MSRV)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: 1.95.0
       - name: Cache Cargo
@@ -538,10 +541,28 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-msrv-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-msrv-
+          key: ${{ runner.os }}-rust-1.95.0-cargo-msrv-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-rust-1.95.0-cargo-msrv-
       - name: Check with MSRV
-        run: cargo check --workspace
+        env:
+          CHECKOUT_SHA: ${{ steps.msrv-checkout.outputs.commit }}
+          APPROVED_SHA: ${{ needs.release-identity-gate.outputs.approved_sha }}
+        run: |
+          set -euo pipefail
+          printf 'checkout_sha=%s\n' "$CHECKOUT_SHA"
+          [[ -n "$CHECKOUT_SHA" && "$CHECKOUT_SHA" == "$APPROVED_SHA" ]]
+          sha256sum Cargo.lock
+          RUSTC=$(rustup which --toolchain 1.95.0 rustc)
+          export RUSTC CARGO_BUILD_RUSTC="$RUSTC"
+          export RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER=""
+          export CARGO_BUILD_RUSTC_WRAPPER="" CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=""
+          rustc_version=$("$RUSTC" -vV)
+          printf '%s\n' "$rustc_version"
+          [[ $'\n'"$rustc_version"$'\n' == *$'\nrelease: 1.95.0\n'* ]]
+          cargo_version=$(cargo +1.95.0 -vV)
+          printf '%s\n' "$cargo_version"
+          [[ $'\n'"$cargo_version"$'\n' == *$'\nrelease: 1.95.0\n'* ]]
+          cargo +1.95.0 check --workspace --locked
 
   # ---------------------------------------------------------------------------
   # Policy gate. Enforces release-time policy invariants that PR-time CI also
@@ -566,9 +587,9 @@ jobs:
         with:
           ref: ${{ needs.release-identity-gate.outputs.approved_sha }}
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.1
       - name: Cache Cargo
         uses: actions/cache@v6
         with:
@@ -576,8 +597,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-policy-gate-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-policy-gate-
+          key: ${{ runner.os }}-rust-1.100.1-cargo-policy-gate-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-rust-1.100.1-cargo-policy-gate-
       - name: cargo xtask no-panic check (blocking)
         run: cargo xtask no-panic check --mode blocking
       - name: cargo xtask check-lint-policy
@@ -623,8 +644,9 @@ jobs:
         run: *check_release_source
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
         with:
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Install cargo-nextest
@@ -638,8 +660,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-cargo-release-proof-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-release-proof-
+          key: ${{ runner.os }}-rust-1.100.1-cargo-release-proof-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-rust-1.100.1-cargo-release-proof-
 
       - name: Run reversible release proof
         env:
@@ -758,7 +780,9 @@ jobs:
           }
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         uses: actions/cache@v6
@@ -767,8 +791,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-publish-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-publish-
+          key: ${{ runner.os }}-rust-1.100.1-cargo-publish-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-rust-1.100.1-cargo-publish-
 
       # --- Step 1: install shipper from the supported facade crate ---------
       - name: Install shipper facade crate
@@ -1251,7 +1275,9 @@ jobs:
       - *verify_worker_checkout
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         uses: actions/cache@v6
@@ -1260,8 +1286,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-rehearse-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-rehearse-
+          key: ${{ runner.os }}-rust-1.100.1-cargo-rehearse-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-rust-1.100.1-cargo-rehearse-
 
       - name: Install shipper facade crate
         run: |
@@ -1656,7 +1682,9 @@ jobs:
           }
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         uses: actions/cache@v6
@@ -1665,8 +1693,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-publish-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-publish-
+          key: ${{ runner.os }}-rust-1.100.1-cargo-publish-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-rust-1.100.1-cargo-publish-
 
       - name: Install shipper facade crate
         run: |

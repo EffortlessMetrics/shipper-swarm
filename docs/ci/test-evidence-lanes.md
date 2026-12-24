@@ -46,7 +46,7 @@ this inventory aligned when workflows are added, removed, or retargeted.
 | `fuzz.yml` | Queue call for relevant paths, nightly or manual | Compile all binaries. Execute campaigns only nightly or on request. | Compilation when selected |
 | `live-runner-interruption-rehearsal.yml` | Queue call for recovery paths or manual | Interrupt and resume on separate hosted workers | Both jobs when selected |
 | `cross-run-recovery-rehearsal.yml` | Explicit swarm-only `workflow_dispatch` | Three separate seed/retry/finish runs with immediate-predecessor artifact provenance | Manual candidate evidence; not automatic PR proof |
-| `native-candidate.yml` | Manual dispatch on swarm `main`, or opt-in Windows diagnostics on a branch | Locked archive execution, Cargo pipe tests and shared evidence guards on four hosts | Development evidence for #417 and #460 |
+| `native-candidate.yml` | Manual on swarm `main`, opt-in preview on `release/` branches or Windows diagnostic on a branch | Locked archive execution, Cargo pipe tests and shared evidence guards on four hosts | Development evidence for #417 and #460 |
 | `mutation.yml` | Queue call for labels, weekly or manual | Changed production files in the queue, default crates otherwise | Advisory |
 | `release.yml` | `push` (tags `v*.*.*`) + `workflow_dispatch` | Release repository only | Inactive in swarm |
 | `ripr.yml` | Queue call for relevant paths or manual | Checkout-wide static analysis | Advisory |
@@ -70,7 +70,7 @@ runner token, runner inventory or self-hosted labels are required.
 The group runs on GitHub-hosted Ubuntu 24.04. Before building, the
 producer compares its actual checkout with the group's SHA and tree.
 The producer verifies the active compiler and Cargo against the repository
-pin (1.95.0), clears wrapper overrides and runs all nine commands.
+pin (1.100.1), clears wrapper overrides and runs all nine commands.
 
 ```bash
 cargo fmt --all -- --check
@@ -105,7 +105,7 @@ review attests to the local session and the independent reviewer.
 Start in a trusted, current checkout of `shipper-swarm/main`. Inspect the
 diff first. Only run trusted same-repository changes in a clean environment
 without credentials. Testing runs code from the PR. Use Python 3.11 or
-later, Rust 1.95.0 with Clippy and rustfmt, and cargo-nextest. Pick a
+later, Rust 1.100.1 with Clippy and rustfmt, and cargo-nextest. Pick a
 private directory outside the repository. Replace the example PR number.
 
 ```bash
@@ -339,8 +339,9 @@ For an admitted merge group the Rust controller calls only `policy`
 and `security`. It checks their individual step outcomes as well as
 the reusable workflow conclusion.
 
-The workspace jobs install and select Rust 1.95.0 from the start. Only the
-Linux target check follows stable. Fuzz smoke uses nightly. To reproduce the
+The workspace jobs use Rust 1.100.1. The MSRV job selects Rust 1.95.0 and
+checks the versions of both rustc and Cargo before building. The Linux
+target check follows stable and fuzz smoke uses nightly. To reproduce the
 stable check locally, run the command in the table from the workspace root.
 The `+stable` selector overrides `rust-toolchain.toml` for that command.
 Use the pinned toolchain for the test suite and release verification.
@@ -352,7 +353,7 @@ Use the pinned toolchain for the test suite and release verification.
 | `test` (nextest) | Weekly or manual | `cargo nextest run --workspace --locked --all-features --profile ci` with `INSTA_UPDATE=no`, `PROPTEST_CASES=16`, and `PROPTEST_MAX_SHRINK_ITERS=1000`; then `cargo test --workspace --locked --doc`. Execution is on Linux. |
 | `install-smoke` | Weekly or manual | Install the `shipper` facade from its local path, then run version/help commands. The required Rust producer verifies `.crate` packages separately. |
 | `crypto-proptests-heavy` | Weekly or manual | `cargo nextest run -p shipper-encrypt --locked --all-features --profile ci` with `PROPTEST_CASES=256`; only this crate receives the heavier job. |
-| `msrv` | Weekly or manual | Verify the checkout SHA and compiler, log the lockfile digest, then run `cargo +1.95.0 check --workspace --locked`. |
+| `msrv` | Weekly or manual | Verify the checkout SHA, rustc and Cargo, log the lockfile digest, then run `cargo +1.95.0 check --workspace --locked`. |
 | `security` | Group, weekly or manual | `cargo audit` against the advisory database fetched by the run. |
 | `docs` | Weekly or manual | `cargo doc --workspace --locked --no-deps --document-private-items` with `RUSTDOCFLAGS=-Dwarnings`. |
 | `bdd` | Weekly or manual | Run the `bdd_publish`, `bdd_resume`, and `e2e_rehearse` CLI integration binaries. |
@@ -360,8 +361,9 @@ Use the pinned toolchain for the test suite and release verification.
 | `cross-platform` | Weekly or manual | `cargo +stable check --workspace --locked --target x86_64-unknown-linux-gnu`. This checks compilation on the current stable toolchain for one Linux target. |
 | `release-build` | Weekly or manual | `cargo build --release --locked` for the default members, followed by a Linux CLI artifact upload. This is release-profile compilation, not publication. |
 
-Policy and both nextest jobs cache `target/debug` so that their report
-directories start empty. The full nextest job saves a build cache that BDD
+The build pin and minimum compiler have separate caches. Policy and both
+nextest jobs cache `target/debug` so that their report directories start
+empty. The full nextest job saves a build cache that BDD
 can restore. Lint has a separate cache. The stable check keys its cache
 by target and compiler build. The release build can reuse intermediate
 files, but its cache excludes the `target/release/shipper` upload path.
@@ -423,13 +425,13 @@ in the PR so future queue stewards can audit what was proven.
 
 On Linux x64 or either supported macOS host, run the verifier fixtures
 from the repository root. If the pinned compiler is missing, install it
-with `rustup toolchain install 1.95.0`.
+with `rustup toolchain install 1.100.1`.
 
 ```bash
-cargo +1.95.0 test --locked -p xtask --test release_binary_workflow
+cargo +1.100.1 test --locked -p xtask --test release_binary_workflow
 ```
 
-Even under `cargo +stable test`, the fixture selects Rust 1.95.0 for its
+Even under `cargo +stable test`, the fixture selects Rust 1.100.1 for its
 synthetic archives without downloading a toolchain. The verifier checks
 the actual Rust and Cargo versions. The native jobs below run the built
 Shipper executables on each matching platform.
@@ -442,7 +444,7 @@ release plan.
 git fetch origin main
 gh workflow run native-candidate.yml --repo EffortlessMetrics/shipper-swarm \
   --ref main -f source_sha="$(git rev-parse FETCH_HEAD)" \
-  -f source_tree="$(git rev-parse 'FETCH_HEAD^{tree}')" -f version=0.5.0
+  -f source_tree="$(git rev-parse 'FETCH_HEAD^{tree}')" -f version=0.6.0
 ```
 
 Require four passing native jobs and a successful aggregate on that SHA.
@@ -472,6 +474,27 @@ prove an executable was installed.
 A locked Windows guard permits metadata inspection. Compare its bytes after
 releasing the lock.
 
+To check a toolchain transition while the previous release is frozen,
+use the reviewed head of a pushed `release/` branch. Set only the preview
+switch. Confirm that the dispatch SHA, workflow SHA and tree match the
+review. The preview runs the same builds, executable checks and tests.
+
+```bash
+gh workflow run native-candidate.yml --repo EffortlessMetrics/shipper-swarm \
+  --ref "$(git branch --show-current)" -f branch_preview=true \
+  -f source_sha="$(git rev-parse HEAD)" \
+  -f source_tree="$(git rev-parse 'HEAD^{tree}')" -f version=0.6.0
+```
+
+Require four successful `preview` jobs and a successful `preview-aggregate`.
+Download the four `preview-shipper-*` bundles and `native-preview-receipts`
+within seven days. Record the branch, commit, tree, run ID, attempt and
+artifact digests alongside the results. A smoke receipt by itself cannot
+tell you which branch ran the workflow. Keep this evidence labeled as a
+preview even if the same commit later reaches main. Repeat qualification
+on the selected merged source before freezing it. Keep the previous
+release's evidence with its original SHA and verifier.
+
 For a Windows failure, review the proposed fix and dispatch a diagnostic
 on its pushed development branch before merging. Use the exact reviewed
 head, tree and planned version. This option skips the main matrix and
@@ -483,7 +506,7 @@ Run the full matrix on merged main for candidate evidence.
 gh workflow run native-candidate.yml --repo EffortlessMetrics/shipper-swarm \
   --ref "$(git branch --show-current)" -f windows_diagnostic=true \
   -f source_sha="$(git rev-parse HEAD)" \
-  -f source_tree="$(git rev-parse 'HEAD^{tree}')" -f version=0.5.0
+  -f source_tree="$(git rev-parse 'HEAD^{tree}')" -f version=0.6.0
 ```
 
 For the merged proof, record the run and attempt. Download the four `candidate-shipper-*` bundles

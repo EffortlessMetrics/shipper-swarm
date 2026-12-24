@@ -152,7 +152,7 @@ fn gitlab(path: &str) -> String {
 # Use the default deploy stage. Configure SHIPPER_VERSION and a masked,
 # protected CARGO_REGISTRY_TOKEN. Ignore /target/ and the evidence directory.
 publish:
-  image: rust:1.95
+  image: rust:1.100.1
   stage: deploy
   rules:
     - if: '$CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"'
@@ -184,7 +184,7 @@ version: 2.1
 jobs:
   publish:
     docker:
-      - image: cimg/rust:1.95
+      - image: cimg/rust:1.100.1
     steps:
       - checkout
       - restore_cache:

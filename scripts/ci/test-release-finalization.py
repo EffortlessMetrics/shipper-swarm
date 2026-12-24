@@ -19,7 +19,7 @@ module = importlib.util.spec_from_file_location("finalization", ROOT / "scripts/
 f = importlib.util.module_from_spec(module)
 module.loader.exec_module(f)
 SHA, TREE, TAG = "a" * 40, "b" * 40, "c" * 40
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 TAG_NAME = "v" + VERSION
 PREP = "release-preparation-" + VERSION
 FUTURE = "2099-06-01T10:01:00Z"
@@ -207,7 +207,7 @@ class Finalization(unittest.TestCase):
         self.assertNotIn("GH_TOKEN", env)
         self.assertNotIn("CARGO_REGISTRY_TOKEN", env)
         if args[0] == "git":
-            self.assertEqual(args[1:], ["show", "HEAD:RELEASE_NOTES_v0.5.0.md"])
+            self.assertEqual(args[1:], ["show", "HEAD:RELEASE_NOTES_v0.6.0.md"])
             return self.notes.encode()
         if args[:2] == ["cargo", "build"]:
             self.assertIn("--locked", args)
@@ -249,7 +249,7 @@ class Finalization(unittest.TestCase):
             exe.parent.mkdir(parents=True)
             exe.write_bytes(b"fixture only")
         elif args[1:] == ["--version"]:
-            return b"shipper 0.5.0"
+            return b"shipper 0.6.0"
         else:
             self.assertEqual(args[2:], ["--help"])
             if "root help" in self.errors:
@@ -284,6 +284,12 @@ class Finalization(unittest.TestCase):
         with patch.dict(os.environ, APPROVED_PREFLIGHT_PLAN_ID="0" * 64), self.assertRaisesRegex(
                 ValueError, "independent approval"):
             self.recheck("complete")
+
+    def test_previous_release_requires_its_own_verifier(self):
+        with patch.dict(os.environ, APPROVED_VERSION="0.5.0"):
+            self.refuse("only the reviewed 0.6.0 procedure")
+        self.assertFalse(self.calls)
+        self.check()
 
     def test_push_and_resumed_completion_repeat_without_writes(self):
         first = self.check()
@@ -661,7 +667,7 @@ class Finalization(unittest.TestCase):
         update(plan)
         self.refuse("approved plan")
         plan = f.decode(f.encoded(self.plan))
-        plan["packages"][-1]["dependencies"] = ["shipper@0.5.0"]
+        plan["packages"][-1]["dependencies"] = ["shipper@0.6.0"]
         update(plan)
         self.refuse("approved plan")
 

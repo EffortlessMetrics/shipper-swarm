@@ -185,7 +185,7 @@ git diff --check
 
 Keep the isolated archive proof above. For the
 [workspace dry run](../release-runbook.md#check-cargos-publish-dry-runs),
-Cargo 1.95 can verify the 13 packages together before their new versions
+the checkout’s pinned Cargo can verify all 13 packages before their new versions
 are available on crates.io. Use a fresh path for both directories on each
 run to prevent reuse of cached siblings. Record the exit status and package
 versions.

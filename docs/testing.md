@@ -50,7 +50,7 @@ with the saved event. See the example for the expected `NotProven` verdict.
 Run these commands from the checkout so rustup can read
 [`rust-toolchain.toml`](../rust-toolchain.toml). If you normally use another
 compiler, install the pinned toolchain once with
-`rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy`.
+`rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy`.
 The synthetic release archive test uses this pin even when the outer test
 runner uses `+stable`. It disables automatic toolchain downloads. The release
 verifier still checks the actual Rust and Cargo versions.
@@ -146,7 +146,7 @@ iterations. A timed-out child can have no exit code and empty output.
 ```bash
 (
   set -eu
-  export RUSTUP_TOOLCHAIN=1.95.0
+  export RUSTUP_TOOLCHAIN=1.100.1
   stage=$(mktemp -d)
   stage=$(cd "$stage" && pwd -P)
   echo "Package and test builds are in $stage"
@@ -186,7 +186,7 @@ and a reused build directory can supply stale build scripts. Cargo also
 caches sibling sources by temporary registry path in your Cargo home.
 Recreating an old path can select those sources again.
 
-Keep both variables set to the same absolute path. If Cargo 1.95 sees a
+Keep both variables set to the same absolute path. If Cargo sees a
 relative path and an absolute path for the same directory, it can wait
 on its own artifact lock. Remove the printed temporary directory once
 you finish inspecting the results.
@@ -605,7 +605,7 @@ Inspect the separate group result before attributing integration proof.
 
 | Lane and source | Trigger and runner | Configured proof |
 |---|---|---|
-| [Routed Rust Small](../.github/workflows/em-ci-routed-rust.yml) | Merge groups and manual dispatch | GitHub-hosted Ubuntu 24.04 with Rust 1.95.0. Runs fmt, workspace check, Clippy, locked workspace nextest with all targets and features, doc tests, package verification and CLI help. `Shipper Rust Small Result` requires a successful producer. |
+| [Routed Rust Small](../.github/workflows/em-ci-routed-rust.yml) | Merge groups and manual dispatch | GitHub-hosted Ubuntu 24.04 with Rust 1.100.1. Runs fmt, workspace check, Clippy, locked workspace nextest with all targets and features, doc tests, package verification and CLI help. `Shipper Rust Small Result` requires a successful producer. |
 | [CI](../.github/workflows/ci.yml) on the queue | Verified merge group | Seven blocking policy checks, advisory doc contracts and `cargo audit`. |
 | [Full CI](ci/test-evidence-lanes.md#manual-full-ci-proof-for-a-pr) | Sunday 01:17 UTC or manual dispatch | Twelve hosted jobs cover lint, nextest and doc tests, MSRV, policy, audit, documentation, install smoke, BDD, the Linux target, fuzz smoke, a release-profile build and 256-case crypto tests for `shipper-encrypt`. |
 
@@ -623,7 +623,7 @@ full CI to a candidate. The queue selects a smaller set of jobs.
 
 ### Platform and release-build limits
 
-Both CI workflows run workspace tests and doc tests on Linux with Rust 1.95.0.
+Both CI workflows run workspace tests and doc tests on Linux with Rust 1.100.1.
 To check the workspace on current stable as the `cross-platform` job does,
 run `cargo +stable check --workspace --locked --target x86_64-unknown-linux-gnu`.
 This compiles for one Linux target. Use the pinned toolchain for the full

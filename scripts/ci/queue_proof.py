@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 
 
 REPO = "EffortlessMetrics/shipper-swarm"
-RUST = "1.95.0"
+RUST = "1.100.1"
 RUST_COMMANDS = (
     "cargo fmt --all -- --check",
     "cargo check --workspace --locked --all-targets",
