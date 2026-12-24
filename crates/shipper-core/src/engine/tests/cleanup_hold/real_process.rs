@@ -86,13 +86,15 @@ fn cleanup_hold_from_real_cargo_precedes_exit_timeout_registry_and_resume() {
             let state_dir = td.path().join(".shipper");
             let mut opts = default_opts(state_dir.clone());
             opts.parallel.enabled = parallel;
-            opts.parallel.per_package_timeout = Duration::from_secs(1);
+            // Fake Cargo must exec the fixture, which allows two seconds for
+            // its descendant to become ready. Timing out before it escapes
+            // exercises ordinary timeout reconciliation instead of a hold.
+            opts.parallel.per_package_timeout = Duration::from_secs(3);
             opts.max_attempts = 3;
             opts.readiness.max_total_wait = Duration::ZERO;
             temp_env::with_vars(fixture_env(&bin), || {
                 let mut reporter = CollectingReporter::default();
                 let error = run_publish(&ws, &opts, &mut reporter).unwrap_err();
-                assert_cleanup(&error);
                 // The supervisor watchdog times these three modes directly. Here the
                 // initial registry lookup and durable writes also take time. Prove
                 // that publication stopped while the escaped pipe was still open.
@@ -100,8 +102,9 @@ fn cleanup_hold_from_real_cargo_precedes_exit_timeout_registry_and_resume() {
                     td.path().join("descendant-ready").exists()
                         && !td.path().join("descendant-finished").exists()
                         && !td.path().join("descendant-expired").exists(),
-                    "{mode}, parallel={parallel}: expected a live pipe holder"
+                    "{mode}, parallel={parallel}: expected a live pipe holder, got {error:#}"
                 );
+                assert_cleanup(&error);
                 // Stop the holder before replay. Only an observed stop request
                 // writes this marker, and the hold must outlive the process.
                 drop(descendant);
