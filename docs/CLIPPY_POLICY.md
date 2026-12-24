@@ -23,9 +23,16 @@ The compiler test creates a temporary, dependency-free package with the
 workspace lint tables, edition and MSRV. It runs Clippy offline on a bad
 example and a clean control for every active rule. It checks the diagnostic
 code, line and severity. Rust reports `unsafe_op_in_unsafe_fn` as `E0133`.
-The snippets never run. These tests run in the workspace test suite, including
-the required Rust PR check. The final command verifies all targets and
-features with warnings promoted to errors, including tests.
+The snippets never run. Local queue proof and the required merge group
+run the test on the pinned compiler. The final command verifies all
+targets and features with warnings promoted to errors, including tests.
+
+Weekly and manual full CI also run the compiler test with stable Clippy.
+To reproduce a failure on the current stable toolchain, run
+`cargo +stable test --locked -p xtask --test lint_contract` with the
+`clippy` component installed. If a new diagnostic appears in a clean
+example, isolate the rule with a smaller example. Confirm that the
+rejected example still triggers the intended diagnostic on both compilers.
 
 ## What the rules cover
 

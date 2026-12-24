@@ -485,6 +485,7 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           targets: ${{ matrix.target }}
+          components: clippy
 
       - name: Cache Cargo
         uses: actions/cache@v6
@@ -493,11 +494,23 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: hosted-ci-${{ runner.os }}-stable-${{ matrix.target }}-${{ steps.stable.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: hosted-ci-${{ runner.os }}-stable-${{ matrix.target }}-${{ steps.stable.outputs.cachekey }}-
+          key: hosted-ci-${{ runner.os }}-stable-tests-${{ matrix.target }}-${{ steps.stable.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: hosted-ci-${{ runner.os }}-stable-tests-${{ matrix.target }}-${{ steps.stable.outputs.cachekey }}-
 
       - name: Check the locked workspace on stable
         run: cargo +stable check --workspace --locked --target ${{ matrix.target }}
+
+      # A new Clippy warning can invalidate a clean example even when the
+      # workspace still compiles. Run just the compiler probes on stable.
+      - name: Exercise the lint examples on stable
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/lint-contract.log"
+          cargo +stable test --locked -p xtask --test lint_contract --target ${{ matrix.target }} -- --color never | tee "$log"
+          grep -Fxq 'test workspace_rules_fire_at_the_configured_level_and_accept_clean_controls ... ok' "$log" || {
+            echo "::error::The stable lint test did not report a pass. Check for an ignored or renamed test."
+            exit 1
+          }
 
   release-build:
     name: Release Build
