@@ -2768,9 +2768,9 @@ fn conclusive_not_published_stop_status_and_resume_preserve_completed_packages()
 
     // Core and utils already exist. App is absent before and after its ambiguous
     // Cargo failure, so registry truth conclusively permits a controlled stop.
-    // The resumed precheck must also confirm absence before the successful
-    // retry's post-publish visibility check returns 200.
-    let first_registry = spawn_bounded_registry(vec![200, 200, 404, 404, 404, 200], 6);
+    // Resume confirms both skips before the app's negative precheck and
+    // the successful retry's positive post-publish visibility check.
+    let first_registry = spawn_bounded_registry(vec![200, 200, 404, 404, 200, 200, 404, 200], 8);
     let first_registry_base = first_registry.base_url.clone();
     let first = loopback_shipper_cmd()
         .timeout(Duration::from_secs(20))

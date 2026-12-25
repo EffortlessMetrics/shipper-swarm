@@ -1,7 +1,7 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use jiff::Timestamp;
 
-use crate::engine::Reporter;
+use crate::engine::{PublishAdmissionError, Reporter, execute_package};
 use crate::runtime::execution::short_state;
 use crate::state::events;
 use crate::types::{
@@ -34,6 +34,68 @@ pub(in crate::engine) fn selected_package_keys(
             .map(key)
             .collect()
     })
+}
+
+/// A previous visibility skip can predate a correct index cache. Before
+/// starting unfinished work, confirm each selected skip under the same
+/// reservation. Never turn the skip into permission to retry an upload.
+pub(in crate::engine) fn verify_inherited_skips(
+    plan: &crate::types::ReleasePlan,
+    state: &crate::types::ExecutionState,
+    opts: &RuntimeOptions,
+    reg: &crate::registry::RegistryClient,
+) -> Result<()> {
+    let selected = selected_package_keys(plan, opts.resume_from.as_deref(), opts.parallel.enabled)?;
+    if selected.iter().all(|key| {
+        state
+            .packages
+            .get(key)
+            .is_some_and(|p| super::finalize::is_successful_terminal_state(&p.state))
+    }) {
+        return Ok(());
+    }
+    let mut skips = plan
+        .packages
+        .iter()
+        .filter_map(|package| {
+            let key = crate::runtime::execution::pkg_key(&package.name, &package.version);
+            (selected.contains(&key)
+                && matches!(
+                    state.packages.get(&key).map(|p| &p.state),
+                    Some(PackageState::Skipped { .. })
+                ))
+            .then_some((package, key))
+        })
+        .peekable();
+    if skips.peek().is_none() {
+        return Ok(());
+    }
+    // Direct parallel callers supply their own client. A positive from
+    // another registry cannot confirm a skip in this plan.
+    super::bootstrap::validate_same_registry(reg.registry(), &plan.registry, opts)
+        .context(PublishAdmissionError)?;
+    let config = execute_package::effective_readiness(opts);
+    for (package, key) in skips {
+        crate::ops::process::interruption::check()?;
+        let observed = execute_package::visible_before_upload(reg, package, &config);
+        crate::ops::process::interruption::check()?;
+        let (visible, _) = observed
+            .with_context(|| {
+                format!(
+                    "{key}: registry visibility for the retained skip is inconclusive. \
+                     Preserve the evidence and check the registry before retrying"
+                )
+            })
+            .context(PublishAdmissionError)?;
+        if !visible {
+            return Err(anyhow::anyhow!(
+                "{key}: previously skipped version is no longer visible. \
+                 Preserve the evidence and reconcile the registry before retrying"
+            ))
+            .context(PublishAdmissionError);
+        }
+    }
+    Ok(())
 }
 
 pub(in crate::engine) enum ResumeGate {

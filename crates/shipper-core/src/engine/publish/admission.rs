@@ -203,10 +203,12 @@ fn load_retained_state(
             // During precheck another publisher can still be between writes.
             // Judge its retained attempt only once we own the reservation.
             ensure_upload_checkpoint_is_safe(&ws.plan, &existing, &log)?;
-            consistency::verify_retained_attempt_counts(
+            consistency::verify_retained_progress(
                 &events::events_path(state_dir),
                 &existing,
                 &log,
+                !super::bootstrap::matching_terminal_plan(ws, &existing)
+                    || !legacy_replay_prefix(&log, &existing),
             )?;
             run_observation::observe_run_with_prior_lock(state_dir, prior)?
         }
@@ -416,27 +418,48 @@ fn ensure_upload_checkpoint_is_safe(
 /// Isolate diagnostics even without a run boundary. In particular, a
 /// rehearsal can leave a process-cleanup hold as journal-only evidence.
 pub(in crate::engine) fn has_execution_evidence(log: &events::EventLog) -> bool {
-    log.all_events().iter().any(|event| {
-        !matches!(
-            event.event_type,
-            EventType::PlanCreated { .. }
-                | EventType::AuthEvidenceRecorded { .. }
-                | EventType::RegistryPolicyApplied { .. }
-                | EventType::PackageYanked { .. }
-                | EventType::PreflightStarted
-                | EventType::PreflightWorkspaceVerify { .. }
-                | EventType::PreflightNewCrateDetected { .. }
-                | EventType::PreflightOwnershipCheck { .. }
-                | EventType::PreflightComplete { .. }
-                | EventType::RehearsalStarted { .. }
-                | EventType::RehearsalPackagePublished { .. }
-                | EventType::RehearsalPackageFailed { .. }
-                | EventType::RehearsalComplete { .. }
-                | EventType::RehearsalSmokeCheckStarted { .. }
-                | EventType::RehearsalSmokeCheckSucceeded { .. }
-                | EventType::RehearsalSmokeCheckFailed { .. }
-        )
-    })
+    log.all_events()
+        .iter()
+        .any(|event| is_execution_event(&event.event_type))
+}
+
+/// A terminal snapshot can predate the first journal. An interruption
+/// while writing only the start and trusted resume markers must not make
+/// the remaining legacy packages impossible to resume. Once any regular
+/// package work or completion is recorded, require the full projection.
+fn legacy_replay_prefix(log: &events::EventLog, state: &ExecutionState) -> bool {
+    log.all_events()
+        .iter()
+        .all(|event| match &event.event_type {
+            EventType::ExecutionStarted => true,
+            EventType::PackageSkipped { reason } => state
+                .packages
+                .get(&event.package)
+                .is_some_and(|p| consistency::trusted_resume_skip(&p.state, reason)),
+            other => !is_execution_event(other),
+        })
+}
+
+fn is_execution_event(kind: &EventType) -> bool {
+    !matches!(
+        kind,
+        EventType::PlanCreated { .. }
+            | EventType::AuthEvidenceRecorded { .. }
+            | EventType::RegistryPolicyApplied { .. }
+            | EventType::PackageYanked { .. }
+            | EventType::PreflightStarted
+            | EventType::PreflightWorkspaceVerify { .. }
+            | EventType::PreflightNewCrateDetected { .. }
+            | EventType::PreflightOwnershipCheck { .. }
+            | EventType::PreflightComplete { .. }
+            | EventType::RehearsalStarted { .. }
+            | EventType::RehearsalPackagePublished { .. }
+            | EventType::RehearsalPackageFailed { .. }
+            | EventType::RehearsalComplete { .. }
+            | EventType::RehearsalSmokeCheckStarted { .. }
+            | EventType::RehearsalSmokeCheckSucceeded { .. }
+            | EventType::RehearsalSmokeCheckFailed { .. }
+    )
 }
 
 fn ensure_no_retained_execution(state_dir: &Path, log: &events::EventLog) -> Result<()> {

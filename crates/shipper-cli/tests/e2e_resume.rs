@@ -792,10 +792,10 @@ fn resume_after_partial_publish() {
     //   app version-check 404 (not published), cargo fails: 1 request
     //   app post-failure check 404: 1 request
     // Resume (cargo exit=0):
-    //   core already skipped in state -> 0 requests
+    //   core skip rechecked before new work -> 1 request
     //   app version-check 404, cargo succeeds, readiness 200: 2 requests
-    // Total: 5 requests
-    let registry = spawn_registry(vec![200, 404, 404, 404, 200], 5);
+    // Total: 6 requests
+    let registry = spawn_registry(vec![200, 404, 404, 200, 404, 200], 6);
 
     // First: publish all crates with cargo failing.
     // core gets skipped (registry says 200 → already published), app fails.

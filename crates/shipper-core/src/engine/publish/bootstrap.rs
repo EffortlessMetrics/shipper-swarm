@@ -58,10 +58,6 @@ pub(in crate::engine) fn prepare_publish_run(
         require_existing_state,
         reporter,
     )?;
-    let lock = reservation
-        .claim(Some(&ws.plan.plan_id))
-        .context(crate::engine::PublishAdmissionError)?;
-
     // Attribute evidence to the same workspace used by the cleanliness gate,
     // even when an embedding caller or --manifest-path selects it from elsewhere.
     let git_context = git::collect_git_context_at(workspace_root);
@@ -74,22 +70,30 @@ pub(in crate::engine) fn prepare_publish_run(
 
     let events_path = events::events_path(&state_dir);
     let mut event_log = events::EventLog::new();
-    let mut state = load_or_initialize_state(ws, opts, &state_dir, retained, reporter)?;
     // Admission, ownership and the Git gate still apply to a completed run.
     // Only a matching, fully terminal plan has no registry work. Keep policy
     // validation and its evidence even when there is no HTTP client.
-    let (registry, policy) = if state.plan_id == ws.plan.plan_id
-        && !ws.plan.packages.is_empty()
-        && super::finalize::whole_plan_is_complete(&ws.plan, &state)
+    let (registry, policy) = if retained
+        .as_ref()
+        .is_some_and(|state| matching_terminal_plan(ws, state))
     {
         let identity = crate::engine::validated_registry_identity(ws.plan.registry.clone(), opts)?;
         (None, identity.sanitized_evidence())
     } else {
         let client = build_client(ws.plan.registry.clone(), &state_dir, opts)?;
+        if let Some(state) = &retained {
+            super::resume::verify_inherited_skips(&ws.plan, state, opts, &client)?;
+        }
         let policy = client.policy_evidence();
         (Some(client), policy)
     };
 
+    // The reservation holds the directory guard throughout admission. Leave
+    // the predecessor's metadata intact if an inherited skip conflicts.
+    let lock = reservation
+        .claim(Some(&ws.plan.plan_id))
+        .context(crate::engine::PublishAdmissionError)?;
+    let mut state = load_or_initialize_state(ws, opts, &state_dir, retained, reporter)?;
     reporter.info(&format!("state dir: {}", state_dir.as_path().display()));
 
     let run_started = Timestamp::now();
@@ -116,6 +120,12 @@ pub(in crate::engine) fn prepare_publish_run(
         state,
         run_started,
     })
+}
+
+pub(super) fn matching_terminal_plan(ws: &PlannedWorkspace, state: &ExecutionState) -> bool {
+    state.plan_id == ws.plan.plan_id
+        && !ws.plan.packages.is_empty()
+        && super::finalize::whole_plan_is_complete(&ws.plan, state)
 }
 
 fn load_or_initialize_state(

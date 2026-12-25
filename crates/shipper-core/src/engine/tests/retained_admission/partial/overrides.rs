@@ -26,6 +26,7 @@ fn scope_edge_expanding_a_successful_plan_preserves_its_receipt_on_a_new_stop() 
         fixture.ws.plan.packages.push(added);
         fixture.ws.plan.plan_id = "expanded-plan".to_owned();
         fixture.opts.force_resume = true;
+        fixture.registry.respond_with(&[200]); // the original skip still holds
         let error = fixture
             .with_cargo("1", || {
                 run_resume(
@@ -51,7 +52,7 @@ fn scope_edge_expanding_a_successful_plan_preserves_its_receipt_on_a_new_stop() 
             "stale success receipt after controlled stop"
         );
         ensure!(fs::read(&archive)? == original);
-        recover(&fixture, 3)?;
+        recover(&fixture, 4)?;
         ensure!(fs::read(&archive)? == original);
     }
     Ok(())
@@ -330,11 +331,11 @@ fn scope_edge_direct_replay_with_a_smaller_plan_does_not_strand_a_later_expansio
     next.name = "third".into();
     fixture.ws.plan.packages.extend([sibling, next]);
     fixture.ws.plan.plan_id = "larger".into();
-    fixture.registry.respond_with(&[200]);
+    fixture.registry.respond_with(&[200, 200, 200]);
     invoke(&fixture, Entry::Resume, &fixture.opts, &mut supplied)?;
     ensure!(fixture.retained()?.plan_id == "larger");
     ensure!(retained_prior && fs::read(&archive)? == original);
-    ensure!(fixture.cargo_calls() == 0 && fixture.registry.hits() == 3);
+    ensure!(fixture.cargo_calls() == 0 && fixture.registry.hits() == 5);
     Ok(())
 }
 
@@ -491,7 +492,9 @@ fn direct_override_with_prior_artifacts(prior_report: bool) -> Result<()> {
         .join(format!("receipt.prior.{digest}.json"));
     let mut supplied = fixture.retained()?;
     fixture.opts.force_resume = true;
-    fixture.registry.respond_with(&[200]);
+    fixture
+        .registry
+        .respond_with(if prior_report { &[200] } else { &[200, 200] });
     invoke(
         &fixture,
         Entry::DirectParallel,

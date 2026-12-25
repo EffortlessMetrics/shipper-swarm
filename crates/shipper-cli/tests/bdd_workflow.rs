@@ -588,9 +588,9 @@ mod resume_continues_after_interruption {
         let state_dir = td.path().join(".shipper");
 
         // Initial publish: core 200 (skip), app 404, then conclusive
-        // NotPublished reconciliation. Resume: app 404, cargo ok, readiness
-        // 200. Exactly five registry requests span both runs.
-        let registry = spawn_registry(vec![200, 404, 404, 404, 200], 5);
+        // NotPublished reconciliation. Resume confirms core, checks for
+        // app and verifies it after Cargo succeeds.
+        let registry = spawn_registry(vec![200, 404, 404, 200, 404, 200], 6);
 
         // Initial publish that fails on app
         loopback_shipper_cmd()
@@ -1839,9 +1839,9 @@ mod bdd_resume_after_network_failure {
         let state_dir = td.path().join(".shipper");
 
         // Initial publish: core-lib 200 (skip), utils-lib 200 (skip), top-app
-        // 404, then conclusive NotPublished reconciliation. Resume: top-app
-        // 404, cargo ok, verify 200. Exactly six requests span both runs.
-        let registry = spawn_registry(vec![200, 200, 404, 404, 404, 200], 6);
+        // 404, then conclusive NotPublished reconciliation. Resume confirms
+        // both skips, checks top-app and verifies it after Cargo succeeds.
+        let registry = spawn_registry(vec![200, 200, 404, 404, 200, 200, 404, 200], 8);
 
         // Initial publish that fails on top-app (simulated network failure)
         loopback_shipper_cmd()

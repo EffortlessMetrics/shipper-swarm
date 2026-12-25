@@ -64,11 +64,11 @@ fn receipt_history_a_new_start_cannot_hide_altered_partial_counts() -> Result<()
         let (original, history) = seed_partial(&fixture)?;
         append_start(&fixture)?;
         refuse_count(&fixture, &original, 8)?;
-        fixture.registry.respond_with(&[200]);
+        fixture.registry.respond_with(&[200, 200]);
         let mut supplied = fixture.retained()?;
         invoke(&fixture, Entry::Resume, &fixture.opts, &mut supplied)?;
         ensure!(fs::read(history)? == original);
-        ensure!(fixture.cargo_calls() == 0 && fixture.registry.hits() == 2);
+        ensure!(fixture.cargo_calls() == 0 && fixture.registry.hits() == 3);
     }
     Ok(())
 }

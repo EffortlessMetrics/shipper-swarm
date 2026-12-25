@@ -44,6 +44,28 @@ pub fn decode_retained_receipt(bytes: &[u8]) -> serde_json::Result<crate::types:
     crate::state::execution_state::decode_receipt(bytes)
 }
 
+/// Read once so the receipt and its wire-format evidence cannot come
+/// from different file versions. Surface scope conflicts as durable
+/// disagreement without treating a readable file as a decoding error.
+pub fn load_status_receipt(
+    dir: &Path,
+    encryption: &shipper_encrypt::EncryptionConfig,
+    plan: &ReleasePlan,
+    log: &crate::state::events::EventLog,
+) -> Result<(Option<crate::types::Receipt>, bool)> {
+    let current = crate::state::execution_state::load_receipt_with_origin(
+        dir,
+        encryption.enabled.then_some(encryption),
+    )?;
+    let Some((receipt, legacy)) = current else {
+        return Ok((None, false));
+    };
+    let valid =
+        crate::state::consistency::verify_receipt_scope(plan, &receipt, legacy.then_some(log))
+            .is_ok();
+    Ok((Some(receipt), valid))
+}
+
 /// Workspace metadata captured before the CLI resolves workspace configuration.
 ///
 /// Registry-dependent filtering and plan identity are computed only after the

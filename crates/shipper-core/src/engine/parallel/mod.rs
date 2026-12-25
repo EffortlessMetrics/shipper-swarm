@@ -279,6 +279,8 @@ pub(crate) fn replay_buffered_messages_to_host(
 /// Each admitted call records a new execution segment and completes coherent
 /// controlled-stop evidence on a recoverable failure. Success returns package
 /// receipts without writing a full receipt or an `ExecutionFinished` marker.
+/// Before starting selected unfinished work, this client must confirm each
+/// selected retained skip against the planned registry.
 ///
 /// Preserves the preconfigured registry client (including cache directory and
 /// transport configuration) while adapting host reporters for parallel
@@ -313,6 +315,9 @@ pub fn run_publish_parallel(
             reporter,
         )?;
     let fresh = retained.is_none();
+    if let Some(state) = &retained {
+        super::publish::resume::verify_inherited_skips(&ws.plan, state, &admission_opts, reg)?;
+    }
     let admitted = retained.unwrap_or_else(|| st.clone());
     let _lock = reservation
         .claim(Some(&ws.plan.plan_id))

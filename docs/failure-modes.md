@@ -435,6 +435,22 @@ work can still produce a partial receipt.
 Ambiguous and uploaded packages continue through their dedicated reconciliation
 paths. These checks preserve retry ceilings and permanent-error classification.
 
+### Previously skipped version cannot be confirmed
+
+A prior run may have used stale index data or a registry mirror that has
+since changed. Before starting selected unfinished work, Shipper needs a
+positive observation for each selected skip. Absence or an inconclusive
+check stops the invocation with exit `1` and leaves the prior journal, state
+and receipt in place. The skip is never retried as an upload.
+
+Preserve the entire state directory. Inspect `status --durable` and the
+original journal, then independently check the exact package version,
+registry name, API and index. A coherent local receipt alone cannot confirm
+remote visibility. Restore access or mirror freshness before retrying the
+same scope. If the version is genuinely absent or evidence is missing,
+stop for reconciliation. Do not delete the journal, raise the attempt
+limit or use `--resume-from` to bypass the dependency.
+
 ### Controlled-stop admission
 
 `publish` and `resume` apply the same retained-evidence check before continuing

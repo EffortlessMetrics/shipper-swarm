@@ -1,0 +1,6 @@
+kind: fixed
+body: Shipper rejects conflicting skip histories and invalid receipt scopes before replacing evidence. When continuing unfinished work, Shipper confirms selected skipped versions against the registry. A missing or uncertain version stops the run before another upload.
+time: 2026-12-25T08:40:12.767808795Z
+custom:
+    Audience: Operators
+    Importance: Detailed

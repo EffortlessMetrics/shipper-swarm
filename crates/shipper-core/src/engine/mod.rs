@@ -540,6 +540,7 @@ pub fn run_preflight_in_place_with_options(
 /// - **Resumability**: If interrupted, the state is persisted and `run_resume` can continue
 /// - **Parallel publishing**: If `opts.parallel.enabled` is true, uses parallel publishing
 /// - **Readiness checks**: Verifies crate visibility after publishing (configurable)
+/// - **Retained skips**: Confirms selected skips before starting unfinished work
 /// - **Retry logic**: Retries transient failures with exponential backoff
 ///
 /// # Error Handling
@@ -709,7 +710,8 @@ fn run_publish_with_state_requirement(
 /// - Packages that were never attempted (Pending)
 /// - Failed packages eligible for retry within the remaining budget
 /// - Uploaded packages that still need verification (Uploaded)
-/// - Already-successful packages (Published/Skipped) - skipped automatically
+/// - Published and skipped packages are never uploaded again. If selected work
+///   is unfinished, selected skips require a current positive visibility check.
 ///
 /// # Arguments
 ///

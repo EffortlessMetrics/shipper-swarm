@@ -71,7 +71,7 @@ fn retained_attempt_numbers_are_independent_and_can_start_above_one() -> Result<
     }
     let path = events::events_path(&fixture.state_dir);
     log.write_to_file(&path)?;
-    crate::state::consistency::verify_retained_attempt_counts(&path, &supplied, &log)
+    crate::state::consistency::verify_retained_progress(&path, &supplied, &log, true)
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn retained_pending_count_requires_absence_to_remain_current() -> Result<()> {
     );
     let path = events::events_path(&fixture.state_dir);
     let check = |log: &events::EventLog| {
-        crate::state::consistency::verify_retained_attempt_counts(&path, &supplied, log)
+        crate::state::consistency::verify_retained_progress(&path, &supplied, log, true)
     };
     check(&log)?;
     record(

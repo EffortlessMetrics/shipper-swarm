@@ -421,6 +421,21 @@ an earlier package does not check its registry visibility or authorize a retry.
 An earlier package with retained published or skipped evidence can contribute to
 whole-plan success without being executed again.
 
+When the selected scope includes unfinished work, both `publish` and `resume`
+first confirm every **selected** retained skip against the target registry.
+Shipper uses the same one-shot check as before an upload. A positive API
+response suffices. With readiness enabled and `index` or `both` selected,
+a matching index entry also suffices. Fast policy and `--no-readiness`
+keep the API check. If presence cannot be confirmed, Shipper stops before
+starting a new execution or spending an attempt. Preserve the state directory,
+check the exact registry and version, and restore visibility before retrying.
+Never narrow the scope just to bypass a missing dependency.
+
+Shipper also checks that the journal supports retained skips, even for omitted
+packages. A partial run with a missing or contradictory skip record requires
+the original evidence. Neither a receipt alone nor a positive lookup repairs
+a gap in the journal.
+
 A confirmed absence with a retained retry has an additional constraint.
 Shipper refuses a scope that would leave this recovery behind, including
 a changed plan supplied with `--force-resume`. Restore the original plan,
@@ -449,12 +464,22 @@ while its nested `receipt.packages` preserves the invocation scope. Completion
 progress and webhook totals also use the full plan. Durable status rejects a
 success claim if any planned package lacks successful terminal evidence.
 
-Runtime finalization checks receipt membership against the invocation's selected
-scope. Historical events do not record that selection: the same terminal-skip
-event can describe an omitted predecessor or a selected package. Durable status
-therefore cannot detect every deletion of a leading selected receipt entry. It
-rejects an entirely empty receipt for a nonempty plan and still requires
-whole-plan completion evidence.
+Runtime finalization checks the exact selected scope. When reading a completed
+run or continuing the same plan, Shipper also checks that the prior receipt
+could cover a sequential suffix or whole trailing dependency levels. An empty
+receipt for a nonempty plan, duplicate rows and impossible gaps are conflicts.
+Only the receipt's own execution can explain a skipped predecessor's omission.
+An interrupted later replay cannot supply that evidence.
+
+Shipper 0.4.0 sometimes left already-terminal packages out of a sequential
+receipt, including the last package. For a nonempty receipt, Shipper checks
+the [old format and matching journal](state-files.md#compatibility-note)
+before accepting those omissions. Keep both files together.
+
+Historical events do not record the original selection. The same terminal-skip
+marker can describe an omitted predecessor or a selected package. A missing
+leading row can therefore remain indistinguishable from a legitimate narrower
+receipt. Whole-plan completion still requires evidence for every package.
 
 When every package in a matching, nonempty plan is already published or
 skipped, the engine can finalize the run without resolving registry hosts.
