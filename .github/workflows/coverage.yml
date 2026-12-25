@@ -35,10 +35,11 @@ jobs:
       - name: Use larger target dir
         run: echo "CARGO_TARGET_DIR=${RUNNER_TEMP}/target" >> "$GITHUB_ENV"
 
-      - name: Cache Cargo
-        uses: actions/cache@v6
+      - name: Restore Cargo
+        id: cargo
+        uses: actions/cache/restore@v6
         with:
-          path: |
+          path: &cargo_paths |
             ~/.cargo/registry
             ~/.cargo/git
             ${{ runner.temp }}/target
@@ -158,3 +159,12 @@ jobs:
             lcov.info
             target/coverage/coverage-receipt.json
           retention-days: 14
+
+      - name: Save Cargo outside the queue
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          steps.cargo.outputs.cache-primary-key != '' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: *cargo_paths
+          key: ${{ steps.cargo.outputs.cache-primary-key }}

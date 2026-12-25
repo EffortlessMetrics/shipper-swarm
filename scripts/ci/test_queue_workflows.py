@@ -99,6 +99,37 @@ class QueueWorkflows(unittest.TestCase):
         for key in ("lanes", "labels"):
             self.assertIn(f"      {key}: ${{{{ steps.verify.outputs.{key} }}}}", self.jobs["queue"])
 
+    def test_single_use_group_caches_only_restore(self):
+        # Manual and scheduled producers can warm the next group from main.
+        # The interruption rehearsal is separate: its second job uses the first job's cache.
+        dispatch = "github.event_name == 'workflow_dispatch'"
+        either = f"({dispatch} || github.event_name == 'schedule')"
+        for source, job, ids, event in (
+            ("ci", "policy", ["cargo"], either),
+            ("fuzz", "check-targets", ["cargo"], either),
+            ("coverage", "coverage", ["cargo"], dispatch),
+            ("ripr", "ripr-pilot", ["cargo", "ripr"], dispatch),
+        ):
+            with self.subTest(workflow=source):
+                jobs = sections(sections(self.files[source], 0)["jobs"], 2)
+                steps = layout["job_steps"](jobs, job)
+                caches = [s for s in steps if s.get("uses", "").startswith("actions/cache")]
+                self.assertEqual([s["uses"] for s in caches],
+                                 ["actions/cache/restore@v6"] * len(ids) + ["actions/cache/save@v6"] * len(ids))
+                self.assertEqual(caches[len(ids):], steps[-len(ids):])
+                for i, name in enumerate(ids):
+                    restore, save = caches[i], caches[len(ids) + i]
+                    self.assertEqual(restore.get("id"), name)
+                    self.assertEqual(set(restore), {"name", "uses", "id", "with"})
+                    paths = sections(restore["with"], 10)["path"].split()
+                    self.assertEqual(paths[0], f"&{name}_paths")
+                    out = f"steps.{name}.outputs"
+                    self.assertEqual(set(save), {"name", "if", "uses", "with"})
+                    self.assertEqual(layout["scalar"](save["if"], {}),
+                                     f"{event} && {out}.cache-primary-key != '' && {out}.cache-hit != 'true'")
+                    self.assertEqual(sections(save["with"], 10),
+                                     {"path": f"*{name}_paths", "key": "${{ " + out + ".cache-primary-key }}"})
+
     def test_each_rehearsal_phase_requires_one_pass_and_successful_cargo(self):
         jobs = sections(sections(self.files[CALLS["interrupt"]], 0)["jobs"], 2)
         for phase in ("interrupt", "resume"):
