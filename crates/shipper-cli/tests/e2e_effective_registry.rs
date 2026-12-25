@@ -14,6 +14,9 @@ use serde_json::Value;
 use tempfile::{TempDir, tempdir};
 use tiny_http::{Response, Server, StatusCode};
 
+#[path = "support/workspace.rs"]
+mod workspace;
+
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
     fs::write(path, text).expect("write fixture");
@@ -1567,7 +1570,7 @@ fn invalid_later_resume_target_preserves_existing_first_target_evidence() {
 }
 
 fn doctor_command(fixture: &Fixture, targets: &str, format: &str) -> Command {
-    let mut command = fixture.command_with_format(format);
+    let mut command = workspace::local(fixture.command_with_format(format), fixture.root());
     command
         .args(["--allow-loopback", "--registries", targets, "doctor"])
         .env("CARGO_REGISTRY_TOKEN", "fixture-token")

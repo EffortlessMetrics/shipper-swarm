@@ -8,6 +8,8 @@
 mod checkout;
 #[path = "support/git_fixture.rs"]
 mod git_fixture;
+#[path = "support/workspace.rs"]
+mod workspace;
 
 #[path = "e2e_publish/ci_github_actions.rs"]
 mod ci_github_actions;
@@ -1026,7 +1028,7 @@ fn publish_non_git_workspace_emits_typed_json_error() {
     let td = tempdir().expect("tempdir");
     create_single_crate_workspace(td.path());
     let state_dir = td.path().join("state-non-git");
-    let output = loopback_shipper_cmd()
+    let output = workspace::local(loopback_shipper_cmd(), td.path())
         .timeout(Duration::from_secs(20))
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
@@ -1191,7 +1193,7 @@ registry = "alpha"
 allow_loopback = true
 "#,
     );
-    let output = loopback_shipper_cmd()
+    let output = workspace::local(loopback_shipper_cmd(), td.path())
         .timeout(Duration::from_secs(20))
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))

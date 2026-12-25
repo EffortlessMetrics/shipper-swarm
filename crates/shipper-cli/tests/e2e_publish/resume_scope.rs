@@ -40,17 +40,26 @@ impl ScopeFixture {
         })
     }
 
-    fn command(&self, parallel: bool, json: bool) -> Command {
-        let mut command = loopback_shipper_cmd();
+    fn workspace_command(&self) -> Command {
+        let root = self.workspace.path();
+        let mut command = workspace::local(loopback_shipper_cmd(), root);
         command
-            .current_dir(self.workspace.path())
+            .current_dir(root)
             .timeout(Duration::from_secs(20))
-            .arg("--manifest-path")
-            .arg(self.workspace.path().join("Cargo.toml"))
+            .env("CARGO_HOME", root.join("cargo-home"))
+            .env("CARGO_NET_OFFLINE", "true")
             .arg("--state-dir")
             .arg(&self.state_dir)
             .arg("--api-base")
-            .arg(&self.api_base)
+            .arg(&self.api_base);
+        command
+    }
+
+    fn command(&self, parallel: bool, json: bool) -> Command {
+        let mut command = self.workspace_command();
+        command
+            .arg("--manifest-path")
+            .arg(self.workspace.path().join("Cargo.toml"))
             .args([
                 "--allow-dirty",
                 "--skip-ownership-check",
@@ -1040,19 +1049,16 @@ fn resume_scope_partial_then_controlled_stop_is_recoverable() -> Result<()> {
             ensure!(result.status.success(), "{result:?}");
             unchanged()?;
         }
-        let local = || {
-            let mut cmd = loopback_shipper_cmd();
-            cmd.current_dir(fixture.workspace.path())
-                .timeout(Duration::from_secs(20))
-                .arg("--api-base")
-                .arg(&fixture.api_base)
-                .arg("--state-dir")
-                .arg(&fixture.state_dir);
-            cmd
-        };
-        ensure!(!local().arg("preflight").output()?.status.success());
+        // A missing repository must stop before consuming the next registry response.
+        let outside_git = fixture.workspace_command().arg("preflight").output()?;
+        ensure!(
+            outside_git.status.code() == Some(1)
+                && String::from_utf8_lossy(&outside_git.stderr).contains("git status failed:"),
+            "{outside_git:?}"
+        );
         unchanged()?;
-        let missing = local()
+        let missing = fixture
+            .workspace_command()
             .env("CARGO_HOME", fixture.workspace.path().join("empty-home"))
             .env_remove("CARGO_REGISTRY_TOKEN")
             .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")

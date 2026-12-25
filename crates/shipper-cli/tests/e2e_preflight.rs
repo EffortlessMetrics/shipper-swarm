@@ -16,6 +16,8 @@ fn write_file(path: &Path, content: &str) {
 
 #[path = "support/git_fixture.rs"]
 mod git_fixture;
+#[path = "support/workspace.rs"]
+mod workspace;
 
 fn shipper_cmd() -> Command {
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("shipper-cli"));
@@ -231,9 +233,10 @@ fn preflight_non_git_directory_fails_without_allow_dirty() {
 
     // Without --allow-dirty, preflight checks git cleanliness.
     // A non-git temp directory should fail the git check.
-    loopback_shipper_cmd()
+    workspace::local(loopback_shipper_cmd(), td.path())
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
+        .args(["--api-base", "http://127.0.0.1:1"])
         .arg("--skip-ownership-check")
         .arg("preflight")
         .env("CARGO_HOME", td.path().join("cargo-home"))
@@ -241,7 +244,7 @@ fn preflight_non_git_directory_fails_without_allow_dirty() {
         .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
         .assert()
         .failure()
-        .stderr(contains("git"));
+        .stderr(contains("git status failed:"));
 }
 
 // ── preflight --package <name> ──────────────────────────────────────

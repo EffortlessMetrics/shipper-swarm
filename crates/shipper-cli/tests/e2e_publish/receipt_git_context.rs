@@ -72,7 +72,7 @@ impl Fixture {
     }
 
     fn command(&self, target: &Path, caller: &Path, state: &Path, api_base: &str) -> Command {
-        let mut command = loopback_shipper_cmd();
+        let mut command = workspace::local(loopback_shipper_cmd(), target);
         command
             .timeout(Duration::from_secs(15))
             .current_dir(caller)
@@ -99,8 +99,7 @@ impl Fixture {
             .env("SHIPPER_TEST_GIT_LOG", self.root.path().join("git-calls"))
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "shipper.receiptMarker")
-            .env("GIT_CONFIG_VALUE_0", "preserved")
-            .env_remove("SHIPPER_GIT_BIN");
+            .env("GIT_CONFIG_VALUE_0", "preserved");
         // Start isolated; conflicting settings are applied deliberately below.
         for variable in REPOSITORY_ENV {
             command.env_remove(variable);

@@ -1,5 +1,7 @@
 #[path = "support/cargo_proxy.rs"]
 mod cargo_proxy;
+#[path = "support/workspace.rs"]
+mod workspace;
 
 use std::env;
 use std::fs;
@@ -250,6 +252,22 @@ fn plan_command_with_package_flag() {
     assert!(stdout.contains("demo@0.1.0"));
 }
 
+fn doctor_snapshot_command(root: &Path, registry: &TestRegistry) -> Command {
+    let mut command = workspace::local(loopback_shipper_cmd(), root);
+    command
+        .arg("--api-base")
+        .arg(&registry.base_url)
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .arg("--state-dir")
+        .arg(".shipper")
+        .arg("doctor")
+        .env("CARGO_HOME", root.join("cargo-home"))
+        .env_remove("CARGO_REGISTRY_TOKEN")
+        .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN");
+    command
+}
+
 #[test]
 #[serial_test::serial]
 fn doctor_command_snapshot() {
@@ -258,17 +276,7 @@ fn doctor_command_snapshot() {
     fs::create_dir_all(td.path().join("cargo-home")).expect("mkdir");
 
     let registry = spawn_registry(vec![200], 1);
-    let mut cmd = loopback_shipper_cmd();
-    cmd.arg("--api-base").arg(&registry.base_url);
-    let out = cmd
-        .arg("--manifest-path")
-        .arg(td.path().join("Cargo.toml"))
-        .arg("--state-dir")
-        .arg(".shipper")
-        .arg("doctor")
-        .env("CARGO_HOME", td.path().join("cargo-home"))
-        .env_remove("CARGO_REGISTRY_TOKEN")
-        .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+    let out = doctor_snapshot_command(td.path(), &registry)
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
         .assert()
@@ -340,17 +348,7 @@ fn doctor_command_detects_trusted_publishing_auth() {
     fs::create_dir_all(td.path().join("cargo-home")).expect("mkdir");
 
     let registry = spawn_registry(vec![200], 1);
-    let mut cmd = loopback_shipper_cmd();
-    cmd.arg("--api-base").arg(&registry.base_url);
-    let out = cmd
-        .arg("--manifest-path")
-        .arg(td.path().join("Cargo.toml"))
-        .arg("--state-dir")
-        .arg(".shipper")
-        .arg("doctor")
-        .env("CARGO_HOME", td.path().join("cargo-home"))
-        .env_remove("CARGO_REGISTRY_TOKEN")
-        .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+    let out = doctor_snapshot_command(td.path(), &registry)
         .env(
             "ACTIONS_ID_TOKEN_REQUEST_URL",
             "https://example.invalid/oidc",
@@ -425,17 +423,7 @@ fn doctor_command_reports_partial_trusted_publishing_env() {
     fs::create_dir_all(td.path().join("cargo-home")).expect("mkdir");
 
     let registry = spawn_registry(vec![200], 1);
-    let mut cmd = loopback_shipper_cmd();
-    cmd.arg("--api-base").arg(&registry.base_url);
-    let out = cmd
-        .arg("--manifest-path")
-        .arg(td.path().join("Cargo.toml"))
-        .arg("--state-dir")
-        .arg(".shipper")
-        .arg("doctor")
-        .env("CARGO_HOME", td.path().join("cargo-home"))
-        .env_remove("CARGO_REGISTRY_TOKEN")
-        .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+    let out = doctor_snapshot_command(td.path(), &registry)
         .env(
             "ACTIONS_ID_TOKEN_REQUEST_URL",
             "https://example.invalid/oidc",
