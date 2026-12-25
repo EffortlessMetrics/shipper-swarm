@@ -649,6 +649,20 @@ resume test. Each phase requires Cargo to succeed with exactly one passing
 test. An empty test selection or missing artifact fails the job. Fork PRs
 cannot run these jobs.
 
+Run both recovery sequences locally with
+`cargo test --locked -p shipper-cli --test e2e_rehearse cross_run::`.
+The tests choose a free loopback port and use disposable workspaces with
+fake Cargo. No registry token or GitHub access is needed.
+
+When invoking the ignored workflow tests directly, set
+`SHIPPER_LIVE_REHEARSAL_ROOT` to a **new, nonexistent directory** for the
+seed. An existing path is refused, even if empty. For each continuation,
+copy only the previous run's complete `.shipper/` directory into a fresh
+root. Use regular files, keep the root free of other files, and use the
+same numeric loopback address in `SHIPPER_LIVE_REHEARSAL_REGISTRY_ADDR`
+throughout (default `127.0.0.1:39197`). Keep the original checkpoint if
+a phase fails. The manifests and fake Cargo are recreated separately.
+
 Verify both jobs succeeded on the candidate or its verified synthetic merge
 commit. Check the download, resume test and nonempty seed and resumed
 artifacts. Local tests alone cannot establish a GitHub artifact transfer.
