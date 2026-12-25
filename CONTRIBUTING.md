@@ -69,7 +69,11 @@ The operating policy is documented in
 - **Rust**: 1.95 or later (check with `rustc --version`)
 - **Git**: For version control
 - **Changie**: v1.25.1 for local change-fragment authoring and pre-commit validation
-- **cargo-nextest** (optional): For better test output
+- On Unix, install **Bash**, **jq** and **Python 3.11+** for the workspace
+  tests that execute the operator guides and CI recipes.
+- **[cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/)** is required for the
+  [local queue proof](docs/ci/test-evidence-lanes.md#prepare-a-local-review-for-the-merge-queue).
+  You can use `cargo test` for everyday development.
 
 Start with the [Windows prerequisites](#native-windows-setup-x64-msvc)
 or the [Linux environment recipe](#codex-cloud-linux) if you need them.
@@ -149,7 +153,8 @@ Rustup manages both the moving `stable` channel for general tools and the
 checkout's pinned toolchain for Shipper. For 0.5, `rust-toolchain.toml` pins
 1.95.0 and `workspace.package.rust-version` in `Cargo.toml` declares MSRV 1.95.
 The install also prepares the latest final Node.js release (including npm) and
-latest uv for general use, plus the repository versions of Changie and jactionlint.
+latest uv for general use, plus Changie, jactionlint and cargo-nextest for
+offline checks.
 Node's upstream `latest` channel can point to a release that has entered LTS.
 
 The install phase needs HTTPS access to Rust (`sh.rustup.rs`, `static.rust-lang.org`),
@@ -169,14 +174,16 @@ case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)
     node_arch=x64; arch=amd64
     changie_sha=90b90b459b345335ef5715e4e03c354cde99070729939cbab004ac37e5966630
-    jactionlint_sha=5ac307b0499bb0eab45ae99c23e8e0790874fbc667c75224410954e0e3c6e0f5 ;;
+    jactionlint_sha=5ac307b0499bb0eab45ae99c23e8e0790874fbc667c75224410954e0e3c6e0f5
+    nextest_sha=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31 ;;
   Linux-aarch64)
     node_arch=arm64; arch=arm64
     changie_sha=115b255d2f5da1a1d50ffcd7853a2616d87a40487679d46f95a39c3956b9b618
-    jactionlint_sha=ad7e33b6264cea16b7e83ad2bb004824d5b1c15aedb35ba0dc84917f791c5525 ;;
+    jactionlint_sha=ad7e33b6264cea16b7e83ad2bb004824d5b1c15aedb35ba0dc84917f791c5525
+    nextest_sha=991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80 ;;
   *) echo 'Use an x86_64 or aarch64 GNU/Linux development image.' >&2; exit 1 ;;
 esac
-for tool in git python3 curl tar xz sha256sum awk cc c++ make; do
+for tool in git python3 jq curl tar gzip xz sha256sum awk cc c++ make; do
   command -v "$tool" >/dev/null || { echo "Missing image prerequisite: $tool" >&2; exit 1; }
 done
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else "Python 3.11 or newer is required")'
@@ -219,15 +226,19 @@ ln -sfnT "$folder" "$tools_dir/node"
 fetch https://astral.sh/uv/install.sh "$scratch_dir/uv-install.sh"
 UV_UNMANAGED_INSTALL="$tools_dir/bin" sh "$scratch_dir/uv-install.sh"
 install_release() {
-  local repo=$1 name=${1##*/} version=$2 sha=$3
-  local asset="${name}_${version}_linux_${arch}.tar.gz"
-  fetch "https://github.com/$repo/releases/download/v$version/$asset" "$scratch_dir/$asset"
+  local repo=$1 tag=$2 asset=$3 name=$4 sha=$5
+  fetch "https://github.com/$repo/releases/download/$tag/$asset" "$scratch_dir/$asset"
   verify "$sha" "$asset"
   tar -xf "$scratch_dir/$asset" -C "$scratch_dir" "$name"
   mv -f "$scratch_dir/$name" "$tools_dir/bin/$name"
 }
-install_release miniscruff/changie 1.25.1 "$changie_sha"
-install_release jdx/jactionlint 2.5.0 "$jactionlint_sha"
+install_release miniscruff/changie v1.25.1 \
+  "changie_1.25.1_linux_${arch}.tar.gz" changie "$changie_sha"
+install_release jdx/arbitre v2.5.0 \
+  "jactionlint_2.5.0_linux_${arch}.tar.gz" jactionlint "$jactionlint_sha"
+nextest_tag=cargo-nextest-0.9.154
+install_release nextest-rs/nextest "$nextest_tag" \
+  "$nextest_tag-$(uname -m)-unknown-linux-gnu.tar.gz" cargo-nextest "$nextest_sha"
 ```
 
 After rebuilding, start a new task at the repository root. Paste this block in
@@ -240,6 +251,7 @@ export PATH="$HOME/.local/share/shipper-codex/node/bin:$HOME/.local/share/shippe
 (
   set -eu
   export RUSTUP_AUTO_INSTALL=0
+  jq --version
   pin=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"]["channel"])')
   rustup which --toolchain stable rustc >/dev/null
   export RUSTC
@@ -248,7 +260,7 @@ export PATH="$HOME/.local/share/shipper-codex/node/bin:$HOME/.local/share/shippe
   rustup run stable rustc --version
   "$RUSTC" --version
   rustup run "$pin" cargo --version
-  for rel in node/bin/node node/bin/npm bin/uv bin/changie bin/jactionlint; do
+  for rel in node/bin/node node/bin/npm bin/uv bin/changie bin/jactionlint bin/cargo-nextest; do
     expected="$HOME/.local/share/shipper-codex/$rel"
     if [[ ! -x "$expected" || "$(command -v "${rel##*/}")" != "$expected" ]]; then
       printf 'Expected executable on PATH: %s\n' "$expected" >&2
@@ -260,9 +272,11 @@ export PATH="$HOME/.local/share/shipper-codex/node/bin:$HOME/.local/share/shippe
   uv --version
   changie_version=$(changie --version)
   jactionlint_version=$(jactionlint --version)
-  printf '%s\n' "$changie_version" "$jactionlint_version"
+  nextest_version=$(rustup run "$pin" cargo nextest --version)
+  printf '%s\n' "$changie_version" "$jactionlint_version" "$nextest_version"
   [[ "$changie_version" == 'changie version v1.25.1' ]]
   [[ "${jactionlint_version%%$'\n'*}" == '2.5.0' ]]
+  [[ "${nextest_version%%$'\n'*}" == 'cargo-nextest 0.9.154 '* ]]
   rustup run "$pin" cargo metadata --format-version 1 --locked --offline >/dev/null
   rustup run "$pin" cargo check --workspace --locked --offline
 )
