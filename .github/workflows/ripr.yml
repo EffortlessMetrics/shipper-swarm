@@ -42,10 +42,11 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo
-        uses: actions/cache@v6
+      - name: Restore Cargo
+        id: cargo
+        uses: actions/cache/restore@v6
         with:
-          path: |
+          path: &cargo_paths |
             ~/.cargo/registry
             ~/.cargo/git
           key: ${{ runner.environment }}-${{ runner.os }}-cargo-ripr-${{ hashFiles('**/Cargo.lock') }}
@@ -53,10 +54,11 @@ jobs:
 
       # This executable depends on ripr's own lock, independent of Shipper's.
       # Use only an exact match. A dispatch on main can prime the cache.
-      - name: Cache the pinned ripr executable
-        uses: actions/cache@v6
+      - name: Restore the pinned ripr executable
+        id: ripr
+        uses: actions/cache/restore@v6
         with:
-          path: ${{ runner.temp }}/shipper-ripr/bin/ripr
+          path: &ripr_paths ${{ runner.temp }}/shipper-ripr/bin/ripr
           key: ripr-cli-v1-ubuntu24-${{ runner.arch }}-${{ env.PILOT_VERSION }}
 
       - name: Install or verify pinned ripr
@@ -105,3 +107,21 @@ jobs:
             target/policy/ripr-report.*
           if-no-files-found: error
           retention-days: 30
+
+      - name: Save Cargo outside the queue
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          steps.cargo.outputs.cache-primary-key != '' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: *cargo_paths
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+      - name: Save the pinned ripr executable outside the queue
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          steps.ripr.outputs.cache-primary-key != '' && steps.ripr.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: *ripr_paths
+          key: ${{ steps.ripr.outputs.cache-primary-key }}

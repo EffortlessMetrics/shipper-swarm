@@ -93,6 +93,14 @@ producer restores a cache keyed by OS, toolchain, workflow and lockfiles.
 Only a successful manual Rust run on `main` saves a shared entry. The
 short-lived queue refs do not upload another copy of the Rust build.
 
+Policy, fuzz compilation, coverage and RIPR also restore caches in the
+queue. A new group cannot read entries saved under the previous group's
+ref. Successful scheduled or manual runs of these jobs can save a missing
+primary key. A fallback hit still permits that save. Run on `main` to warm
+the cache for later groups. Cache misses never waive checks or artifact
+uploads. The interruption rehearsal keeps its separate cache handoff
+between the seed and resume jobs on the same ref.
+
 Run `cargo test -p xtask --locked --test routed_draft_admission` to check
 the event filters, toolchain, commands and failure cases for the required job.
 

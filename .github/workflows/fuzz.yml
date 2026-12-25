@@ -52,10 +52,11 @@ jobs:
           persist-credentials: false
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
-      - name: Cache Cargo + fuzz checks
-        uses: actions/cache@v6
+      - name: Restore Cargo + fuzz checks
+        id: cargo
+        uses: actions/cache/restore@v6
         with:
-          path: |
+          path: &cargo_paths |
             ~/.cargo/registry
             ~/.cargo/git
             fuzz/target
@@ -84,6 +85,15 @@ jobs:
           if any(package["name"] == "shipper-cli" for package in packages):
               raise SystemExit("Remove the shipper-cli exclusions from scripts/ci/queue_lanes.py")
           PY
+
+      - name: Save Cargo + fuzz checks outside the queue
+        if: >-
+          (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+          steps.cargo.outputs.cache-primary-key != '' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: *cargo_paths
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
 
   fuzz:
     name: Fuzz worker ${{ matrix.slot }}

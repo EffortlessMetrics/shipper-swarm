@@ -148,6 +148,36 @@ fn review_steps(workflow: &str, job: &str, budget: u32) -> bool {
         return false;
     };
     let pilot = job == "ripr-pilot";
+    // Only the two final cache saves can be conditional on a manual run.
+    // test_queue_workflows.py checks their complete inputs and predicates.
+    let mut steps = jobs.rsplit("\n      - ");
+    if pilot {
+        for id in ["ripr", "cargo"] {
+            let Some(save) = steps.next() else {
+                return false;
+            };
+            if !has_line(save, "        uses: actions/cache/save@v6")
+                || !has_line(save, &format!("          path: *{id}_paths"))
+                || !has_line(save, "        if: >-")
+                || !has_line(
+                    save,
+                    "          github.event_name == 'workflow_dispatch' &&",
+                )
+            {
+                return false;
+            }
+        }
+        let Some(upload) = steps.next() else {
+            return false;
+        };
+        if !upload.starts_with("name: Upload ripr artifacts\n")
+            || !has_line(upload, "        if: always()")
+            || !has_line(upload, "        uses: actions/upload-artifact@v7")
+            || !has_line(upload, "          if-no-files-found: error")
+        {
+            return false;
+        }
+    }
     header.ends_with("\npermissions:\n  contents: read\n")
         && has_line(header, CALL)
         && !jobs.contains("\n    permissions:")
@@ -158,9 +188,7 @@ fn review_steps(workflow: &str, job: &str, budget: u32) -> bool {
         && !jobs.contains("\n    if:")
         && has_line(jobs, &format!("    timeout-minutes: {budget}"))
         && has_line(jobs, "    continue-on-error: true") == pilot
-        && !jobs
-            .lines()
-            .any(|line| line.starts_with("        if:") && line != "        if: always()")
+        && steps.all(|step| !step.starts_with("if:") && !step.contains("\n        if:"))
 }
 
 #[test]
@@ -172,6 +200,10 @@ fn queue_routes_preserve_analysis_and_runner_scope() {
         assert!(valid(workflow));
         for (from, to) in [
             (CALL, "  pull_request:"),
+            (
+                "- uses: actions/checkout",
+                "- if: false\n        uses: actions/checkout",
+            ),
             ("contents: read", "contents: write"),
             ("runs-on: ubuntu-24.04", "runs-on: self-hosted"),
             ("    steps:\n", "    steps: []\n"),
@@ -180,9 +212,20 @@ fn queue_routes_preserve_analysis_and_runner_scope() {
                 "actions/checkout@v7.0.1",
                 "actions/checkout@v7.0.1\n        if: false",
             ),
+            (
+                "actions/checkout@v7.0.1",
+                "actions/checkout@v7.0.1\n        if: >-\n          github.event_name == 'workflow_dispatch'",
+            ),
         ] {
             assert!(!valid(&workflow.replacen(from, to, 1)), "missed {from}");
         }
+    }
+    for changed in [
+        pilot.replacen("        if: always()\n", "", 1),
+        format!("{pilot}\n      - run: true\n"),
+        pilot.replacen("github.event_name == 'workflow_dispatch'", "true", 1),
+    ] {
+        assert!(!review_steps(&changed, "ripr-pilot", 30));
     }
     assert!(has_line(
         layers,
@@ -197,8 +240,6 @@ fn queue_routes_preserve_analysis_and_runner_scope() {
     for step in [
         "        run: cargo xtask ripr-pr --base origin/main --timeout-ms 450000",
         "      - name: Verify complete repository analysis",
-        "      - name: Upload ripr artifacts",
-        "          if-no-files-found: error",
     ] {
         assert!(has_line(pilot, step), "missing {step}");
     }

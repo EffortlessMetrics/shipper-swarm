@@ -166,8 +166,12 @@ def check_setup(job, checkout, rust, require):
 
 
 def check_build_cache(job, step, require):
-    action = "actions/cache/restore@v6" if job == "bdd" else "actions/cache@v6"
-    require(set(step) == {"name", "uses", "with"} and step["uses"] == action,
+    action = "actions/cache/restore@v6" if job in ("bdd", "policy") else "actions/cache@v6"
+    fields = {"name", "uses", "with"}
+    if job == "policy":
+        fields.add("id")
+        require(step.get("id") == "cargo", "policy: save only the restored primary key")
+    require(set(step) == fields and step["uses"] == action,
             f"{job}: expected one unconditional {action} step")
     inputs = sections(step.get("with", ""), 10)
     prefix = inputs.get("restore-keys", "")
@@ -186,7 +190,8 @@ def check_build_cache(job, step, require):
         targets = ["target", "fuzz/target"]
     else:
         targets = ["target"]
-    require(inputs.get("path", "").split() == ["|", "~/.cargo/registry", "~/.cargo/git", *targets],
+    anchor = ["&cargo_paths"] if job == "policy" else []
+    require(inputs.get("path", "").split() == [*anchor, "|", "~/.cargo/registry", "~/.cargo/git", *targets],
             f"{job}: cache build outputs without reports or uploaded binaries")
     return prefix
 
@@ -224,14 +229,14 @@ def check_upload(job, step, require):
             and step.get("if") == condition.get("if")
             and sections(step["with"], 10) == {
                 "name": name, "path": path, "retention-days": days, "if-no-files-found": "error",
-            }, f"{job}: upload the expected artifact last and fail if missing")
+            }, f"{job}: upload the expected artifact after the checks and fail if missing")
 
 
 def check_steps(job, steps, require):
     """Consume each step once, including the tools that precede the checks."""
     commands = COMMANDS[job]
     cached = job != "security"
-    count = 2 + (job in INSTALLERS) + cached + len(commands) + (job in ARTIFACTS)
+    count = 2 + (job in INSTALLERS) + cached + len(commands) + (job in ARTIFACTS) + (job == "policy")
     if len(steps) != count:
         require(False, f"{job}: expected {count} ordered steps, found {len(steps)}")
         return
@@ -251,6 +256,14 @@ def check_steps(job, steps, require):
         check_command(job, next(sequence), command, require)
     if job in ARTIFACTS:
         check_upload(job, next(sequence), require)
+    if job == "policy":
+        save = next(sequence)
+        require(set(save) == {"name", "if", "uses", "with"} and save["uses"] == "actions/cache/save@v6"
+                and scalar(save["if"], {}) == "(github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') "
+                "&& steps.cargo.outputs.cache-primary-key != '' && steps.cargo.outputs.cache-hit != 'true'"
+                and sections(save["with"], 10) == {
+                    "path": "*cargo_paths", "key": "${{ steps.cargo.outputs.cache-primary-key }}",
+                }, "policy: save the restored paths only after a scheduled or manual cache miss")
     return prefix
 
 
@@ -433,6 +446,17 @@ def test_mutations(text):
         ("stale reports", "target/debug\n          key: hosted-ci-${{ runner.os }}-cargo-policy-",
          "target\n          key: hosted-ci-${{ runner.os }}-cargo-policy-"),
         ("stale JUnit", "target/debug\n          key: " + TEST_CACHE, "target\n          key: " + TEST_CACHE),
+        ("unbound policy restore", "id: cargo", "id: other"),
+        ("policy queue save", "(github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&",
+         "github.event_name == 'merge_group' &&"),
+        ("policy save on hit", "steps.cargo.outputs.cache-hit != 'true'", "true"),
+        ("policy save reports", "path: *cargo_paths", "path: target"),
+        ("policy save fallback key", "key: ${{ steps.cargo.outputs.cache-primary-key }}",
+         "key: ${{ steps.cargo.outputs.cache-matched-key }}"),
+        ("duplicate BDD cache writer", "Restore test build\n        uses: actions/cache/restore@v6",
+         "Restore test build\n        uses: actions/cache@v6"),
+        ("disabled BDD restore", "name: Restore test build", "name: Restore test build\n        if: false"),
+        # The first restore in the file belongs to the policy job.
         ("duplicate test cache writer", "actions/cache/restore@v6", "actions/cache@v6"),
         ("disabled test restore", "uses: actions/cache/restore@v6", "uses: actions/cache/restore@v6\n        if: false"),
         ("wrong crypto cache", "key: hosted-ci-${{ runner.os }}-cargo-crypto-heavy-", "key: " + TEST_CACHE),
