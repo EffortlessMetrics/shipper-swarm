@@ -567,7 +567,9 @@ pub fn verify_plan_completion(
     state: &ExecutionState,
     receipt: &Receipt,
 ) -> Result<()> {
-    verify_receipt_scope(plan, receipt)?;
+    if !plan.packages.is_empty() && receipt.packages.is_empty() {
+        bail!("nonempty release plan has an empty execution receipt");
+    }
     let planned: BTreeSet<String> = plan
         .packages
         .iter()
@@ -593,12 +595,23 @@ pub fn verify_plan_completion(
             );
         }
     }
+    let mut receipted = BTreeSet::new();
+    for package in &receipt.packages {
+        let key = format!("{}@{}", package.name, package.version);
+        if !planned.contains(&key) || !receipted.insert(key.clone()) {
+            bail!("{key}: receipt package is duplicated or outside the current plan");
+        }
+    }
     Ok(())
 }
 
 /// The historical scheduler and target are unknown. Compare membership
 /// with the possible scopes for this exact plan, independent of row order.
-pub(crate) fn verify_receipt_scope(plan: &ReleasePlan, receipt: &Receipt) -> Result<()> {
+pub(crate) fn verify_receipt_scope(
+    plan: &ReleasePlan,
+    receipt: &Receipt,
+    legacy_log: Option<&EventLog>,
+) -> Result<()> {
     let count = receipt.packages.len();
     if count == 0 && !plan.packages.is_empty() {
         bail!("nonempty release plan has an empty execution receipt");
@@ -634,6 +647,11 @@ pub(crate) fn verify_receipt_scope(plan: &ReleasePlan, receipt: &Receipt) -> Res
         if selected == count {
             return Ok(());
         }
+    }
+    if let Some(log) = legacy_log
+        && receipt_counts::legacy_omissions(plan, receipt, log, &keys)
+    {
+        return Ok(());
     }
     bail!("receipt cannot cover a sequential suffix or complete trailing dependency levels")
 }
@@ -2318,7 +2336,7 @@ mod tests {
                     .collect(),
             );
             assert_eq!(
-                verify_plan_completion(&plan, &state, &prior).is_ok(),
+                verify_receipt_scope(&plan, &prior, None).is_ok(),
                 valid,
                 "{scope:?}"
             );

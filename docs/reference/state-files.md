@@ -185,6 +185,15 @@ the loader recovers `partial_failure` in memory when the field is absent
 and any package is neither published nor skipped. It preserves an explicit
 result and leaves the file unchanged. Check the result against the journal.
 
+The 0.4.0 sequential writer could record a terminal predecessor or a later
+already-completed package only in the journal. A nonempty v2 receipt without
+`execution_result` can still support recovery when its own completed run
+records the matching plan, package count, authentication evidence and
+terminal skip markers. A version string alone is insufficient. A later
+interrupted run cannot explain an earlier missing row. If the receipt is
+empty for a nonempty plan, stop and inspect the original evidence. Keep
+the complete state directory, including the earlier journal and receipts.
+
 **Rebuilding 0.4.0 attempts.** The old `package_attempted` event omitted
 `max_attempts`. Without a recorded retry limit, replay uses the attempt
 number as a fallback. For example, a rebuilt first attempt can show `1`

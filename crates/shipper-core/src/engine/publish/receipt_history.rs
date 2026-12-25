@@ -24,8 +24,8 @@ pub(super) enum PriorReceipt {
 
 // Do not run local Cargo/rustc version probes to fill a legacy fingerprint
 // during admission. This view is never written back or shown to the operator.
-fn decode(bytes: &[u8]) -> Option<Receipt> {
-    if let Ok(receipt) = state::decode_receipt(bytes) {
+fn decode(bytes: &[u8]) -> Option<(Receipt, bool)> {
+    if let Ok(receipt) = state::decode_receipt_with_origin(bytes) {
         return Some(receipt);
     }
     let mut legacy = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
@@ -41,7 +41,9 @@ fn decode(bytes: &[u8]) -> Option<Receipt> {
             "shipper_version": "", "os": "", "arch": ""
         })
     });
-    serde_json::from_value(legacy).ok()
+    serde_json::from_value(legacy)
+        .ok()
+        .map(|receipt| (receipt, false))
 }
 
 // Previous direct calls could append the start of a new plan without
@@ -141,7 +143,8 @@ pub(super) fn verify_previous_override(
         fs::symlink_metadata(&source)?.is_file(),
         "expected a regular receipt file"
     );
-    let receipt = decode(&fs::read(&source)?).context("cannot verify the prior plan override")?;
+    let (receipt, _) =
+        decode(&fs::read(&source)?).context("cannot verify the prior plan override")?;
     ensure!(
         receipt.plan_id == requested && report.plan_id == requested && tail.matches(&receipt),
         "the earlier override lacks a matching finalized receipt and journal"
@@ -167,7 +170,7 @@ impl PriorReceipt {
         };
         ensure!(metadata.is_file(), "expected a regular receipt file");
         let bytes = fs::read(&source).context("cannot read the existing receipt")?;
-        let receipt = decode(&bytes)
+        let (receipt, legacy) = decode(&bytes)
             .context("cannot read the existing receipt. Preserve and inspect it before resuming")?;
         ensure!(
             state::validate_receipt_version(&receipt.receipt_version).is_ok(),
@@ -186,7 +189,7 @@ impl PriorReceipt {
         if receipt.plan_id == prior.plan_id && receipt.plan_id == plan.plan_id {
             // The older call may have had a different target. Its scope
             // must be possible on this plan, even after an interrupted replay.
-            consistency::verify_receipt_scope(plan, &receipt)?;
+            consistency::verify_receipt_scope(plan, &receipt, legacy.then_some(&log))?;
         }
         // Preserve a completed receipt through a failed skip on the same
         // plan. A direct parallel call can change the plan without writing

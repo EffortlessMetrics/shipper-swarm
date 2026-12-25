@@ -471,6 +471,11 @@ receipt for a nonempty plan, duplicate rows and impossible gaps are conflicts.
 Only the receipt's own execution can explain a skipped predecessor's omission.
 An interrupted later replay cannot supply that evidence.
 
+Shipper 0.4.0 sometimes left already-terminal packages out of a sequential
+receipt, including the last package. For a nonempty receipt, Shipper checks
+the [old format and matching journal](state-files.md#compatibility-note)
+before accepting those omissions. Keep both files together.
+
 Historical events do not record the original selection. The same terminal-skip
 marker can describe an omitted predecessor or a selected package. A missing
 leading row can therefore remain indistinguishable from a legitimate narrower

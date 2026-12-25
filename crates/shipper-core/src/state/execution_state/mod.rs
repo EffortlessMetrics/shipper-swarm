@@ -50,22 +50,29 @@ pub const REMEDIATION_PLAN_FILE: &str = "remediation-plan.json";
 /// Mirror its rule for nonterminal receipt rows in memory. An explicit
 /// result always wins and the original receipt bytes remain untouched.
 pub(crate) fn decode_receipt(bytes: &[u8]) -> serde_json::Result<Receipt> {
+    decode_receipt_with_origin(bytes).map(|(receipt, _)| receipt)
+}
+
+/// Keep the old wire format distinguishable from a current receipt
+/// whose environment field happens to name an older version.
+pub(crate) fn decode_receipt_with_origin(bytes: &[u8]) -> serde_json::Result<(Receipt, bool)> {
     let mut receipt = serde_json::from_slice::<Receipt>(bytes)?;
-    if receipt.receipt_version == CURRENT_RECEIPT_VERSION
+    let legacy = receipt.receipt_version == CURRENT_RECEIPT_VERSION
         && receipt.environment.shipper_version == "0.4.0"
+        && serde_json::from_slice::<serde_json::Value>(bytes)?
+            .get("execution_result")
+            .is_none();
+    if legacy
         && receipt.packages.iter().any(|p| {
             !matches!(
                 p.state,
                 PackageState::Published | PackageState::Skipped { .. }
             )
         })
-        && serde_json::from_slice::<serde_json::Value>(bytes)?
-            .get("execution_result")
-            .is_none()
     {
         receipt.execution_result = ExecutionResult::PartialFailure;
     }
-    Ok(receipt)
+    Ok((receipt, legacy))
 }
 
 pub fn state_path(state_dir: &Path) -> PathBuf {
@@ -263,27 +270,7 @@ pub fn load_receipt_encrypted(
     state_dir: &Path,
     encrypt_config: &shipper_encrypt::EncryptionConfig,
 ) -> Result<Option<Receipt>> {
-    let path = receipt_path(state_dir);
-    if !path.exists() {
-        return Ok(None);
-    }
-
-    let encryption = shipper_encrypt::StateEncryption::new(encrypt_config.clone())?;
-    let content = encryption.read_file(&path)?;
-
-    // Try to parse as Receipt directly
-    if let Ok(receipt) = decode_receipt(content.as_bytes()) {
-        // Validate the version
-        if let Err(_e) = validate_receipt_version(&receipt.receipt_version) {
-            // If version is too old, attempt migration
-            // Note: migration requires raw file access, so we'll handle this case separately
-            return migrate_receipt_encrypted(&path, encrypt_config).map(Some);
-        }
-        return Ok(Some(receipt));
-    }
-
-    // If direct parsing failed, attempt migration
-    migrate_receipt_encrypted(&path, encrypt_config).map(Some)
+    Ok(load_receipt_with_origin(state_dir, Some(encrypt_config))?.map(|(receipt, _)| receipt))
 }
 
 /// Migrate receipt with encryption support
@@ -398,27 +385,35 @@ fn migrate_v1_to_v2(mut receipt: serde_json::Value) -> Result<Receipt> {
 
 /// Load receipt from state directory with migration support
 pub fn load_receipt(state_dir: &Path) -> Result<Option<Receipt>> {
+    Ok(load_receipt_with_origin(state_dir, None)?.map(|(receipt, _)| receipt))
+}
+
+pub(crate) fn load_receipt_with_origin(
+    state_dir: &Path,
+    encrypt_config: Option<&shipper_encrypt::EncryptionConfig>,
+) -> Result<Option<(Receipt, bool)>> {
     let path = receipt_path(state_dir);
     if !path.exists() {
         return Ok(None);
     }
 
-    // Try to load directly first
-    let content = fs::read_to_string(&path)
-        .with_context(|| format!("failed to read receipt file {}", path.display()))?;
-
-    // Try to parse as Receipt directly
-    if let Ok(receipt) = decode_receipt(content.as_bytes()) {
-        // Validate the version
-        if let Err(_e) = validate_receipt_version(&receipt.receipt_version) {
-            // If version is too old, attempt migration
-            return migrate_receipt(&path).map(Some);
-        }
-        return Ok(Some(receipt));
+    let content = match encrypt_config {
+        Some(config) => shipper_encrypt::StateEncryption::new(config.clone())?.read_file(&path)?,
+        None => fs::read_to_string(&path)
+            .with_context(|| format!("failed to read receipt file {}", path.display()))?,
+    };
+    if let Ok(decoded) = decode_receipt_with_origin(content.as_bytes())
+        && validate_receipt_version(&decoded.0.receipt_version).is_ok()
+    {
+        return Ok(Some(decoded));
     }
 
-    // If direct parsing failed, attempt migration
-    migrate_receipt(&path).map(Some)
+    // Migration can supply missing fields. It cannot prove the writer format.
+    let receipt = match encrypt_config {
+        Some(config) => migrate_receipt_encrypted(&path, config)?,
+        None => migrate_receipt(&path)?,
+    };
+    Ok(Some((receipt, false)))
 }
 
 /// Best-effort fsync of the parent directory after a rename.

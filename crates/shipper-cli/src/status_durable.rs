@@ -10,14 +10,14 @@ use serde::Serialize;
 use crate::output::outcome::{ActionKind, OperatorAction};
 use shipper_core::cli_bridge::{
     RunLiveness, RunObservation, acknowledged_upload_keys, controlled_stop_evidence_consistent,
-    has_latest_still_unknown, observe_run, resume_evidence_permits_advice,
+    has_latest_still_unknown, load_status_receipt, observe_run, resume_evidence_permits_advice,
     unfinished_evidence_consistent,
 };
 use shipper_core::state::consistency::{verify_finalization_consistency, verify_plan_completion};
 use shipper_core::state::events::{EVENTS_FILE, EventLog, events_path};
 use shipper_core::state::execution_state::{
-    RECEIPT_FILE, RECONCILIATION_FILE, STATE_FILE, load_receipt, load_receipt_encrypted,
-    load_state, load_state_encrypted, reconciliation_path,
+    RECEIPT_FILE, RECONCILIATION_FILE, STATE_FILE, load_state, load_state_encrypted,
+    reconciliation_path,
 };
 use shipper_core::types::{
     ErrorClass, ExecutionResult, ExecutionState, PackageState, Receipt, ReconciliationReport,
@@ -135,7 +135,12 @@ fn load_evidence(
             resolved_state_dir.display()
         )
     })?;
-    let (state, receipt) = if encryption.enabled {
+    // The hold can precede a failed projection save, and rehearsal holds have
+    // no normal publish projection. Read the entire retained event authority.
+    let retained_events = EventLog::read_from_file(&events_path(resolved_state_dir))?;
+    let read_receipt =
+        || load_status_receipt(resolved_state_dir, encryption, plan, &retained_events);
+    let (state, (receipt, scope_consistent)) = if encryption.enabled {
         // The legacy loader accepts plaintext too. A parse failure alone
         // cannot distinguish a different key from damaged or invalid JSON.
         let unreadable = |file: &str| {
@@ -147,29 +152,23 @@ fn load_evidence(
         (
             load_state_encrypted(resolved_state_dir, encryption)
                 .map_err(|_| unreadable(STATE_FILE))?,
-            load_receipt_encrypted(resolved_state_dir, encryption)
-                .map_err(|_| unreadable(RECEIPT_FILE))?,
+            read_receipt().map_err(|_| unreadable(RECEIPT_FILE))?,
         )
     } else {
-        (
-            load_state(resolved_state_dir)?,
-            load_receipt(resolved_state_dir)?,
-        )
+        (load_state(resolved_state_dir)?, read_receipt()?)
     };
     let reconciliation = load_reconciliation(resolved_state_dir)?;
-    // The hold can precede a failed projection save, and rehearsal holds have
-    // no normal publish projection. Read the entire retained event authority.
-    let retained_events = EventLog::read_from_file(&events_path(resolved_state_dir))?;
     let cleanup_incomplete = crate::has_cleanup_hold(retained_events.all_events(), state.as_ref());
     let finalization_consistent = match (&state, &receipt) {
         (Some(state), Some(receipt)) => Some(
-            verify_finalization_consistency(
-                &events_path(resolved_state_dir),
-                state,
-                receipt,
-                reconciliation.as_ref(),
-            )
-            .is_ok(),
+            scope_consistent
+                && verify_finalization_consistency(
+                    &events_path(resolved_state_dir),
+                    state,
+                    receipt,
+                    reconciliation.as_ref(),
+                )
+                .is_ok(),
         ),
         _ => None,
     };

@@ -77,11 +77,14 @@ a skip. A resume marker alone cannot complete an earlier visibility probe.
 A fully terminal legacy snapshot for the matching nonempty plan can still
 predate the execution journal. An interruption while writing only the first
 execution header and terminal resume markers preserves that exception.
-An active receipt on the same plan must cover a possible sequential suffix
-or a suffix of complete dependency levels. Validate omitted terminal skips
-against the receipt's own completed execution. A later replay cannot explain
-an earlier omission. Without a matching completion, the receipt must cover
-the retained terminal skips and agree with the state and whole-plan outcome.
+Current receipts on the same plan must cover a possible sequential suffix
+or a suffix of complete dependency levels. The 0.4.0 sequential writer
+also omitted already-terminal rows inside its scope. A nonempty historical
+receipt can account for those gaps only with the original v2 format, a
+matching completed execution and a trusted marker for each omitted terminal
+package. A later replay cannot explain an earlier omission. Without a
+matching completion, the receipt must cover the retained terminal skips
+and agree with the state and whole-plan outcome.
 Equal attempt counters alone are insufficient.
 
 If any selected package is unfinished, every selected skip must also pass

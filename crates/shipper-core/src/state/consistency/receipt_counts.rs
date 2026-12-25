@@ -2,16 +2,94 @@
 //! Direct parallel calls in earlier releases could leave a genuine receipt
 //! in place even after another invocation had advanced the retry counters.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Result, ensure};
 use shipper_types::{
-    EventType, ExecutionResult, ExecutionState, PackageState, PublishEvent, Receipt,
+    EventType, ExecutionResult, ExecutionState, PackageState, PublishEvent, Receipt, ReleasePlan,
 };
 
 use super::{retained_count_predates_journal, trusted_resume_skip, verify_receipt_attempt_counts};
 use crate::state::events::EventLog;
 use crate::state::rebuild::{StateRebuildOptions, rebuild_state_from_prefix};
+
+/// The 0.4.0 sequential writer omitted terminal packages even inside its
+/// selected scope. Only the old wire format can reach this check. Its own
+/// execution must have marked each omission. verify_prefix independently
+/// checks the historical dispositions and attempt counts.
+pub(super) fn legacy_omissions(
+    plan: &ReleasePlan,
+    receipt: &Receipt,
+    log: &EventLog,
+    rows: &BTreeSet<(&String, &String)>,
+) -> bool {
+    let recorded = |p: &&shipper_types::PlannedPackage| rows.contains(&(&p.name, &p.version));
+    if plan.plan_id != receipt.plan_id
+        || plan.packages.iter().filter(recorded).count() != rows.len()
+    {
+        return false;
+    }
+    // A scoped invocation can leave an untouched nonterminal prefix.
+    // From the first ordinary row onwards every omission needs a marker.
+    let omitted: BTreeSet<_> = plan
+        .packages
+        .iter()
+        .skip_while(|p| !recorded(p))
+        .filter(|p| !recorded(p))
+        .map(|p| format!("{}@{}", p.name, p.version))
+        .collect();
+    let mut matched = false;
+    for batch in log.all_events().split_inclusive(|e| {
+        matches!(
+            e.event_type,
+            EventType::ExecutionFinished { .. } | EventType::ExecutionStopped { .. }
+        )
+    }) {
+        let Some(start) = batch
+            .iter()
+            .rposition(|e| matches!(e.event_type, EventType::ExecutionStarted))
+        else {
+            continue;
+        };
+        let Some([header, planned, auth, rest @ .., end]) = batch.get(start..) else {
+            continue;
+        };
+        if header.timestamp != receipt.started_at
+            || !matches!(&end.event_type, EventType::ExecutionFinished { result } if *result == receipt.execution_result)
+        {
+            continue;
+        }
+        if !matches!(&planned.event_type, EventType::PlanCreated { plan_id, package_count }
+            if plan_id == &receipt.plan_id && *package_count == plan.packages.len())
+            || !matches!(&auth.event_type, EventType::AuthEvidenceRecorded { evidence }
+                if Some(evidence) == receipt.auth_evidence.as_ref())
+        {
+            return false;
+        }
+        let mut marked = BTreeSet::new();
+        for event in rest {
+            if matches!(
+                event.event_type,
+                EventType::RegistryPolicyApplied { .. } | EventType::PlanCreated { .. }
+            ) {
+                return false;
+            }
+            if omitted.contains(&event.package)
+                && (!matches!(&event.event_type, EventType::PackageSkipped { reason }
+                    if matches!(reason.as_str(), "resume: state already skipped" | "resume: state already published"))
+                    || !marked.insert(&event.package))
+            {
+                return false;
+            }
+        }
+        if marked.len() != omitted.len() {
+            return false;
+        }
+        matched = true;
+    }
+    matched
+}
 
 pub(crate) fn verify_retained_receipt_counts(
     path: &Path,
