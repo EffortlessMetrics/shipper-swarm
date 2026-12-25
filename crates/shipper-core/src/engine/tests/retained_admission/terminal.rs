@@ -2,6 +2,87 @@ use super::*;
 
 #[test]
 #[serial]
+fn inherited_skip_receipt_needs_its_own_omission_evidence_and_a_possible_scope() -> Result<()> {
+    for parallel in [false, true] {
+        let mut fixture = Fixture::new(parallel, true);
+        let plan = &mut fixture.ws.plan;
+        let mut last = plan.packages[0].clone();
+        last.name = "last".into();
+        plan.packages.push(last);
+        plan.dependencies
+            .insert("later-sibling".into(), vec!["demo".into()]);
+        plan.dependencies
+            .insert("last".into(), vec!["later-sibling".into()]);
+        fixture.registry.respond_with(&[200, 200, 200]);
+        let first = fixture.with_cargo("71", || {
+            run_publish(
+                &fixture.ws,
+                &fixture.opts,
+                &mut CollectingReporter::default(),
+            )
+        })?;
+        ensure!(first.execution_result == ExecutionResult::Success && first.packages.len() == 3);
+        let path = events::events_path(&fixture.state_dir);
+        let summary = state::receipt_path(&fixture.state_dir);
+        let ordinary = fs::read_to_string(&path)?;
+        let mut calls = 0;
+        let second = without_network(&fixture, &mut calls)?.receipt;
+        let markers = fs::read_to_string(&path)?;
+        without_network(&fixture, &mut calls)?;
+        let next = fs::read_to_string(&path)?;
+        let open = next
+            .strip_prefix(&markers)
+            .context("later replay")?
+            .split_inclusive('\n')
+            .take_while(|line| !line.contains("execution_finished"))
+            .collect::<String>();
+        ensure!(open.matches("package_skipped").count() == 3);
+        for (receipt, history) in [(&first, &ordinary), (&second, &markers)] {
+            for extra in ["", open.as_str()] {
+                fs::write(&path, format!("{history}{extra}"))?;
+                for case in ["first", "last", "interior", "duplicate", "empty"] {
+                    if case == "first" && history == &markers {
+                        // Indistinguishable from a legitimate scoped invocation.
+                        continue;
+                    }
+                    let mut damaged = receipt.clone();
+                    match case {
+                        "first" => damaged.packages.retain(|p| p.name != "demo"),
+                        "last" => damaged.packages.retain(|p| p.name != "last"),
+                        "interior" => damaged.packages.retain(|p| p.name != "later-sibling"),
+                        "duplicate" => damaged.packages.push(damaged.packages[0].clone()),
+                        _ => damaged.packages.clear(),
+                    }
+                    fs::write(&summary, serde_json::to_vec(&damaged)?)?;
+                    let before = fixture.snapshot()?;
+                    let error = without_network(&fixture, &mut calls)
+                        .err()
+                        .with_context(|| format!("accepted {case} receipt"))?;
+                    ensure!(is_publish_admission_error(&error), "{error:#}");
+                    ensure!(fixture.snapshot()? == before);
+                }
+            }
+        }
+        fs::write(&path, markers)?;
+        fs::write(&summary, serde_json::to_vec(&second)?)?;
+        fixture.opts.resume_from = Some("last".into());
+        let narrow = without_network(&fixture, &mut calls)?.receipt;
+        ensure!(narrow.packages.len() == 1 && narrow.packages[0].name == "last");
+        fixture.opts.resume_from = None;
+        ensure!(
+            without_network(&fixture, &mut calls)?
+                .receipt
+                .packages
+                .len()
+                == 3
+        );
+        ensure!(calls == 0 && fixture.registry.hits() == 3 && fixture.cargo_calls() == 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn inherited_skip_legacy_terminal_replay_can_be_interrupted_without_a_journal_gap() -> Result<()> {
     for parallel in [false, true] {
         let fixture = Fixture::new(parallel, true);
@@ -13,8 +94,11 @@ fn inherited_skip_legacy_terminal_replay_can_be_interrupted_without_a_journal_ga
         }
         state::save_state(&fixture.state_dir, &state)?;
         let mut calls = 0;
-        without_network(&fixture, &mut calls)?;
+        let earlier = without_network(&fixture, &mut calls)?.receipt;
+        let summary = state::receipt_path(&fixture.state_dir);
         let path = events::events_path(&fixture.state_dir);
+        fs::remove_file(&path)?;
+        without_network(&fixture, &mut calls)?;
         let complete = fs::read_to_string(&path)?;
         let rows = complete.split_inclusive('\n').collect::<Vec<_>>();
         let first = rows
@@ -24,13 +108,32 @@ fn inherited_skip_legacy_terminal_replay_can_be_interrupted_without_a_journal_ga
         for count in [first, first + 1, first + 2] {
             // Interrupt the first legacy replay after the header or a
             // prefix of its markers, before the new receipt is finalized.
-            fs::remove_file(state::receipt_path(&fixture.state_dir))?;
             let prefix = rows[..count].concat();
             fs::write(&path, &prefix)?;
-            let receipt = without_network(&fixture, &mut calls)?.receipt;
-            ensure!(receipt.execution_result == ExecutionResult::Success);
-            ensure!(fs::read_to_string(&path)?.starts_with(&prefix));
-            ensure!(calls == 0 && fixture.registry.hits() == 0 && fixture.cargo_calls() == 0);
+            // Markers from an unfinished replay cannot explain an
+            // omission from an older receipt whose own journal is absent.
+            let mut truncated = earlier.clone();
+            truncated.packages.pop().context("last receipt row")?;
+            fs::write(&summary, serde_json::to_vec(&truncated)?)?;
+            let before = fixture.snapshot()?;
+            let error = without_network(&fixture, &mut calls)
+                .err()
+                .context("replay excused earlier omission")?;
+            ensure!(is_publish_admission_error(&error), "{error:#}");
+            ensure!(fixture.snapshot()? == before);
+
+            for with_receipt in [true, false] {
+                fs::write(&path, &prefix)?;
+                if with_receipt {
+                    fs::write(&summary, serde_json::to_vec(&earlier)?)?;
+                } else {
+                    fs::remove_file(&summary)?;
+                }
+                let receipt = without_network(&fixture, &mut calls)?.receipt;
+                ensure!(receipt.execution_result == ExecutionResult::Success);
+                ensure!(fs::read_to_string(&path)?.starts_with(&prefix));
+                ensure!(calls == 0 && fixture.registry.hits() == 0 && fixture.cargo_calls() == 0);
+            }
         }
     }
     Ok(())

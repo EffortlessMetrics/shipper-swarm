@@ -567,9 +567,7 @@ pub fn verify_plan_completion(
     state: &ExecutionState,
     receipt: &Receipt,
 ) -> Result<()> {
-    if !plan.packages.is_empty() && receipt.packages.is_empty() {
-        bail!("nonempty release plan has an empty execution receipt");
-    }
+    verify_receipt_scope(plan, receipt)?;
     let planned: BTreeSet<String> = plan
         .packages
         .iter()
@@ -595,14 +593,49 @@ pub fn verify_plan_completion(
             );
         }
     }
-    let mut receipted = BTreeSet::new();
-    for package in &receipt.packages {
-        let key = format!("{}@{}", package.name, package.version);
-        if !planned.contains(&key) || !receipted.insert(key.clone()) {
-            bail!("{key}: receipt package is duplicated or outside the current plan");
+    Ok(())
+}
+
+/// The historical scheduler and target are unknown. Compare membership
+/// with the possible scopes for this exact plan, independent of row order.
+pub(crate) fn verify_receipt_scope(plan: &ReleasePlan, receipt: &Receipt) -> Result<()> {
+    let count = receipt.packages.len();
+    if count == 0 && !plan.packages.is_empty() {
+        bail!("nonempty release plan has an empty execution receipt");
+    }
+    let keys: BTreeSet<_> = receipt
+        .packages
+        .iter()
+        .map(|p| (&p.name, &p.version))
+        .collect();
+    if keys.len() != count || count > plan.packages.len() {
+        bail!("receipt package is duplicated or outside the current plan");
+    }
+    let suffix: BTreeSet<_> = plan
+        .packages
+        .iter()
+        .rev()
+        .take(count)
+        .map(|p| (&p.name, &p.version))
+        .collect();
+    if keys == suffix {
+        return Ok(());
+    }
+    let mut selected = 0;
+    for level in plan.group_by_levels().iter().rev() {
+        if !level
+            .packages
+            .iter()
+            .all(|p| keys.contains(&(&p.name, &p.version)))
+        {
+            break;
+        }
+        selected += level.packages.len();
+        if selected == count {
+            return Ok(());
         }
     }
-    Ok(())
+    bail!("receipt cannot cover a sequential suffix or complete trailing dependency levels")
 }
 
 /// Verify the end-of-run evidence packet before `receipt.json` becomes the
@@ -658,7 +691,7 @@ pub fn verify_finalization_consistency(
     if let Err(error) = verify_retained_receipt_counts(events_path, &event_log, state, receipt) {
         findings.push(error.to_string());
     }
-    verify_receipt_coverage(&event_log, state, receipt, &mut findings);
+    verify_receipt_coverage(event_log.all_events(), state, receipt, &mut findings);
     verify_reconciliation_evidence(
         &event_log,
         &receipt.plan_id,
@@ -1263,12 +1296,11 @@ fn verify_receipt_attempt_counts(state: &ExecutionState, receipt: &Receipt) -> R
 /// the original resume scope. Runtime finalization checks exact selected
 /// membership separately with the invocation inputs.
 fn verify_receipt_coverage(
-    event_log: &EventLog,
+    all_events: &[shipper_types::PublishEvent],
     state: &ExecutionState,
     receipt: &Receipt,
     findings: &mut Vec<String>,
 ) {
-    let all_events = event_log.all_events();
     let start = all_events
         .iter()
         .rposition(|event| matches!(event.event_type, EventType::ExecutionStarted))
@@ -2241,6 +2273,59 @@ mod tests {
     }
 
     #[test]
+    fn inherited_skip_scope_accepts_parallel_levels_out_of_sequential_order() {
+        let skipped = PackageState::Skipped {
+            reason: "already published".into(),
+        };
+        let names = ["a", "b", "c", "d"];
+        let state = make_state(
+            names
+                .iter()
+                .map(|n| pkg_progress(n, "1.0.0", skipped.clone()))
+                .collect(),
+        );
+        let plan = ReleasePlan {
+            plan_version: "1".into(),
+            plan_id: state.plan_id.clone(),
+            created_at: Timestamp::now(),
+            registry: state.registry.clone(),
+            packages: names
+                .into_iter()
+                .map(|name| shipper_types::PlannedPackage {
+                    name: name.into(),
+                    version: "1.0.0".into(),
+                    manifest_path: format!("{name}/Cargo.toml").into(),
+                    regime: None,
+                })
+                .collect(),
+            dependencies: BTreeMap::from([
+                ("b".into(), vec!["a".into()]),
+                ("d".into(), vec!["a".into()]),
+            ]),
+        };
+        for (scope, valid) in [
+            (vec!["d", "b"], true), // complete second level
+            (vec!["c", "d"], true), // sequential suffix
+            (vec!["b"], false),
+            (vec!["a", "b", "d"], false),
+            (vec!["b", "d", "d"], false),
+            (vec!["z"], false),
+        ] {
+            let prior = receipt(
+                scope
+                    .iter()
+                    .map(|n| package_receipt(n, "1.0.0", skipped.clone()))
+                    .collect(),
+            );
+            assert_eq!(
+                verify_plan_completion(&plan, &state, &prior).is_ok(),
+                valid,
+                "{scope:?}"
+            );
+        }
+    }
+
+    #[test]
     fn whole_plan_completion_distinguishes_empty_plan_from_empty_receipt() {
         let mut state = make_state(vec![]);
         let mut plan = ReleasePlan {
@@ -2375,7 +2460,7 @@ mod tests {
                 log.record(event);
             }
             let mut findings = Vec::new();
-            verify_receipt_coverage(&log, &state, &receipt(vec![]), &mut findings);
+            verify_receipt_coverage(log.all_events(), &state, &receipt(vec![]), &mut findings);
             assert_eq!(findings.is_empty(), accepted, "{label}: {findings:?}");
             if !accepted {
                 assert!(
@@ -2388,12 +2473,7 @@ mod tests {
         }
 
         let mut findings = Vec::new();
-        verify_receipt_coverage(
-            &EventLog::new(),
-            &make_state(vec![]),
-            &receipt(vec![]),
-            &mut findings,
-        );
+        verify_receipt_coverage(&[], &make_state(vec![]), &receipt(vec![]), &mut findings);
         assert!(findings.is_empty(), "{findings:?}");
     }
 

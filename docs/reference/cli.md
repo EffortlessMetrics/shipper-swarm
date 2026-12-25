@@ -464,12 +464,17 @@ while its nested `receipt.packages` preserves the invocation scope. Completion
 progress and webhook totals also use the full plan. Durable status rejects a
 success claim if any planned package lacks successful terminal evidence.
 
-Runtime finalization checks receipt membership against the invocation's selected
-scope. Historical events do not record that selection: the same terminal-skip
-event can describe an omitted predecessor or a selected package. Durable status
-therefore cannot detect every deletion of a leading selected receipt entry. It
-rejects an entirely empty receipt for a nonempty plan and still requires
-whole-plan completion evidence.
+Runtime finalization checks the exact selected scope. When reading a completed
+run or continuing the same plan, Shipper also checks that the prior receipt
+could cover a sequential suffix or whole trailing dependency levels. An empty
+receipt for a nonempty plan, duplicate rows and impossible gaps are conflicts.
+Only the receipt's own execution can explain a skipped predecessor's omission.
+An interrupted later replay cannot supply that evidence.
+
+Historical events do not record the original selection. The same terminal-skip
+marker can describe an omitted predecessor or a selected package. A missing
+leading row can therefore remain indistinguishable from a legitimate narrower
+receipt. Whole-plan completion still requires evidence for every package.
 
 When every package in a matching, nonempty plan is already published or
 skipped, the engine can finalize the run without resolving registry hosts.

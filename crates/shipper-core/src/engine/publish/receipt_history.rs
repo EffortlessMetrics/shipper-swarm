@@ -183,6 +183,11 @@ impl PriorReceipt {
             "the prior receipt disagrees with the retained plan"
         );
         consistency::verify_retained_receipt_counts(&path, &log, prior, &receipt)?;
+        if receipt.plan_id == prior.plan_id && receipt.plan_id == plan.plan_id {
+            // The older call may have had a different target. Its scope
+            // must be possible on this plan, even after an interrupted replay.
+            consistency::verify_receipt_scope(plan, &receipt)?;
+        }
         // Preserve a completed receipt through a failed skip on the same
         // plan. A direct parallel call can change the plan without writing
         // a new receipt, even when its selected packages are all terminal.

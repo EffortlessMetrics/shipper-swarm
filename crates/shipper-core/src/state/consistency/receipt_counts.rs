@@ -77,7 +77,9 @@ pub(crate) fn verify_retained_receipt_counts(
         // because every package still has zero attempts.
         let mut findings = Vec::new();
         super::verify_receipt_matches_state(state, receipt, &mut findings);
-        super::verify_receipt_coverage(log, state, receipt, &mut findings);
+        // No execution here completed with this receipt. In particular,
+        // a later unfinished replay cannot justify its missing rows.
+        super::verify_receipt_coverage(&[], state, receipt, &mut findings);
         ensure!(findings.is_empty(), "{}", findings.join("\n"));
         if state.packages.values().all(|p| {
             matches!(
@@ -109,6 +111,17 @@ fn verify_prefix(
         prefix,
         StateRebuildOptions::new(receipt.registry.clone()).with_fallback_plan_id(&receipt.plan_id),
     )?;
+    if rebuilt
+        .packages
+        .values()
+        .any(|p| matches!(p.state, PackageState::Skipped { .. }))
+    {
+        // An ordinary skip still needs a row. Only a trusted resume
+        // marker in the receipt's own execution can explain its omission.
+        let mut findings = Vec::new();
+        super::verify_receipt_coverage(prefix, &rebuilt, receipt, &mut findings);
+        ensure!(findings.is_empty(), "{}", findings.join("\n"));
+    }
     for package in &receipt.packages {
         let key = format!("{}@{}", package.name, package.version);
         if let Some(row) = rebuilt.packages.get(&key) {
