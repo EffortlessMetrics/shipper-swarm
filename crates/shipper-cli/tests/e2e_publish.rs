@@ -11,6 +11,8 @@ mod git_fixture;
 
 #[path = "e2e_publish/ci_github_actions.rs"]
 mod ci_github_actions;
+#[path = "e2e_publish/ci_github_trusted.rs"]
+mod ci_github_trusted;
 #[path = "e2e_publish/ci_providers.rs"]
 mod ci_providers;
 #[path = "e2e_publish/live_retry.rs"]
