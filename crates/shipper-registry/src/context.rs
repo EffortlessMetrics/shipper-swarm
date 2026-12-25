@@ -9,6 +9,7 @@ use shipper_types::{
     EventType, PublishEvent, ReadinessConfig, ReadinessEvidence, ReadinessMethod, Registry,
 };
 
+use crate::sparse_cache::SparseCache;
 use crate::{RegistryPolicy, ValidatedRegistry};
 
 /// A bounded readiness run ended without a conclusive final observation.
@@ -230,10 +231,9 @@ impl RegistryClient {
                 ) {
                     return Ok(true);
                 }
-                // Cache bytes and validators are stored independently. A 304
-                // cannot prove a cached negative is current after a partial
-                // cache write. Obtain a fresh observation before claiming
-                // absence; no second conditional response is accepted.
+                // A cached positive can confirm presence. Require a fresh
+                // observation before claiming absence, even with a valid
+                // cache binding. A second 304 is never accepted.
                 match self.fetch_index_file(&index_path, false)? {
                     IndexFile::Fresh(content) => {
                         self.parse_version_from_index(&content, crate_name, version)
@@ -262,19 +262,17 @@ impl RegistryClient {
         let index_base = self.validated.index_base().as_str();
         let url = format!("{}/{}", index_base.trim_end_matches('/'), index_path);
 
-        let cache_file = self.cache_dir.as_ref().map(|d| d.join(index_path));
-        let etag_file = cache_file.as_ref().map(|f| f.with_extension("etag"));
-
+        let cache = self
+            .cache_dir
+            .as_ref()
+            .map(|dir| SparseCache::new(dir, index_path, &url));
+        let snapshot = cache
+            .as_ref()
+            .filter(|_| allow_cached)
+            .and_then(SparseCache::load);
         let mut request = self.http.get(&url);
-        let mut conditional_request = false;
-
-        if allow_cached
-            && let Some(ref path) = etag_file
-            && let Ok(etag) = std::fs::read_to_string(path)
-            && !etag.trim().is_empty()
-        {
-            request = request.header(reqwest::header::IF_NONE_MATCH, etag.trim());
-            conditional_request = true;
+        if let Some(entry) = &snapshot {
+            request = request.header(reqwest::header::IF_NONE_MATCH, &entry.etag);
         }
 
         let resp = request.send().context("index request failed")?;
@@ -288,29 +286,14 @@ impl RegistryClient {
                     .map(|s| s.to_string());
                 let content = resp.text().context("failed to read index response body")?;
 
-                if let Some(ref path) = cache_file {
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(path, &content);
-                    if let (Some(ref etag_val), Some(etag_path)) = (etag, etag_file) {
-                        let _ = std::fs::write(etag_path, etag_val);
-                    }
+                if let Some(cache) = cache {
+                    cache.store(&content, etag.as_deref());
                 }
                 Ok(IndexFile::Fresh(content))
             }
-            StatusCode::NOT_MODIFIED => {
-                if !conditional_request {
-                    bail!("received 304 Not Modified without a cache validator")
-                }
-                if let Some(ref path) = cache_file {
-                    std::fs::read_to_string(path)
-                        .map(IndexFile::Cached)
-                        .context("failed to read cached index file")
-                } else {
-                    bail!("received 304 Not Modified but no cache file available")
-                }
-            }
+            StatusCode::NOT_MODIFIED => snapshot
+                .map(|entry| IndexFile::Cached(entry.content))
+                .context("received 304 Not Modified without a cache validator"),
             StatusCode::NOT_FOUND => Ok(IndexFile::Absent),
             s => bail!("unexpected status while fetching index: {}", s),
         }
@@ -648,6 +631,12 @@ mod tests {
             registry.index_base = Some(registry.api_base.clone());
         }
         RegistryClient::with_policy(registry, RegistryPolicy::rehearsal())
+    }
+
+    fn cache_demo(client: &RegistryClient, body: &str, etag: &str) {
+        let dir = client.cache_dir.as_deref().expect("configured cache");
+        let base = client.validated.index_base().as_str().trim_end_matches('/');
+        SparseCache::new(dir, "de/mo/demo", &format!("{base}/de/mo/demo")).store(body, Some(etag));
     }
 
     // Parsing, backoff and path construction never need a listening socket.
@@ -2805,11 +2794,6 @@ mod tests {
     #[test]
     fn index_with_304_not_modified_uses_cache() {
         let cache_dir = tempfile::tempdir().expect("tempdir");
-        let cache_path = cache_dir.path().join("de").join("mo").join("demo");
-        std::fs::create_dir_all(cache_path.parent().unwrap()).expect("mkdir");
-        std::fs::write(&cache_path, "{\"name\":\"demo\",\"vers\":\"2.0.0\"}\n")
-            .expect("write cache");
-        std::fs::write(cache_path.with_extension("etag"), "\"current\"").expect("validator");
 
         let (api_base, handle) = with_server(|req| {
             req.respond(Response::empty(StatusCode(304)))
@@ -2820,6 +2804,7 @@ mod tests {
             .expect("client")
             .with_cache_dir(cache_dir.path().to_path_buf());
 
+        cache_demo(&cli, r#"{"name":"demo","vers":"2.0.0"}"#, r#""current""#);
         let visible = cli.check_index_visibility("demo", "2.0.0").expect("check");
         assert!(visible);
         handle.join().expect("join");
@@ -2865,11 +2850,6 @@ mod tests {
         use std::sync::Mutex;
 
         let cache_dir = tempfile::tempdir().expect("tempdir");
-        // Pre-populate cache and etag
-        let cache_path = cache_dir.path().join("de").join("mo").join("demo");
-        std::fs::create_dir_all(cache_path.parent().unwrap()).expect("mkdir");
-        std::fs::write(&cache_path, "{\"name\":\"demo\",\"vers\":\"1.0.0\"}\n").expect("write");
-        std::fs::write(cache_path.with_extension("etag"), "\"etag-val\"").expect("write etag");
 
         let received_header = Arc::new(Mutex::new(None));
         let received_header_clone = received_header.clone();
@@ -2889,6 +2869,7 @@ mod tests {
             .expect("client")
             .with_cache_dir(cache_dir.path().to_path_buf());
 
+        cache_demo(&cli, r#"{"name":"demo","vers":"1.0.0"}"#, r#""etag-val""#);
         let visible = cli.check_index_visibility("demo", "1.0.0").expect("check");
         assert!(visible);
 
@@ -5714,15 +5695,12 @@ mod tests {
             );
             assert_eq!(server.request_count(), 1);
             let td = tempfile::tempdir().expect("cache");
-            let path = td.path().join("de/mo/demo");
-            std::fs::create_dir_all(path.parent().expect("parent")).unwrap();
-            std::fs::write(&path, invalid).unwrap();
-            std::fs::write(path.with_extension("etag"), "validator").unwrap();
             let refresh = spawn_counting_registry(vec![
                 (304, String::new()),
                 (200, r#"{"name":"demo","vers":"0.9.0"}"#.into()),
             ]);
             let cli = counting_client(&refresh).with_cache_dir(td.path().to_owned());
+            cache_demo(&cli, invalid, r#""validator""#);
             assert!(
                 !cli.check_index_visibility("demo", "1.0.0")
                     .expect("fresh negative")
@@ -5741,12 +5719,9 @@ mod tests {
                 (r#"{"name":"demo","vers":"1.0.0"}"#.into(), Some(true)),
             ] {
                 let td = tempfile::tempdir().expect("cache");
-                let path = td.path().join("de/mo/demo");
-                std::fs::create_dir_all(path.parent().expect("parent")).expect("cache dir");
-                std::fs::write(&path, &cached).expect("cached invalid version");
-                std::fs::write(path.with_extension("etag"), "\"validator\"").expect("etag");
                 let server = spawn_counting_registry(vec![(304, String::new()), (200, fresh)]);
                 let cli = counting_client(&server).with_cache_dir(td.path().to_path_buf());
+                cache_demo(&cli, &cached, r#""validator""#);
                 let mut cfg = readiness_config(ReadinessMethod::Index);
                 cfg.max_total_wait = Duration::ZERO;
                 let result = cli.is_version_visible_with_backoff("demo", "1.0.0", &cfg);
@@ -5805,13 +5780,6 @@ mod tests {
         ] {
             let td = tempfile::tempdir().expect("cache");
             let path = td.path().join("de/mo/demo");
-            std::fs::create_dir_all(path.parent().expect("parent")).expect("cache dir");
-            if let Some(body) = body {
-                std::fs::write(&path, body).expect("cache body");
-            }
-            if validator {
-                std::fs::write(path.with_extension("etag"), "\"current\"").expect("etag");
-            }
             let responses = if known_absent {
                 vec![(304, String::new()), (404, String::new())]
             } else {
@@ -5819,6 +5787,13 @@ mod tests {
             };
             let server = spawn_counting_registry(responses);
             let cli = counting_client(&server).with_cache_dir(td.path().to_path_buf());
+            cache_demo(&cli, body.unwrap_or("unused"), r#""current""#);
+            if body.is_none() {
+                std::fs::remove_file(path.as_path()).expect("remove cached body");
+            }
+            if !validator {
+                std::fs::remove_file(path.with_extension("etag")).expect("remove validator");
+            }
             let mut cfg = readiness_config(ReadinessMethod::Index);
             cfg.max_total_wait = Duration::ZERO;
             let result = cli.is_version_visible_with_backoff("demo", "1.0.0", &cfg);
@@ -5836,12 +5811,6 @@ mod tests {
     #[test]
     fn unknown_observation_cached_negative_cannot_hide_newly_visible_version() {
         let td = tempfile::tempdir().expect("cache");
-        let path = td.path().join("de/mo/demo");
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("cache dir");
-        // Simulate independently written cache files: old content with a newer
-        // validator. A 304 must not turn those stale bytes into absence proof.
-        std::fs::write(&path, r#"{"name":"demo","vers":"0.9.0"}"#).expect("old cache");
-        std::fs::write(path.with_extension("etag"), "\"new-version\"").expect("new validator");
         let (base, handle) = with_multi_server(|_, request| {
             let conditional = request
                 .headers()
@@ -5858,6 +5827,8 @@ mod tests {
         let cli = test_registry_client(test_registry_with_index(base))
             .expect("client")
             .with_cache_dir(td.path().to_path_buf());
+        // Even a correctly bound cached negative cannot prove absence.
+        cache_demo(&cli, r#"{"name":"demo","vers":"0.9.0"}"#, r#""cached""#);
         let mut cfg = readiness_config(ReadinessMethod::Index);
         cfg.max_total_wait = Duration::ZERO;
         assert!(

@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use shipper_types::Registry;
 
+use crate::sparse_cache::SparseCache;
 use crate::{
     CRATES_IO_API, DEFAULT_TIMEOUT_SECS, RegistryAuthority, RegistryPolicy, USER_AGENT,
     ValidatedRegistry, authorities_share_trusted_domain, sparse_index_path,
@@ -295,15 +296,14 @@ impl HttpRegistryClient {
         let index_path = sparse_index_path(name);
         let url = format!("{}/{}", index_base, index_path);
 
-        let cache_file = self.cache_dir.as_ref().map(|d| d.join(&index_path));
-        let etag_file = cache_file.as_ref().map(|f| f.with_extension("etag"));
-
+        let cache = self
+            .cache_dir
+            .as_ref()
+            .map(|dir| SparseCache::new(dir, &index_path, &url));
+        let snapshot = cache.as_ref().and_then(SparseCache::load);
         let mut request = self.http_client()?.get(&url);
-
-        if let Some(ref path) = etag_file
-            && let Ok(etag) = std::fs::read_to_string(path)
-        {
-            request = request.header(reqwest::header::IF_NONE_MATCH, etag.trim());
+        if let Some(entry) = &snapshot {
+            request = request.header(reqwest::header::IF_NONE_MATCH, &entry.etag);
         }
 
         // The API client pins the API hostname. Index traffic may use a
@@ -334,26 +334,14 @@ impl HttpRegistryClient {
                     .text()
                     .context("failed to read index response body")?;
 
-                if let Some(ref path) = cache_file {
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(path, &content);
-                    if let (Some(ref etag_val), Some(etag_path)) = (etag, etag_file) {
-                        let _ = std::fs::write(etag_path, etag_val);
-                    }
+                if let Some(cache) = cache {
+                    cache.store(&content, etag.as_deref());
                 }
                 Ok(content)
             }
-            reqwest::StatusCode::NOT_MODIFIED => {
-                if let Some(ref path) = cache_file {
-                    std::fs::read_to_string(path).context("failed to read cached index file")
-                } else {
-                    Err(anyhow::anyhow!(
-                        "received 304 Not Modified but no cache file available"
-                    ))
-                }
-            }
+            reqwest::StatusCode::NOT_MODIFIED => snapshot
+                .map(|entry| entry.content)
+                .context("received 304 Not Modified without a matching cache entry"),
             reqwest::StatusCode::NOT_FOUND => Err(anyhow::anyhow!("index file not found: {url}")),
             status => Err(anyhow::anyhow!(
                 "unexpected status while fetching index: {status}"
