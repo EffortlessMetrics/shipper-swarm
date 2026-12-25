@@ -42,6 +42,11 @@ fn tempdir_with_spaces() -> tempfile::TempDir {
 
 #[path = "support/dry_run.rs"]
 mod dry_run;
+#[path = "support/workspace.rs"]
+mod workspace;
+
+#[path = "support/registry.rs"]
+mod registry;
 
 fn loopback_shipper_cmd() -> Command {
     let mut command = shipper_cmd();
@@ -3608,7 +3613,7 @@ fn preflight_non_git_directory_snapshot() {
     create_workspace(td.path());
 
     // Use a bogus API base that won't be contacted (git check fails first)
-    let output = loopback_shipper_cmd()
+    let output = workspace::local(loopback_shipper_cmd(), td.path())
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("--api-base")
@@ -4627,75 +4632,64 @@ fn publish_skip_ownership_missing_manifest_fails() {
         .failure();
 }
 
-/// Publish with combined flags on a valid workspace succeeds (skipping
-/// already-published packages) even without a git repo or registry token.
+fn assert_existing_version_skipped(root: &Path, flags: &[&str], name: &str, version: &str) {
+    let registry = registry::TestRegistry::new(vec![200], 1, "{}");
+    let state_dir = root.join(".shipper");
+    workspace::local(loopback_shipper_cmd(), root)
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .arg("--api-base")
+        .arg(&registry.base_url)
+        .args(flags)
+        .arg("--allow-dirty")
+        .arg("--skip-ownership-check")
+        .arg("--no-readiness")
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("publish")
+        .env("CARGO_HOME", root.join("cargo-home"))
+        .env("CARGO_NET_OFFLINE", "true")
+        // A regression must fail before it can invoke the host's Cargo for publication.
+        .env("SHIPPER_CARGO_BIN", root.join("must-not-publish"))
+        .env_remove("CARGO_REGISTRY_TOKEN")
+        .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+        .assert()
+        .success()
+        .stdout(contains(format!("{name}@{version}")));
+
+    assert_eq!(
+        registry.join(),
+        [format!("/api/v1/crates/{name}/{version}")]
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join("receipt.json")).expect("read receipt"))
+            .expect("receipt JSON");
+    assert_eq!(receipt["execution_result"], "success");
+    assert_eq!(receipt.get("git_context"), Some(&serde_json::Value::Null));
+    let packages = receipt["packages"].as_array().expect("packages");
+    assert_eq!(packages.len(), 1);
+    let package = &packages[0];
+    assert_eq!(package["name"], name);
+    assert_eq!(package["version"], version);
+    assert_eq!(package["state"]["state"], "skipped");
+    assert_eq!(package["state"]["reason"], "already published");
+    assert_eq!(package["attempts"], 0);
+}
+
+/// Combined flags permit an already-published version without a Git repo or token.
 #[test]
 fn publish_combined_flags_no_git_succeeds() {
     let td = tempdir().expect("tempdir");
     create_workspace(td.path());
-
-    let output = loopback_shipper_cmd()
-        .arg("--manifest-path")
-        .arg(td.path().join("Cargo.toml"))
-        .arg("--no-verify")
-        .arg("--allow-dirty")
-        .arg("--skip-ownership-check")
-        .arg("--no-readiness")
-        .arg("--state-dir")
-        .arg(td.path().join(".shipper"))
-        .arg("publish")
-        .env_remove("CARGO_REGISTRY_TOKEN")
-        .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
-        .output()
-        .expect("failed to run");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    // The command should complete (either success or failure)
-    assert!(
-        output.status.code().is_some(),
-        "publish should terminate cleanly"
-    );
-    // Should mention the package and state dir
-    assert!(
-        stdout.contains("demo@0.1.0") || stderr.contains("demo@0.1.0"),
-        "output should mention the package: stdout={stdout} stderr={stderr}"
-    );
+    assert_existing_version_skipped(td.path(), &["--no-verify"], "demo", "0.1.0");
 }
 
-/// Publish with --package filter on a valid workspace runs only the selected package.
+/// Only the selected package should be looked up and recorded.
 #[test]
 fn publish_package_filter_no_registry_runs() {
     let td = tempdir().expect("tempdir");
     create_multi_crate_workspace(td.path());
-
-    let output = loopback_shipper_cmd()
-        .arg("--manifest-path")
-        .arg(td.path().join("Cargo.toml"))
-        .arg("--package")
-        .arg("core-lib")
-        .arg("--allow-dirty")
-        .arg("--skip-ownership-check")
-        .arg("--no-readiness")
-        .arg("--state-dir")
-        .arg(td.path().join(".shipper"))
-        .arg("publish")
-        .env_remove("CARGO_REGISTRY_TOKEN")
-        .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
-        .output()
-        .expect("failed to run");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.code().is_some(),
-        "publish should terminate cleanly"
-    );
-    // Should mention core-lib (the filtered package)
-    assert!(
-        stdout.contains("core-lib@0.2.0") || stderr.contains("core-lib@0.2.0"),
-        "output should mention the filtered package: stdout={stdout} stderr={stderr}"
-    );
+    assert_existing_version_skipped(td.path(), &["--package", "core-lib"], "core-lib", "0.2.0");
 }
 
 // ===========================================================================
@@ -5145,7 +5139,7 @@ fn preflight_json_format_non_git_snapshot() {
     let td = tempdir_with_spaces();
     create_workspace(td.path());
 
-    let output = loopback_shipper_cmd()
+    let output = workspace::local(loopback_shipper_cmd(), td.path())
         .arg("--manifest-path")
         .arg(td.path().join("Cargo.toml"))
         .arg("--api-base")

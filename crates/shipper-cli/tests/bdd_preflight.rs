@@ -13,6 +13,11 @@ use predicates::str::contains;
 use tempfile::tempdir;
 use tiny_http::{Header, Response, Server, StatusCode};
 
+#[path = "support/git_fixture.rs"]
+mod git_fixture;
+#[path = "support/workspace.rs"]
+mod workspace;
+
 fn write_file(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("mkdir");
@@ -331,32 +336,39 @@ mod preflight_warns_on_missing_token {
 mod preflight_fails_with_dirty_git_tree {
     use super::*;
 
-    // Scenario: Preflight fails with dirty git tree
-    //   Given a valid registry token is configured
-    //   And the git working tree has uncommitted changes
-    //   When I run "shipper preflight" without "--allow-dirty"
-    //   Then the exit code is non-zero
-    //   And the error message contains "dirty"
-    #[test]
-    fn given_non_git_directory_when_preflight_without_allow_dirty_then_fails() {
-        // Given: a workspace in a non-git temp directory (simulates dirty/missing git)
-        let td = tempdir().expect("tempdir");
-        create_workspace(td.path());
-        fs::create_dir_all(td.path().join("cargo-home")).expect("mkdir");
-
-        // When: running preflight WITHOUT --allow-dirty
-        // (no git repo → git cleanliness check fails)
-        loopback_shipper_cmd()
+    fn assert_git_refusal(root: &Path, message: &str) {
+        fs::create_dir_all(root.join("cargo-home")).expect("mkdir");
+        workspace::local(loopback_shipper_cmd(), root)
             .arg("--manifest-path")
-            .arg(td.path().join("Cargo.toml"))
+            .arg(root.join("Cargo.toml"))
+            .args(["--api-base", "http://127.0.0.1:1"])
             .arg("--skip-ownership-check")
             .arg("preflight")
-            .env("CARGO_HOME", td.path().join("cargo-home"))
+            .env("CARGO_HOME", root.join("cargo-home"))
             .env("CARGO_REGISTRY_TOKEN", "fake-token-for-test")
             .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
             .assert()
             .failure()
-            .stderr(contains("git"));
+            .stderr(contains(message));
+    }
+
+    #[test]
+    fn given_non_git_directory_when_preflight_without_allow_dirty_then_fails() {
+        // TMPDIR can itself be in a checkout. Make that case reproducible.
+        let parent = tempdir().expect("parent");
+        git_fixture::git(parent.path(), &["init"]);
+        let td = tempfile::tempdir_in(parent.path()).expect("nested workspace");
+        create_workspace(td.path());
+        assert_git_refusal(td.path(), "git status failed:");
+    }
+
+    #[test]
+    fn given_staged_manifest_when_preflight_without_allow_dirty_then_fails() {
+        let td = tempdir().expect("workspace");
+        create_workspace(td.path());
+        git_fixture::git(td.path(), &["init"]);
+        git_fixture::git(td.path(), &["add", "Cargo.toml"]);
+        assert_git_refusal(td.path(), "git working tree is not clean");
     }
 }
 

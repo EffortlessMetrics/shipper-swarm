@@ -7840,6 +7840,8 @@ fn run_completion(shell: &Shell) -> Result<()> {
 mod tests {
     mod clean_lock_ownership;
     mod cleanup_incomplete;
+    #[path = "../../tests/support/registry.rs"]
+    mod doctor_registry;
     mod live_event_text;
 
     use std::fs;
@@ -9076,155 +9078,89 @@ mod tests {
         assert_eq!(events.len(), 1);
     }
 
-    #[test]
-    #[serial]
-    fn run_doctor_supports_absolute_state_dir() {
-        let td = tempdir().expect("tempdir");
-        let ws = plan::PlannedWorkspace {
-            workspace_root: td.path().to_path_buf(),
-            plan: shipper_core::types::ReleasePlan {
-                plan_version: "1".to_string(),
-                plan_id: "plan-x".to_string(),
-                created_at: shipper_types::Timestamp::now(),
-                registry: Registry::crates_io(),
-                packages: vec![],
-                dependencies: std::collections::BTreeMap::new(),
-            },
-            skipped: vec![],
-        };
-
-        let state_dir = td.path().join("abs-state");
-        let opts = RuntimeOptions {
-            allow_dirty: true,
-            skip_ownership_check: true,
-            strict_ownership: false,
-            no_verify: false,
-            max_attempts: 1,
-            base_delay: Duration::from_millis(0),
-            max_delay: Duration::from_millis(0),
-            retry_strategy: shipper_core::retry::RetryStrategyType::Exponential,
-            retry_jitter: 0.5,
-            retry_per_error: shipper_core::retry::PerErrorConfig::default(),
-            verify_timeout: Duration::from_millis(0),
-            verify_poll_interval: Duration::from_millis(0),
-            state_dir: state_dir.clone(),
-            force_resume: false,
-            force: false,
-            lock_timeout: Duration::from_hours(1),
-            policy: shipper_core::types::PublishPolicy::Safe,
-            verify_mode: shipper_core::types::VerifyMode::Workspace,
-            readiness: shipper_core::types::ReadinessConfig::default(),
-            output_lines: 50,
-            parallel: shipper_core::types::ParallelConfig::default(),
-            webhook: shipper_core::webhook::WebhookConfig::default(),
-            encryption: shipper_core::encryption::EncryptionConfig::default(),
-            registries: vec![],
-            registry_policies: Default::default(),
-            resume_from: None,
-            rehearsal_registry: None,
-            rehearsal_skip: false,
-            rehearsal_smoke_install: None,
-        };
-
-        fs::create_dir_all(td.path().join("cargo-home")).expect("mkdir");
-
-        temp_env::with_vars(
-            [
-                ("CARGO_REGISTRY_TOKEN", None::<String>),
-                ("CARGO_REGISTRIES_CRATES_IO_TOKEN", None::<String>),
-                (
-                    "CARGO_HOME",
-                    Some(
-                        td.path()
-                            .join("cargo-home")
-                            .to_str()
-                            .expect("utf8")
-                            .to_string(),
-                    ),
-                ),
-            ],
-            || {
-                let mut reporter = TestReporter::default();
-                doctor::run(
-                    &ws,
-                    &opts,
-                    &mut reporter,
-                    &doctor::WorkspaceStatus::Planned,
-                    None,
-                    true,
-                )
-                .expect("doctor");
-            },
+    fn run_local_doctor(case: &str) {
+        // Keep Git, Cargo and proxy settings local to this invocation.
+        let root = tempdir().expect("tempdir");
+        fs::create_dir(root.path().join("cargo-home")).expect("Cargo home");
+        fs::create_dir(root.path().join("workspace")).expect("workspace");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::local_doctor_child",
+                "--nocapture",
+            ])
+            .current_dir(root.path())
+            .env("SHIPPER_TEST_DOCTOR_CASE", case)
+            .env("CARGO_HOME", root.path().join("cargo-home"))
+            .env_remove("CARGO_REGISTRY_TOKEN")
+            .env_remove("CARGO_REGISTRIES_CRATES_IO_TOKEN")
+            .env_remove("SHIPPER_GIT_BIN")
+            .env("GIT_CEILING_DIRECTORIES", root.path())
+            .env_remove("no_proxy")
+            .env("NO_PROXY", "127.0.0.1")
+            .output()
+            .expect("run Doctor fixture");
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "{output:?}"
         );
     }
 
     #[test]
-    #[serial]
+    fn run_doctor_supports_absolute_state_dir() {
+        run_local_doctor("absolute-state");
+    }
+
+    #[test]
     fn run_doctor_restores_env_when_old_values_are_missing_or_present() {
-        let td = tempdir().expect("tempdir");
+        run_local_doctor("environment");
+    }
+
+    #[test]
+    #[ignore = "isolated process for Doctor state and environment checks"]
+    fn local_doctor_child() -> Result<()> {
+        let case = std::env::var("SHIPPER_TEST_DOCTOR_CASE")?;
+        // Cargo offline mode does not constrain Doctor's HTTP client.
+        let server = doctor_registry::TestRegistry::new(vec![200], 1, "{}");
+        let root = std::env::current_dir()?;
         let ws = plan::PlannedWorkspace {
-            workspace_root: td.path().to_path_buf(),
+            workspace_root: root.join("workspace"),
             plan: shipper_core::types::ReleasePlan {
-                plan_version: "1".to_string(),
-                plan_id: "plan-y".to_string(),
-                created_at: shipper_types::Timestamp::now(),
-                registry: Registry::crates_io(),
+                plan_version: "shipper.plan.v1".into(),
+                plan_id: "local-doctor".into(),
+                created_at: Timestamp::now(),
+                registry: Registry {
+                    name: "crates-io".into(),
+                    api_base: server.base_url.clone(),
+                    index_base: Some(server.base_url.clone()),
+                },
                 packages: vec![],
-                dependencies: std::collections::BTreeMap::new(),
+                dependencies: Default::default(),
             },
             skipped: vec![],
         };
+        let opts = ShipperConfig::default().build_runtime_options(CliOverrides {
+            state_dir: Some(root.join("abs-state")),
+            allow_loopback: true,
+            ..Default::default()
+        });
 
-        let opts = RuntimeOptions {
-            allow_dirty: true,
-            skip_ownership_check: true,
-            strict_ownership: false,
-            no_verify: false,
-            max_attempts: 1,
-            base_delay: Duration::from_millis(0),
-            max_delay: Duration::from_millis(0),
-            retry_strategy: shipper_core::retry::RetryStrategyType::Exponential,
-            retry_jitter: 0.5,
-            retry_per_error: shipper_core::retry::PerErrorConfig::default(),
-            verify_timeout: Duration::from_millis(0),
-            verify_poll_interval: Duration::from_millis(0),
-            state_dir: td.path().join("abs-state-2"),
-            force_resume: false,
-            force: false,
-            lock_timeout: Duration::from_hours(1),
-            policy: shipper_core::types::PublishPolicy::Safe,
-            verify_mode: shipper_core::types::VerifyMode::Workspace,
-            readiness: shipper_core::types::ReadinessConfig::default(),
-            output_lines: 50,
-            parallel: shipper_core::types::ParallelConfig::default(),
-            webhook: shipper_core::webhook::WebhookConfig::default(),
-            encryption: shipper_core::encryption::EncryptionConfig::default(),
-            registries: vec![],
-            registry_policies: Default::default(),
-            resume_from: None,
-            rehearsal_registry: None,
-            rehearsal_skip: false,
-            rehearsal_smoke_install: None,
-        };
-
-        fs::create_dir_all(td.path().join("cargo-home")).expect("mkdir");
-
-        temp_env::with_vars(
-            [
-                ("CARGO_REGISTRY_TOKEN", None::<String>),
-                ("CARGO_REGISTRIES_CRATES_IO_TOKEN", None::<String>),
-                (
-                    "CARGO_HOME",
-                    Some(
-                        td.path()
-                            .join("cargo-home")
-                            .to_str()
-                            .expect("utf8")
-                            .to_string(),
-                    ),
-                ),
-            ],
-            || {
+        match case.as_str() {
+            "absolute-state" => {
+                let report = serde_json::to_value(doctor::collect_report(&ws, &opts, None)?)?;
+                let state = &report["state_dir"];
+                assert_eq!(state["path"], root.join("abs-state").display().to_string());
+                assert_eq!(state["exists"], false);
+                assert_eq!(state["observation"]["kind"], "missing");
+                assert!(state.get("writable").is_none());
+                assert!(!opts.state_dir.try_exists()?);
+                assert_eq!(report["git"]["is_repository"], false);
+                assert_eq!(report["connectivity"]["registry_reachable"], true);
+            }
+            "environment" => {
+                let home = std::env::var_os("CARGO_HOME").expect("fixture home");
                 let mut reporter = TestReporter::default();
                 doctor::run(
                     &ws,
@@ -9233,10 +9169,21 @@ mod tests {
                     &doctor::WorkspaceStatus::Planned,
                     None,
                     true,
-                )
-                .expect("doctor");
-            },
-        );
+                )?;
+                assert_eq!(std::env::var_os("CARGO_HOME"), Some(home));
+                assert!(std::env::var_os("CARGO_REGISTRY_TOKEN").is_none());
+                assert!(std::env::var_os("CARGO_REGISTRIES_CRATES_IO_TOKEN").is_none());
+                assert!(
+                    !reporter
+                        .warns
+                        .iter()
+                        .any(|warning| warning.starts_with("registry_reachable: false"))
+                );
+            }
+            _ => anyhow::bail!("unknown Doctor test case"),
+        }
+        assert_eq!(server.join(), ["/api/v1/crates/serde"]);
+        Ok(())
     }
 
     #[test]

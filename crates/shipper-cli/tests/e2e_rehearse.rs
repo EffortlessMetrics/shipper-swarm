@@ -36,6 +36,10 @@
 
 #[path = "support/checkout.rs"]
 mod checkout;
+#[path = "support/git_fixture.rs"]
+mod git_fixture;
+#[path = "support/workspace.rs"]
+mod workspace;
 
 use std::collections::HashMap;
 use std::env;
@@ -434,15 +438,20 @@ fn common_args_with_max_attempts(
 }
 
 fn live_rehearsal_root() -> PathBuf {
-    PathBuf::from(
-        env::var("SHIPPER_LIVE_REHEARSAL_ROOT")
-            .expect("SHIPPER_LIVE_REHEARSAL_ROOT must point at the runner fixture root"),
-    )
+    let selected = env::var_os("SHIPPER_LIVE_REHEARSAL_ROOT")
+        .expect("SHIPPER_LIVE_REHEARSAL_ROOT must point at the runner fixture root");
+    std::path::absolute(selected).expect("absolute rehearsal root")
 }
 
 fn live_registry_addr() -> String {
-    env::var("SHIPPER_LIVE_REHEARSAL_REGISTRY_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:39197".to_string())
+    let addr = env::var("SHIPPER_LIVE_REHEARSAL_REGISTRY_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:39197".to_string());
+    assert!(
+        addr.parse::<std::net::SocketAddr>()
+            .is_ok_and(|socket| socket.ip().is_loopback()),
+        "the rehearsal registry requires a loopback socket address"
+    );
+    addr
 }
 
 fn write_live_rehearsal_config(root: &Path, registry_url: &str) {
@@ -1172,10 +1181,11 @@ fn assert_live_rehearsal_resumed_state(state_dir: &Path) {
             state_after_raw
         );
     }
-    assert!(
-        receipt_path.exists(),
-        "resume must write receipt.json as final release summary"
-    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(receipt_path).expect("resume receipt"))
+            .expect("receipt JSON");
+    assert_eq!(receipt["execution_result"], "success");
+    assert_eq!(receipt.get("git_context"), Some(&serde_json::Value::Null));
 
     let events = read_events(&events_path);
     let published_total = count_events_matching(&events, |event| {
@@ -1627,114 +1637,14 @@ fn release_artifact_supports_publish_then_two_resume_dispatches() {
 #[ignore = "workflow-driven: creates the interrupted .shipper artifact for a later runner job"]
 #[serial]
 fn live_runner_interruption_seed_uploads_shipper_artifact() {
-    let root = live_rehearsal_root();
-    if root.exists() {
-        fs::remove_dir_all(&root).expect("remove prior live rehearsal root");
-    }
-    fs::create_dir_all(&root).expect("mkdir live rehearsal root");
-    create_three_crate_workspace(&root);
-
-    let bin_dir = root.join("fake-bin");
-    fs::create_dir_all(&bin_dir).expect("mkdir bin");
-    let fake_cargo = write_fake_cargo(&bin_dir);
-
-    let state_dir = root.join(".shipper");
-    fs::create_dir_all(&state_dir).expect("mkdir state dir");
-    let log_path = fake_cargo_log(&state_dir);
-
-    let (registry_url, registry_stop, registry) = spawn_registry_at(&live_registry_addr());
-    registry.pin_404("crate-c");
-    write_live_rehearsal_config(&root, &registry_url);
-
-    let mut cmd = loopback_shipper_cmd();
-    common_args(
-        &mut cmd,
-        &root.join("Cargo.toml"),
-        &registry_url,
-        &state_dir,
-        &fake_cargo,
-    );
-    cmd.arg("publish")
-        .env("SHIPPER_FAKE_CARGO_LOG", &log_path)
-        .env("SHIPPER_FAKE_EXIT_FOR_A", "0")
-        .env("SHIPPER_FAKE_EXIT_FOR_B", "0")
-        .env("SHIPPER_FAKE_EXIT_FOR_C", "1");
-    cmd.assert().failure();
-    let _ = registry_stop.send(());
-
-    assert_live_rehearsal_interrupted_state(&state_dir);
-    assert_eq!(
-        count_fake_cargo_publishes(&log_path, "crate-a"),
-        1,
-        "seed run must publish crate-a exactly once"
-    );
-    assert_eq!(
-        count_fake_cargo_publishes(&log_path, "crate-b"),
-        1,
-        "seed run must publish crate-b exactly once"
-    );
-    assert_eq!(
-        count_fake_cargo_publishes(&log_path, "crate-c"),
-        1,
-        "seed run should attempt crate-c once before interruption"
-    );
+    cross_run::run(cross_run::Phase::Seed);
 }
 
 #[test]
 #[ignore = "workflow-driven: downloads interrupted .shipper artifact and resumes it"]
 #[serial]
 fn live_runner_interruption_resume_downloaded_artifact_preserves_invariants() {
-    let root = live_rehearsal_root();
-    fs::create_dir_all(&root).expect("mkdir live rehearsal root");
-    create_three_crate_workspace(&root);
-
-    let bin_dir = root.join("fake-bin");
-    fs::create_dir_all(&bin_dir).expect("mkdir bin");
-    let fake_cargo = write_fake_cargo(&bin_dir);
-
-    let state_dir = root.join(".shipper");
-    let log_path = fake_cargo_log(&state_dir);
-    assert!(
-        state_dir.join("state.json").exists(),
-        "resume job must download interrupted .shipper/state.json first"
-    );
-    assert_live_rehearsal_interrupted_state(&state_dir);
-
-    let (registry_url, registry_stop, _registry) = spawn_registry_at(&live_registry_addr());
-    write_live_rehearsal_config(&root, &registry_url);
-
-    let mut resume = loopback_shipper_cmd();
-    common_args_with_max_attempts(
-        &mut resume,
-        &root.join("Cargo.toml"),
-        &registry_url,
-        &state_dir,
-        &fake_cargo,
-        "2",
-    );
-    resume
-        .arg("resume")
-        .env("SHIPPER_FAKE_CARGO_LOG", &log_path)
-        .env("SHIPPER_FAKE_EXIT_FOR_C", "0");
-    resume.assert().success();
-    let _ = registry_stop.send(());
-
-    assert_live_rehearsal_resumed_state(&state_dir);
-    assert_eq!(
-        count_fake_cargo_publishes(&log_path, "crate-a"),
-        1,
-        "resume must not republish crate-a from downloaded state"
-    );
-    assert_eq!(
-        count_fake_cargo_publishes(&log_path, "crate-b"),
-        1,
-        "resume must not republish crate-b from downloaded state"
-    );
-    assert_eq!(
-        count_fake_cargo_publishes(&log_path, "crate-c"),
-        2,
-        "crate-c should be attempted once before interruption and once during resume"
-    );
+    cross_run::run(cross_run::Phase::Resume);
 }
 
 #[path = "recovery/cross_run.rs"]
