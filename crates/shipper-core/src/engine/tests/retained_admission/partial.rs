@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 mod attempt_order;
 mod counts;
 mod overrides;
+mod skips;
 
 fn two_levels(parallel: bool) -> Fixture {
     let mut fixture = Fixture::new(parallel, true);
@@ -18,12 +19,14 @@ fn two_levels(parallel: bool) -> Fixture {
 fn recover(fixture: &Fixture, hits: usize) -> Result<()> {
     let mut opts = fixture.opts.clone();
     opts.max_attempts = 2;
-    fixture.registry.respond_with(&vec![200; 4 - hits]);
+    // Both versions must be visible, including any inherited skip.
+    ensure!(fixture.registry.hits() == hits);
+    fixture.registry.respond_with(&[200, 200]);
     let receipt = fixture.with_cargo("71", || {
         run_resume(&fixture.ws, &opts, &mut CollectingReporter::default())
     })?;
     ensure!(receipt.execution_result == ExecutionResult::Success);
-    ensure!(fixture.cargo_calls() == 1 && fixture.registry.hits() == 4);
+    ensure!(fixture.cargo_calls() == 1 && fixture.registry.hits() == hits + 2);
     ensure!(fixture.retained()?.attempt_history.len() == 1);
     Ok(())
 }
@@ -117,6 +120,7 @@ fn scope_edge_controlled_after_suffix() -> Result<()> {
     for parallel in [false, true] {
         let fixture = two_levels(parallel);
         let (bytes, archive) = seed_partial(&fixture)?;
+        fixture.registry.respond_with(&[200]); // confirm the suffix before retrying the prefix
         let error = fixture
             .with_cargo("1", || {
                 run_resume(
@@ -137,8 +141,8 @@ fn scope_edge_controlled_after_suffix() -> Result<()> {
         );
         ensure!(!state::receipt_path(&fixture.state_dir).exists());
         ensure!(fs::read(&archive)? == bytes);
-        ensure!(fixture.cargo_calls() == 1 && fixture.registry.hits() == 3);
-        recover(&fixture, 3)?;
+        ensure!(fixture.cargo_calls() == 1 && fixture.registry.hits() == 4);
+        recover(&fixture, 4)?;
         ensure!(fs::read(&archive)? == bytes);
     }
     Ok(())
@@ -180,7 +184,7 @@ fn scope_edge_partial_with_an_equivalent_registry_index_or_forced_plan() -> Resu
         }
         let (bytes, archive) = seed_partial(&fixture)?;
         fixture.ws.plan.registry = retained.registry;
-        fixture.registry.respond_with(&[200]);
+        fixture.registry.respond_with(&[200, 200]);
         let receipt = fixture.with_cargo("71", || {
             run_resume(
                 &fixture.ws,
@@ -190,7 +194,7 @@ fn scope_edge_partial_with_an_equivalent_registry_index_or_forced_plan() -> Resu
         })?;
         ensure!(receipt.execution_result == ExecutionResult::Success);
         ensure!(fs::read(archive)? == bytes);
-        ensure!(fixture.registry.hits() == 2 && fixture.cargo_calls() == 0);
+        ensure!(fixture.registry.hits() == 3 && fixture.cargo_calls() == 0);
     }
     Ok(())
 }
@@ -278,6 +282,7 @@ fn scope_edge_changed_history_or_receipt_after_reservation_is_preserved() -> Res
         let changed = if change_active { &active } else { &archive };
         let events = fs::read(events::events_path(&fixture.state_dir))?;
         let mut reporter = ChangeFile(changed.clone());
+        fixture.registry.respond_with(&[200]); // admission precedes the reporter callback
         fixture
             .with_cargo("71", || {
                 run_resume(&fixture.ws, &fixture.opts, &mut reporter)
@@ -290,7 +295,7 @@ fn scope_edge_changed_history_or_receipt_after_reservation_is_preserved() -> Res
             ensure!(fs::read(active)? == original);
         }
         ensure!(fs::read(events::events_path(&fixture.state_dir))? == events);
-        ensure!(fixture.registry.hits() == 1 && fixture.cargo_calls() == 0);
+        ensure!(fixture.registry.hits() == 2 && fixture.cargo_calls() == 0);
     }
     Ok(())
 }
@@ -354,7 +359,7 @@ echo called >> "$PROBE_MARKER"
     let archive = fixture
         .state_dir
         .join(format!("receipt.prior.{digest}.json"));
-    fixture.registry.respond_with(&[200]);
+    fixture.registry.respond_with(&[200, 200]);
     fixture.with_cargo("71", || {
         run_resume(
             &fixture.ws,
@@ -363,6 +368,6 @@ echo called >> "$PROBE_MARKER"
         )
     })?;
     ensure!(fs::read(archive)? == prior);
-    ensure!(fixture.cargo_calls() == 0);
+    ensure!(fixture.registry.hits() == 3 && fixture.cargo_calls() == 0);
     Ok(())
 }

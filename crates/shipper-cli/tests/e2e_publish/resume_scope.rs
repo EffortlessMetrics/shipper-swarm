@@ -6,6 +6,9 @@ use super::*;
 #[path = "durable_status_admission.rs"]
 mod durable_status_admission;
 
+#[path = "inherited_skips.rs"]
+mod inherited_skips;
+
 struct ScopeFixture {
     workspace: tempfile::TempDir,
     state_dir: std::path::PathBuf,
@@ -252,8 +255,8 @@ fn resume_scope_guidance_correction_reaches_whole_plan_completion() -> Result<()
     for parallel in [false, true] {
         for retryable_prefix in [false, true] {
             // Only beta is checked by the scoped invocation. Removing the
-            // scope later checks alpha; terminal beta requires no new query.
-            let registry = spawn_bounded_registry(vec![200], 2);
+            // scope confirms that skip before checking unfinished alpha.
+            let registry = spawn_bounded_registry(vec![200], 3);
             let fixture = ScopeFixture::new(&registry.base_url, true)?;
             let result = (|| -> Result<()> {
                 let initial = fixture
@@ -879,9 +882,9 @@ fn resume_scope_durable_oracle_rejects_deleted_receipts_missing_state_and_false_
 #[serial_test::serial]
 fn resume_controlled_stop_requires_a_written_reconciliation() -> Result<()> {
     for parallel in [false, true] {
-        // beta is already visible, alpha is absent both before and after
-        // the ambiguous Cargo failure. Fault the write only after dispatch.
-        let registry = spawn_bounded_registry(vec![200, 404, 404], 3);
+        // beta is visible on both invocations. alpha is absent before and
+        // after the ambiguous Cargo failure. Fault the write only after dispatch.
+        let registry = spawn_bounded_registry(vec![200, 200, 404, 404], 4);
         let fixture = ScopeFixture::new(&registry.base_url, true)?;
         let command = || {
             let mut cmd = fixture.command(parallel, true);
@@ -930,15 +933,15 @@ fn resume_controlled_stop_requires_a_written_reconciliation() -> Result<()> {
 #[serial_test::serial]
 fn resume_scope_partial_then_controlled_stop_is_recoverable() -> Result<()> {
     for parallel in [false, true] {
-        // beta is visible. alpha's ambiguous exit is confirmed absent. On
-        // the subsequent complete resume alpha has become visible too.
+        // beta stays visible on both full continuations. alpha's ambiguous
+        // exit is confirmed absent, then alpha becomes visible too.
         // Two assessments check each version and crate. The last probe
         // receives an explicit registry error before continuation.
         let registry = spawn_bounded_registry(
             vec![
-                200, 404, 404, 404, 404, 404, 404, 404, 404, 404, 404, 403, 200,
+                200, 200, 404, 404, 404, 404, 404, 404, 404, 404, 404, 404, 403, 200, 200,
             ],
-            13,
+            15,
         );
         let fixture = ScopeFixture::new(&registry.base_url, true)?;
         let command = |ceiling: &str| {

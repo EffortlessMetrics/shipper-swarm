@@ -1,0 +1,6 @@
+kind: fixed
+body: When resuming unfinished work, Shipper now checks the journal and confirms selected skipped versions against the registry. A missing or uncertain version stops the run before another upload, preserving the original evidence for recovery.
+time: 2026-12-25T08:40:12.767808795Z
+custom:
+    Audience: Operators
+    Importance: Detailed

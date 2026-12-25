@@ -421,6 +421,21 @@ an earlier package does not check its registry visibility or authorize a retry.
 An earlier package with retained published or skipped evidence can contribute to
 whole-plan success without being executed again.
 
+When the selected scope includes unfinished work, both `publish` and `resume`
+first confirm every **selected** retained skip against the target registry.
+Shipper uses the same one-shot check as before an upload. A positive API
+response suffices. With readiness enabled and `index` or `both` selected,
+a matching index entry also suffices. Fast policy and `--no-readiness`
+keep the API check. If presence cannot be confirmed, Shipper stops before
+starting a new execution or spending an attempt. Preserve the state directory,
+check the exact registry and version, and restore visibility before retrying.
+Never narrow the scope just to bypass a missing dependency.
+
+Shipper also checks that the journal supports retained skips, even for omitted
+packages. A partial run with a missing or contradictory skip record requires
+the original evidence. Neither a receipt alone nor a positive lookup repairs
+a gap in the journal.
+
 A confirmed absence with a retained retry has an additional constraint.
 Shipper refuses a scope that would leave this recovery behind, including
 a changed plan supplied with `--force-resume`. Restore the original plan,

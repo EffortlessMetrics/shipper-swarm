@@ -71,6 +71,15 @@ A resume skip must say exactly `resume: state already published` or
 The state and current receipt must agree. A later skip never resets a
 recorded attempt number.
 
+Before continuing unfinished work, a retained skip must agree with the
+journal projection. An absent package or a package start alone cannot prove
+a skip. A fully terminal legacy snapshot for the matching nonempty plan can
+still predate the execution journal. If any selected package is unfinished,
+every selected skip must also pass the current registry precheck before the
+next execution starts. An unconfirmed skip blocks admission and never grants
+an upload attempt. Omitted predecessors get no live check. Durable status
+reports local evidence and cannot certify current registry presence.
+
 Before moving a prior receipt into history, Shipper checks its counts
 against the whole journal through the corresponding completion. A later
 execution start cannot excuse drift. If several executions share the same

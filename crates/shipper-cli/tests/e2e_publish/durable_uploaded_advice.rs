@@ -75,6 +75,7 @@ fn verify_visibility_resume(parallel: bool, partial: bool, response: u16) -> Res
     let mut replies = vec![404, 503];
     if partial {
         replies.push(200); // a scoped invocation only checks beta
+        replies.push(200); // full resume rechecks beta before verifying alpha
     }
     replies.push(response);
     let registry = spawn_bounded_registry(replies.clone(), replies.len());

@@ -58,6 +58,50 @@ fn finish_visibility_probe<T>(probe: anyhow::Result<T>, interrupted: bool) -> an
     })
 }
 
+pub(in crate::engine) fn effective_readiness(opts: &RuntimeOptions) -> ReadinessConfig {
+    ReadinessConfig {
+        enabled: policy_effects(opts).readiness_enabled,
+        ..opts.readiness.clone()
+    }
+}
+
+fn checks_index(config: &ReadinessConfig) -> bool {
+    config.enabled
+        && matches!(
+            config.method,
+            ReadinessMethod::Both | ReadinessMethod::Index
+        )
+}
+
+/// One observation shared by upload prechecks and inherited visibility
+/// skips. Either source can prove presence. Only the caller decides whether
+/// a negative or inconclusive result permits any further work.
+pub(in crate::engine) fn visible_before_upload(
+    reg: &RegistryClient,
+    p: &PlannedPackage,
+    config: &ReadinessConfig,
+) -> Result<(bool, Vec<ReadinessEvidence>)> {
+    if !checks_index(config) {
+        return reg
+            .version_exists(&p.name, &p.version)
+            .map(|visible| (visible, Vec::new()));
+    }
+    let probe = ReadinessConfig {
+        method: ReadinessMethod::Both,
+        prefer_index: config.method == ReadinessMethod::Index || config.prefer_index,
+        initial_delay: Duration::ZERO,
+        max_total_wait: Duration::ZERO,
+        ..config.clone()
+    };
+    let visibility = reg
+        .is_version_visible_with_backoff(&p.name, &p.version, &probe)
+        .with_context(|| InconclusivePrecheck {
+            package: pkg_key(&p.name, &p.version),
+            method: config.method,
+        });
+    finish_visibility_probe(visibility, crate::ops::process::interruption::requested())
+}
+
 /// Result of publishing a single package (for parallel execution)
 #[derive(Debug)]
 pub(crate) struct PackagePublishResult {
@@ -844,21 +888,8 @@ pub(crate) fn publish_package_with_timeout(
     let mut readiness_evidence: Vec<ReadinessEvidence> = Vec::new();
     let mut cargo_succeeded = false;
 
-    // Apply policy effects for readiness (Fix 7: parallel mode must respect PublishPolicy::Fast)
-    let effects = policy_effects(opts);
-    let readiness_config = ReadinessConfig {
-        enabled: effects.readiness_enabled,
-        ..opts.readiness.clone()
-    };
-
-    // Keep the existing API safeguard when an operator also selects an
-    // index. Ask the registry's canonical observer for one immediate poll.
-    // Either positive prevents an upload, even if the other source is stale.
-    let indexed = readiness_config.enabled
-        && matches!(
-            readiness_config.method,
-            ReadinessMethod::Both | ReadinessMethod::Index
-        );
+    let readiness_config = effective_readiness(opts);
+    let indexed = checks_index(&readiness_config);
     // Registry visibility can change between invocations. An explicit
     // resume after a permanent failure must also honor an indexed check,
     // without scheduling an automatic retry or changing API-only behavior.
@@ -873,28 +904,6 @@ pub(crate) fn publish_package_with_timeout(
             ..
         } => indexed,
         _ => false,
-    };
-    let visible_before_upload = || {
-        if !indexed {
-            return reg
-                .version_exists(&p.name, &p.version)
-                .map(|visible| (visible, Vec::new()));
-        }
-        let probe = ReadinessConfig {
-            method: ReadinessMethod::Both,
-            prefer_index: readiness_config.method == ReadinessMethod::Index
-                || readiness_config.prefer_index,
-            initial_delay: Duration::ZERO,
-            max_total_wait: Duration::ZERO,
-            ..readiness_config.clone()
-        };
-        let visibility = reg
-            .is_version_visible_with_backoff(&p.name, &p.version, &probe)
-            .with_context(|| InconclusivePrecheck {
-                package: pkg_label.clone(),
-                method: readiness_config.method,
-            });
-        finish_visibility_probe(visibility, crate::ops::process::interruption::requested())
     };
 
     // Resume-path reconciliation (#99 follow-on): if a prior run left this
@@ -1200,7 +1209,7 @@ pub(crate) fn publish_package_with_timeout(
     }
 
     if check_existing_version {
-        match visible_before_upload() {
+        match visible_before_upload(reg, p, &readiness_config) {
             Ok((true, checks)) => {
                 reporter.info(&format!(
                     "{}@{}: already published (skipping)",
@@ -1305,7 +1314,7 @@ pub(crate) fn publish_package_with_timeout(
         // The version can appear during backoff. Preserve the preceding
         // attempt and its delay without creating another Cargo attempt.
         if indexed && !cargo_succeeded && attempt > progress.attempts {
-            match visible_before_upload() {
+            match visible_before_upload(reg, p, &readiness_config) {
                 Ok((true, checks)) => {
                     if let Err(error) = commit_transition(
                         st,

@@ -992,19 +992,36 @@ fn trusted_resume_terminal_skips(
         .collect()
 }
 
-/// Check the retry budget against the exact journal admitted under the
-/// reservation, before creating another execution segment or spending it.
-pub(crate) fn verify_retained_attempt_counts(
+/// Check the budget and skip dispositions before a new segment can
+/// manufacture a trusted resume marker from a stale projection.
+pub(crate) fn verify_retained_progress(
     events_path: &Path,
     state: &ExecutionState,
     log: &EventLog,
+    require_skip_projection: bool,
 ) -> Result<()> {
     let rebuilt = rebuild_state_from_log(
         events_path,
         log,
         StateRebuildOptions::new(state.registry.clone()).with_fallback_plan_id(&state.plan_id),
     )?;
-    verify_attempt_counts(state, &rebuilt, log)
+    verify_attempt_counts(state, &rebuilt, log)?;
+    // An entirely terminal, matching legacy snapshot can predate the
+    // journal. Otherwise a start or an absent row cannot establish a skip.
+    // verify_attempt_counts already checks the exact projected skip reason.
+    if require_skip_projection {
+        for (key, live) in &state.packages {
+            if matches!(live.state, PackageState::Skipped { .. })
+                && !rebuilt
+                    .packages
+                    .get(key)
+                    .is_some_and(|p| matches!(p.state, PackageState::Skipped { .. }))
+            {
+                bail!("{key} state drift: retained skip lacks matching journal evidence");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_attempt_counts(
@@ -1055,6 +1072,11 @@ fn verify_attempt_counts(
     }
     for (key, projected) in &rebuilt.packages {
         let Some(live) = state.packages.get(key) else {
+            if matches!(projected.state, PackageState::Skipped { .. }) {
+                bail!(
+                    "{key} state drift: events project a skip but state.json has no package entry"
+                );
+            }
             if projected.attempts > 0 {
                 bail!(
                     "{key} attempt count drift: events record {} attempts but state.json has no package entry",
@@ -2943,7 +2965,7 @@ mod tests {
             package.attempts = 0;
             let log = EventLog::read_from_file(&path).expect("journal");
             assert_eq!(
-                verify_retained_attempt_counts(&path, &state, &log).is_ok(),
+                verify_retained_progress(&path, &state, &log, true).is_ok(),
                 reason == "resume: state already published",
                 "{reason}"
             );
