@@ -1,0 +1,6 @@
+kind: fixed
+body: Use a fresh evidence directory for each approved GitHub Trusted Publishing example run. Verify the commit and plan before minting a token, retain failed attempts and block GitHub job reruns.
+time: 2026-12-25T05:46:54.384122146Z
+custom:
+    Audience: Operators
+    Importance: Detailed

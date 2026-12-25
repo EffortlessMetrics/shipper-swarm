@@ -407,6 +407,39 @@ for the production example, and
 [#96](https://github.com/EffortlessMetrics/shipper/issues/96) for the migration
 history.
 
+### OIDC-only example for protected tags
+
+The [Trusted Publishing template](../../templates/github-trusted-publishing.yml)
+is a separate consumer workflow for **new** `v*` tags. Use it only after
+registration and rehearsal have succeeded for every crate. Protect tag creation
+and require maintainer approval on the `release` environment **before** adding
+the file under `.github/workflows/`. Match that filename on crates.io. Every
+step in this job has OIDC permission, so review the actions, toolchain and
+checkout before approving it. No fallback secret is consulted. A failed or
+empty mint stops the job.
+
+1. Independently review the exact checkout, Cargo configuration, crates.io API
+   and index, `shipper plan --format json` and `shipper preflight --policy safe
+   --strict-ownership --verify-mode workspace --preflight-only --format json`.
+   Use the same approved CLI, `--registry crates-io --api-base https://crates.io`
+   and a fresh, ignored `./.shipper` directory for the checks. Apply the
+   [preflight criteria above](#minimal-workflow), including review of any
+   ownership gap. Retain the proof separately. Exit status alone cannot
+   establish publish permission.
+2. Set three `release` environment variables from that approval. Use
+   `SHIPPER_VERSION` for the exact published CLI version without a leading
+   `v`, `SHIPPER_APPROVED_RELEASE_SHA` for the full commit SHA and
+   `SHIPPER_APPROVED_PREFLIGHT_PLAN_ID` for the reviewed plan ID.
+   The job rechecks the checkout after planning. If Cargo updates a tracked
+   lockfile, commit the reviewed change and renew the approval, even if the
+   plan ID stayed the same. Repeat the review whenever the inputs change.
+3. Commit `/.shipper/` to the root `.gitignore`. The job refuses an existing
+   directory or link, including a cache alone. It uploads
+   `shipper-state-<run_id>-<run_attempt>` after a publish attempt, even on
+   failure. Verify the artifact and registry before another tag. Job reruns
+   stop before authentication. Package retries within a run still follow
+   Shipper policy. For interruptions, follow [resume mode](#resume-mode).
+
 ### Resume mode
 
 For Shipper's own release workflow, [approve the immediate checkpoint](../release/release-preparation-checklist.md#approve-the-immediate-recovery-checkpoint)
