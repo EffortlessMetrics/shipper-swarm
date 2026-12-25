@@ -37,7 +37,11 @@
 pub mod context;
 pub mod http;
 pub mod policy;
+mod sparse_cache;
 
+#[cfg(test)]
+#[path = "tests/sparse_cache.rs"]
+mod sparse_cache_tests;
 #[cfg(test)]
 #[path = "tests/test_server.rs"]
 mod test_server;

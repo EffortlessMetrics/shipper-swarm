@@ -1,0 +1,6 @@
+kind: fixed
+body: Shipper now checks the index URL, ETag and cached bytes together before accepting a cached version as present. Reusing a cache across registries could previously make Shipper skip a missing package.
+time: 2026-12-25T05:45:06.809819956Z
+custom:
+    Audience: Operators
+    Importance: Detailed

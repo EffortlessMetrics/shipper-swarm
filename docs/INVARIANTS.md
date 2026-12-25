@@ -345,10 +345,14 @@ empty or malformed index responses, an unreadable local index, and a `304`
 without a sent validator and readable cached content remain unknown. A
 configured local index is an explicitly selected observation source; Shipper
 does not independently prove that an operator-managed mirror is fresh. Cached
-HTTP content is subject to the same parsing rules. A cached positive record
-can confirm presence. A `304` with no valid positive record triggers one
-unconditional refresh before absence can be claimed: cached bytes and ETags
-are stored separately and a partial cache write must not authorize a retry.
+HTTP content is subject to the same parsing rules. Both registry clients
+bind a single ETag and the fragment bytes to the full validated resource URL.
+An old, partial or mismatched entry triggers an unconditional request. A
+`304` can use only the snapshot that supplied the request validator, even
+if another writer has replaced the on-disk files. A cached positive record
+can confirm presence. The readiness observer requires one unconditional
+refresh before it can claim absence after a `304`. A second `304` remains
+inconclusive.
 
 Before starting pending or retryable work with index checks enabled,
 the executor keeps the API safeguard and checks the selected index.

@@ -190,6 +190,12 @@ in `delay_before`. See the [evidence contract](INVARIANTS.md#readiness-evidence-
   file. A record for one workspace member cannot prove that another member
   is present or absent, even if they share a version. Keep your reviewed
   registry selection and lockfile intact.
+- **Shipper skipped a package you cannot find.** Check the exact version
+  on the intended registry. Older clients could reuse a cached positive
+  across indexes that issued the same ETag. Updated clients fetch a fresh
+  fragment when the URL, validator or bytes do not match. This does not
+  revise a skip already recorded in a journal or receipt. Preserve that
+  evidence and investigate the discrepancy before attempting another upload.
 
 ## Performance Considerations
 
