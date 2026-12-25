@@ -69,6 +69,8 @@ The operating policy is documented in
 - **Rust**: 1.95 or later (check with `rustc --version`)
 - **Git**: For version control
 - **Changie**: v1.25.1 for local change-fragment authoring and pre-commit validation
+- On Unix, install **Bash**, **jq** and **Python 3.11+** for the workspace
+  tests that execute the operator guides and CI recipes.
 - **[cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/)** is required for the
   [local queue proof](docs/ci/test-evidence-lanes.md#prepare-a-local-review-for-the-merge-queue).
   You can use `cargo test` for everyday development.
@@ -181,7 +183,7 @@ case "$(uname -s)-$(uname -m)" in
     nextest_sha=991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80 ;;
   *) echo 'Use an x86_64 or aarch64 GNU/Linux development image.' >&2; exit 1 ;;
 esac
-for tool in git python3 curl tar xz sha256sum awk cc c++ make; do
+for tool in git python3 jq curl tar gzip xz sha256sum awk cc c++ make; do
   command -v "$tool" >/dev/null || { echo "Missing image prerequisite: $tool" >&2; exit 1; }
 done
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else "Python 3.11 or newer is required")'
@@ -249,6 +251,7 @@ export PATH="$HOME/.local/share/shipper-codex/node/bin:$HOME/.local/share/shippe
 (
   set -eu
   export RUSTUP_AUTO_INSTALL=0
+  jq --version
   pin=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"]["channel"])')
   rustup which --toolchain stable rustc >/dev/null
   export RUSTC

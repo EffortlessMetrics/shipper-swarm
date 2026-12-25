@@ -107,6 +107,8 @@ diff first. Only run trusted same-repository changes in a clean environment
 without credentials. Testing runs code from the PR. Use Python 3.11 or
 later, Rust 1.95.0 with Clippy and rustfmt, and cargo-nextest. Pick a
 private directory outside the repository. Replace the example PR number.
+On Unix, check that Bash and `jq` are available for the
+[workspace tests](../testing.md#workspace-tests).
 
 ```bash
 set -euo pipefail

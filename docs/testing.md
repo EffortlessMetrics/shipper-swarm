@@ -68,6 +68,9 @@ cargo nextest run --workspace --locked --all-targets --all-features --profile ci
 
 The [local queue proof](ci/test-evidence-lanes.md#prepare-a-local-review-for-the-merge-queue)
 requires Nextest. Check the installation with `cargo nextest --version`.
+On Unix, workspace tests run the operator guide and CI recipes using Bash,
+`jq` and Python 3.11 or newer. Check these tools before the build with
+`bash --version`, `jq --version` and `python3 --version`.
 Nextest runs test binaries. Run doc tests separately as shown below.
 These commands retain the runners' normal ignored-test filters.
 
