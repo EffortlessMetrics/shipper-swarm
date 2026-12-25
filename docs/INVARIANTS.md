@@ -73,8 +73,13 @@ recorded attempt number.
 
 Before continuing unfinished work, a retained skip must agree with the
 journal projection. An absent package or a package start alone cannot prove
-a skip. A fully terminal legacy snapshot for the matching nonempty plan can
-still predate the execution journal. If any selected package is unfinished,
+a skip. A resume marker alone cannot complete an earlier visibility probe.
+A fully terminal legacy snapshot for the matching nonempty plan can still
+predate the execution journal. An interruption while writing only the first
+execution header and terminal resume markers preserves that exception.
+Without a matching historical completion, an active receipt has to agree
+with the skipped packages, their coverage and whole-plan completion.
+Equal attempt counters alone are insufficient. If any selected package is unfinished,
 every selected skip must also pass the current registry precheck before the
 next execution starts. An unconfirmed skip blocks admission and never grants
 an upload attempt. Omitted predecessors get no live check. Durable status

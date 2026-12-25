@@ -292,6 +292,123 @@ fn inherited_skip_conflict_never_spends_or_resets_a_bounded_retry() -> Result<()
 
 #[test]
 #[serial]
+fn inherited_skip_terminal_snapshot_cannot_overrule_a_partial_receipt() -> Result<()> {
+    let fixture = skipped_dependency(false)?;
+    let mut state = fixture.retained()?;
+    let summary = state::receipt_path(&fixture.state_dir);
+    let partial: Receipt = serde_json::from_slice(&fs::read(&summary)?)?;
+    // A transfer mixed a terminal state with an earlier receipt. Equal
+    // counters do not make them agree about the pending dependent.
+    state.packages.get_mut(LAST).context("dependent")?.state = PackageState::Skipped {
+        reason: "already published".into(),
+    };
+    state::save_state(&fixture.state_dir, &state)?;
+    fs::remove_file(events::events_path(&fixture.state_dir))?;
+    for case in [
+        "pending",
+        "unaccounted",
+        "wrong-reason",
+        "duplicate",
+        "missing",
+        "empty",
+    ] {
+        let mut receipt = partial.clone();
+        if case != "pending" {
+            receipt.packages[1].state = state.packages[LAST].state.clone();
+        }
+        if !matches!(case, "pending" | "unaccounted") {
+            receipt.execution_result = ExecutionResult::Success;
+        }
+        match case {
+            "duplicate" => receipt.packages.push(receipt.packages[0].clone()),
+            "missing" => receipt.packages.retain(|p| p.name != "demo"),
+            "empty" => receipt.packages.clear(),
+            "wrong-reason" => {
+                receipt.packages[0].state = PackageState::Skipped {
+                    reason: "other".into(),
+                }
+            }
+            _ => {}
+        }
+        fs::write(&summary, serde_json::to_vec(&receipt)?)?;
+        let before = fixture.snapshot()?;
+        for entry in [Entry::Publish, Entry::Resume, Entry::DirectParallel] {
+            let result = invoke(&fixture, entry, &fixture.opts, &mut state);
+            ensure!(result.is_err(), "{entry:?} accepted {case}");
+            ensure!(is_publish_admission_error(
+                &result.expect_err("receipt conflict")
+            ));
+            ensure!(fixture.registry.hits() == 3);
+            unchanged(&fixture, &before)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn inherited_skip_marker_cannot_turn_an_unfinished_probe_into_a_skip() -> Result<()> {
+    let fixture = skipped_dependency(true)?;
+    let mut state = fixture.retained()?;
+    let path = events::events_path(&fixture.state_dir);
+    let original = events::EventLog::read_from_file(&path)?;
+    fs::remove_file(state::receipt_path(&fixture.state_dir))?;
+    let mut opts = fixture.opts.clone();
+    opts.resume_from = Some("later-sibling".into());
+    for newer in [false, true] {
+        let mut log = events::EventLog::new();
+        for row in original.all_events() {
+            if row.package == FIRST
+                && !newer
+                && matches!(row.event_type, EventType::PackageSkipped { .. })
+            {
+                continue;
+            }
+            log.record(row.clone());
+        }
+        log.record(PublishEvent {
+            package: "all".into(),
+            timestamp: Timestamp::now(),
+            event_type: EventType::ExecutionStarted,
+        });
+        if newer {
+            log.record(
+                original
+                    .all_events()
+                    .iter()
+                    .find(|r| {
+                        r.package == FIRST
+                            && matches!(r.event_type, EventType::PackageStarted { .. })
+                    })
+                    .context("original probe")?
+                    .clone(),
+            );
+        }
+        log.record(PublishEvent {
+            package: FIRST.into(),
+            timestamp: Timestamp::now(),
+            event_type: EventType::PackageSkipped {
+                reason: "resume: state already skipped".into(),
+            },
+        });
+        fs::write(&path, [])?;
+        log.write_to_file(&path)?;
+        let before = fixture.snapshot()?;
+        for entry in [Entry::Publish, Entry::Resume, Entry::DirectParallel] {
+            let result = invoke(&fixture, entry, &opts, &mut state);
+            ensure!(result.is_err(), "{entry:?} accepted unproven marker");
+            ensure!(is_publish_admission_error(
+                &result.expect_err("unproven marker")
+            ));
+            ensure!(fixture.registry.hits() == 3);
+            unchanged(&fixture, &before)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn inherited_skip_can_use_either_positive_without_polling_an_omitted_prefix() -> Result<()> {
     for parallel in [false, true] {
         for source in ["index", "api", "omitted"] {

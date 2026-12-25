@@ -5,7 +5,9 @@
 use std::path::Path;
 
 use anyhow::{Result, ensure};
-use shipper_types::{EventType, ExecutionState, PackageState, PublishEvent, Receipt};
+use shipper_types::{
+    EventType, ExecutionResult, ExecutionState, PackageState, PublishEvent, Receipt,
+};
 
 use super::{retained_count_predates_journal, trusted_resume_skip, verify_receipt_attempt_counts};
 use crate::state::events::EventLog;
@@ -64,7 +66,32 @@ pub(crate) fn verify_retained_receipt_counts(
     );
     // No historical header grants an exemption by itself. A current
     // receipt must also agree with the reserved state, even on partial runs.
-    if !newer_start {
+    if !matched
+        && state
+            .packages
+            .values()
+            .any(|p| matches!(p.state, PackageState::Skipped { .. }))
+    {
+        // No historical completion explains an older receipt. The legacy
+        // terminal exception must not bless a partial transfer merely
+        // because every package still has zero attempts.
+        let mut findings = Vec::new();
+        super::verify_receipt_matches_state(state, receipt, &mut findings);
+        super::verify_receipt_coverage(log, state, receipt, &mut findings);
+        ensure!(findings.is_empty(), "{}", findings.join("\n"));
+        if state.packages.values().all(|p| {
+            matches!(
+                p.state,
+                PackageState::Published | PackageState::Skipped { .. }
+            )
+        }) {
+            ensure!(
+                receipt.execution_result == ExecutionResult::Success
+                    && !receipt.packages.is_empty(),
+                "terminal skips conflict with the retained receipt without a matching journal"
+            );
+        }
+    } else if !newer_start {
         verify_receipt_attempt_counts(state, receipt)?;
     }
     Ok(())

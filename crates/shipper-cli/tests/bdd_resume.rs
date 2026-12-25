@@ -352,10 +352,9 @@ mod resume_continues_interrupted {
 
         // First run: publish so state.json is generated with the real plan_id.
         // Make cargo publish fail so we get a state with a failed package.
-        // core version-check 200 (already published → skip), app version-check 404,
-        // app cargo fails with 404/404 response pattern.
-        // Resume confirms visibility with 3 registry requests before success.
-        let registry = spawn_registry(vec![200, 404, 404, 404, 200, 200], 5);
+        // Core is present. App is absent before and after the failed call.
+        // Resume confirms core, retries the absent app and verifies visibility.
+        let registry = spawn_registry(vec![200, 404, 404, 200, 404, 200], 6);
 
         loopback_shipper_cmd()
             .arg("--manifest-path")
@@ -1351,9 +1350,8 @@ mod state_updated_atomically {
         let (new_path, real_cargo, fake_cargo) = setup_fake_cargo(td.path());
         let state_dir = td.path().join(".shipper");
 
-        // Publish: core 200 (skip), app 404 cargo-fail.
-        // Resume: app confirms publish with 3 registry checks.
-        let registry = spawn_registry(vec![200, 404, 404, 404, 200, 200], 5);
+        // Core is still visible on resume before app retries and succeeds.
+        let registry = spawn_registry(vec![200, 404, 404, 200, 404, 200], 6);
 
         loopback_shipper_cmd()
             .arg("--manifest-path")

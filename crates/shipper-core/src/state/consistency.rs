@@ -696,7 +696,7 @@ fn verify_state_matches_events(
     event_log: &EventLog,
     findings: &mut Vec<String>,
 ) {
-    if let Err(error) = verify_attempt_counts(state, rebuilt_state, event_log) {
+    if let Err(error) = verify_journal_progress(state, rebuilt_state, event_log) {
         findings.push(error.to_string());
     }
     for (key, progress) in &state.packages {
@@ -961,7 +961,7 @@ fn attempt_histories_match(
         })
 }
 
-pub(super) fn trusted_resume_skip(state: &PackageState, reason: &str) -> bool {
+pub(crate) fn trusted_resume_skip(state: &PackageState, reason: &str) -> bool {
     matches!(
         (state, reason),
         (PackageState::Published, "resume: state already published")
@@ -1005,10 +1005,10 @@ pub(crate) fn verify_retained_progress(
         log,
         StateRebuildOptions::new(state.registry.clone()).with_fallback_plan_id(&state.plan_id),
     )?;
-    verify_attempt_counts(state, &rebuilt, log)?;
+    verify_journal_progress(state, &rebuilt, log)?;
     // An entirely terminal, matching legacy snapshot can predate the
     // journal. Otherwise a start or an absent row cannot establish a skip.
-    // verify_attempt_counts already checks the exact projected skip reason.
+    // verify_journal_progress already checks the exact projected skip reason.
     if require_skip_projection {
         for (key, live) in &state.packages {
             if matches!(live.state, PackageState::Skipped { .. })
@@ -1024,7 +1024,7 @@ pub(crate) fn verify_retained_progress(
     Ok(())
 }
 
-fn verify_attempt_counts(
+fn verify_journal_progress(
     state: &ExecutionState,
     rebuilt: &ExecutionState,
     log: &EventLog,
@@ -1033,14 +1033,33 @@ fn verify_attempt_counts(
     // restarting its counter in a later execution of the same package.
     // Earlier attempts may predate the journal, so the first can exceed 1.
     let mut last_attempt = BTreeMap::new();
+    let mut probes = BTreeSet::new();
     for event in log.all_events() {
-        if let EventType::PackageAttempted { attempt, .. } = event.event_type {
-            let key = event.package.as_str();
-            let prior = last_attempt.entry(key).or_insert(0);
-            if attempt <= *prior {
-                bail!("{key} attempt count drift: attempt {attempt} must be greater than {prior}");
+        let key = event.package.as_str();
+        match &event.event_type {
+            EventType::PackageStarted { name, version } => {
+                probes.insert(format!("{name}@{version}"));
             }
-            *prior = attempt;
+            EventType::PackageSkipped { reason } => {
+                // A resume marker can be the first record of a legacy skip.
+                // It cannot supply the missing result of an earlier probe.
+                let awaiting_result = probes.remove(key);
+                if awaiting_result && reason == "resume: state already skipped" {
+                    bail!("{key} state drift: resume skip follows an unfinished visibility probe");
+                }
+            }
+            EventType::PackageAttempted { attempt, .. } => {
+                // UploadWitness owns the outcome once Cargo is attempted.
+                probes.remove(key);
+                let prior = last_attempt.entry(key).or_insert(0);
+                if *attempt <= *prior {
+                    bail!(
+                        "{key} attempt count drift: attempt {attempt} must be greater than {prior}"
+                    );
+                }
+                *prior = *attempt;
+            }
+            _ => {}
         }
     }
 
